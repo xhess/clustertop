@@ -31,6 +31,41 @@ impl ThemeColor {
         Color::Rgb(self.r, self.g, self.b)
     }
 
+    /// Converts this color to the nearest xterm 256-color palette index.
+    #[must_use]
+    pub fn to_256_color(self) -> Color {
+        const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        let nearest_idx = |v: u8| -> u8 {
+            let mut best_i = 0u8;
+            let mut best_dist = u16::MAX;
+            for (i, &lvl) in CUBE_LEVELS.iter().enumerate() {
+                let dist = u16::from(v.abs_diff(lvl));
+                if dist < best_dist {
+                    best_dist = dist;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        best_i = i as u8;
+                    }
+                }
+            }
+            best_i
+        };
+        let r6 = nearest_idx(self.r);
+        let g6 = nearest_idx(self.g);
+        let b6 = nearest_idx(self.b);
+        Color::Indexed(16 + 36 * r6 + 6 * g6 + b6)
+    }
+
+    /// Converts this color to [`Color::Rgb`] if `truecolor` is `true`, or xterm 256-color otherwise.
+    #[must_use]
+    pub fn to_terminal_color(self, truecolor: bool) -> Color {
+        if truecolor {
+            self.to_color()
+        } else {
+            self.to_256_color()
+        }
+    }
+
     /// Parses a `#rrggbb` hex color string.
     ///
     /// # Errors
@@ -147,15 +182,24 @@ impl Theme {
         )
     }
 
-    /// Builds a rounded-border [`Block`] (`╭─ title ─╮`) styled with this theme.
+    /// Builds a `btop`-style `─┐title┌` pill [`Line`] for use in [`Block::title`].
+    #[must_use]
+    pub fn border_pill<'a>(&self, title: &'a str) -> Line<'a> {
+        Line::from(vec![
+            Span::styled("─┐", Style::default().fg(self.border.to_color())),
+            Span::styled(
+                title,
+                Style::default()
+                    .fg(self.title.to_color())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("┌", Style::default().fg(self.border.to_color())),
+        ])
+    }
+
+    /// Builds a rounded-border [`Block`] (`╭─┐title┌─╮`) styled with this theme.
     #[must_use]
     pub fn block<'a>(&self, title: &'a str) -> Block<'a> {
-        let styled_title = Line::from(Span::styled(
-            format!(" {title} "),
-            Style::default()
-                .fg(self.title.to_color())
-                .add_modifier(Modifier::BOLD),
-        ));
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -165,7 +209,7 @@ impl Theme {
                     .bg(self.bg.to_color())
                     .fg(self.fg.to_color()),
             )
-            .title(styled_title)
+            .title(self.border_pill(title))
     }
 
     /// Looks up a built-in theme by name (case-insensitive).
@@ -327,6 +371,49 @@ impl Theme {
     }
 }
 
+/// Okabe-Ito colorblind-safe palette for distinguishing nodes in config order.
+///
+/// Uses high-contrast colors suited for dark terminal backgrounds.
+pub const OKABE_ITO_PALETTE: [ThemeColor; 8] = [
+    ThemeColor::new(0xE6, 0x9F, 0x00), // Orange
+    ThemeColor::new(0x56, 0xB4, 0xE9), // Sky Blue
+    ThemeColor::new(0x00, 0x9E, 0x73), // Bluish Green
+    ThemeColor::new(0xF0, 0xE4, 0x42), // Yellow
+    ThemeColor::new(0x00, 0x72, 0xB2), // Blue
+    ThemeColor::new(0xD5, 0x5E, 0x00), // Vermilion
+    ThemeColor::new(0xCC, 0x79, 0xA7), // Reddish Purple
+    ThemeColor::new(0x99, 0x99, 0x99), // Grey
+];
+
+/// Returns `true` when `COLORTERM` indicates 24-bit truecolor support.
+#[must_use]
+pub fn supports_truecolor() -> bool {
+    let val = std::env::var("COLORTERM").ok();
+    supports_truecolor_from(val.as_deref())
+}
+
+/// Pure helper checking whether a `COLORTERM` value indicates truecolor (`truecolor` or `24bit`).
+#[must_use]
+pub fn supports_truecolor_from(colorterm: Option<&str>) -> bool {
+    colorterm.is_some_and(|v| {
+        let lower = v.to_ascii_lowercase();
+        lower.contains("truecolor") || lower.contains("24bit")
+    })
+}
+
+/// Returns the [`ThemeColor`] from [`OKABE_ITO_PALETTE`] for `node_index` (wrapping around).
+#[must_use]
+pub const fn okabe_ito_theme_color(node_index: usize) -> ThemeColor {
+    OKABE_ITO_PALETTE[node_index % OKABE_ITO_PALETTE.len()]
+}
+
+/// Returns the ratatui [`Color`] from [`OKABE_ITO_PALETTE`] for `node_index`,
+/// using 24-bit RGB when `truecolor` is `true` or xterm 256-color fallback otherwise.
+#[must_use]
+pub fn okabe_ito_color(node_index: usize, truecolor: bool) -> Color {
+    okabe_ito_theme_color(node_index).to_terminal_color(truecolor)
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn lerp_channel(a: u8, b: u8, t: f64) -> u8 {
     let fa = f64::from(a);
@@ -336,7 +423,12 @@ fn lerp_channel(a: u8, b: u8, t: f64) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::ThemeColor;
+    use ratatui::style::Color;
+
+    use super::{
+        okabe_ito_color, okabe_ito_theme_color, supports_truecolor_from, ThemeColor,
+        OKABE_ITO_PALETTE,
+    };
 
     #[test]
     fn from_hex_rejects_non_hex_ascii_such_as_signs() {
@@ -351,6 +443,27 @@ mod tests {
         assert_eq!(
             ThemeColor::from_hex("#1a2B3c").unwrap(),
             ThemeColor::new(0x1a, 0x2b, 0x3c)
+        );
+    }
+
+    #[test]
+    fn truecolor_detection_and_256_fallback() {
+        assert!(supports_truecolor_from(Some("truecolor")));
+        assert!(supports_truecolor_from(Some("24bit")));
+        assert!(supports_truecolor_from(Some("TrueColor")));
+        assert!(!supports_truecolor_from(Some("xterm-256color")));
+        assert!(!supports_truecolor_from(None));
+
+        let c0 = okabe_ito_color(0, true);
+        assert_eq!(c0, OKABE_ITO_PALETTE[0].to_color());
+
+        let c0_256 = okabe_ito_color(0, false);
+        assert!(matches!(c0_256, Color::Indexed(16..=231)));
+
+        // Wrapping beyond palette length
+        assert_eq!(
+            okabe_ito_theme_color(OKABE_ITO_PALETTE.len()),
+            OKABE_ITO_PALETTE[0]
         );
     }
 }

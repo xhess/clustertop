@@ -1,17 +1,17 @@
-//! Pure ratatui rendering functions for the M1 1-node TUI.
+//! Pure ratatui rendering functions for the multi-node TUI.
 
-use ct_proto::{CoreSample, DownReason, MemSample, NodeSample, NodeState, Tier};
+use ct_proto::{CoreSample, DownReason, MemSample, NodeId, NodeSample, NodeState, Tier};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Axis, Block, Chart, Dataset, Gauge, GraphType, Paragraph};
+use ratatui::widgets::{Block, Gauge, Paragraph};
 use ratatui::Frame;
 
-use crate::app::TuiState;
-use crate::theme::Theme;
+use crate::app::{CpuViewMode, NodeView, TuiState};
+use crate::cpu_chart::{CpuChartWidget, CpuSeries};
+use crate::theme::{okabe_ito_color, Theme};
 
-/// Renders the entire 1-node M1 TUI into `frame`.
+/// Renders the multi-node TUI into `frame`.
 ///
 /// Degrades gracefully on tiny terminals (down to `20x5` or smaller) without panicking.
 pub fn render(frame: &mut Frame, state: &TuiState) {
@@ -56,25 +56,58 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
     let theme = &state.theme;
-    let (status_text, status_color) = format_node_state(&state.state, theme);
+    let mut spans = Vec::new();
 
-    let mut spans = vec![
-        Span::styled(
-            format!(" {} ", state.node),
-            Style::default()
-                .fg(theme.title.to_color())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("│ ", Style::default().fg(theme.border.to_color())),
-        Span::styled(
-            status_text,
-            Style::default()
-                .fg(status_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+    if state.node_order.len() == 1 {
+        append_single_node_header(&mut spans, state, theme);
+    } else if state.node_order.is_empty() {
+        spans.push(Span::styled(
+            " no nodes",
+            Style::default().fg(theme.muted.to_color()),
+        ));
+    } else {
+        append_multi_node_header(&mut spans, state, theme);
+    }
 
-    if let Some(sample) = &state.latest {
+    spans.push(Span::styled(
+        " │ ",
+        Style::default().fg(theme.border.to_color()),
+    ));
+    spans.push(Span::styled(
+        format!("theme: {}", theme.name),
+        Style::default().fg(theme.muted.to_color()),
+    ));
+
+    let line = Line::from(spans);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(theme.bg.to_color())),
+        area,
+    );
+}
+
+fn append_single_node_header<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState, theme: &'a Theme) {
+    let Some((node_id, view)) = state.primary_node() else {
+        return;
+    };
+    let (status_text, status_color) = format_node_state(&view.state, theme);
+    spans.push(Span::styled(
+        format!(" {node_id} "),
+        Style::default()
+            .fg(theme.title.to_color())
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(
+        "│ ",
+        Style::default().fg(theme.border.to_color()),
+    ));
+    spans.push(Span::styled(
+        status_text,
+        Style::default()
+            .fg(status_color)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    if let Some(sample) = &view.latest {
         spans.push(Span::styled(
             " │ ",
             Style::default().fg(theme.border.to_color()),
@@ -97,21 +130,40 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
             ));
         }
     }
+}
 
+fn append_multi_node_header<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState, theme: &'a Theme) {
+    let mut up_count = 0usize;
+    for (idx, node_id) in state.node_order.iter().enumerate() {
+        let node_color = okabe_ito_color(idx, state.truecolor);
+        let is_up = state
+            .nodes
+            .get(node_id)
+            .is_some_and(|v| matches!(v.state, NodeState::Up { .. }));
+        if is_up {
+            up_count += 1;
+        }
+        spans.push(Span::raw(if idx == 0 { " " } else { "  " }));
+        spans.push(Span::styled("■ ", Style::default().fg(node_color)));
+        spans.push(Span::styled(
+            node_id.as_str(),
+            Style::default()
+                .fg(theme.fg.to_color())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     spans.push(Span::styled(
         " │ ",
         Style::default().fg(theme.border.to_color()),
     ));
     spans.push(Span::styled(
-        format!("theme: {}", theme.name),
-        Style::default().fg(theme.muted.to_color()),
+        format!("{up_count}/{} up", state.node_order.len()),
+        Style::default().fg(if up_count == state.node_order.len() {
+            theme.status_up.to_color()
+        } else {
+            theme.status_stale.to_color()
+        }),
     ));
-
-    let line = Line::from(spans);
-    frame.render_widget(
-        Paragraph::new(line).style(Style::default().bg(theme.bg.to_color())),
-        area,
-    );
 }
 
 fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -150,7 +202,8 @@ fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
 
 fn render_cpu_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
-    let block = theme.block("CPU");
+    let title = format!("CPU [{}]", state.cpu_mode.label());
+    let block = theme.block(&title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -158,23 +211,146 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let summary_line = build_cpu_summary(state.latest.as_ref(), theme);
+    let summary_line = build_cpu_legend(state);
 
-    if inner.height < 4 || inner.width < 16 {
+    if inner.height < 3 || inner.width < 12 {
         frame.render_widget(Paragraph::new(summary_line), inner);
         return;
     }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
     frame.render_widget(Paragraph::new(summary_line), chunks[0]);
     render_cpu_chart(frame, chunks[1], state);
 }
 
-fn build_cpu_summary<'a>(sample: Option<&NodeSample>, theme: &'a Theme) -> Line<'a> {
+fn node_core_count(view: &NodeView) -> usize {
+    if let Some(cpu) = view.latest.as_ref().and_then(|s| s.cpu.as_ref()) {
+        if !cpu.cores.is_empty() {
+            return cpu.cores.len();
+        }
+        return 1;
+    }
+    view.history
+        .iter()
+        .rev()
+        .find_map(|s| s.cpu.as_ref())
+        .map_or(0, |c| c.cores.len().max(1))
+}
+
+fn clamp_pct(pct: f64) -> f64 {
+    if pct.is_nan() {
+        0.0
+    } else {
+        pct.clamp(0.0, 100.0)
+    }
+}
+
+struct LegendEntry<'a> {
+    node_id: &'a NodeId,
+    color: Color,
+    metrics: Option<(f64, usize)>,
+}
+
+fn build_cpu_legend(state: &TuiState) -> Line<'_> {
+    let theme = &state.theme;
+    if state.node_order.len() == 1 {
+        if let Some((_, view)) = state.primary_node() {
+            return build_single_cpu_summary(view.latest.as_ref(), theme);
+        }
+    }
+
+    if state.node_order.is_empty() {
+        return Line::from(Span::styled(
+            "no nodes configured",
+            Style::default().fg(theme.muted.to_color()),
+        ));
+    }
+
+    let mut total_cores = 0usize;
+    let mut total_used_cores = 0.0f64;
+    let mut entries = Vec::with_capacity(state.node_order.len());
+
+    for (idx, node_id) in state.node_order.iter().enumerate() {
+        let color = okabe_ito_color(idx, state.truecolor);
+        let view = state.nodes.get(node_id);
+        let cores = view.map_or(0, node_core_count);
+        let pct = view
+            .and_then(|v| v.latest.as_ref())
+            .and_then(|s| s.cpu.as_ref())
+            .map(|c| clamp_pct(c.total_pct));
+        total_cores += cores;
+        let metrics = pct.map(|p| {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                total_used_cores += (p / 100.0) * (cores as f64);
+            }
+            (p, cores)
+        });
+        entries.push(LegendEntry {
+            node_id,
+            color,
+            metrics,
+        });
+    }
+
+    let mut spans = Vec::new();
+    if state.cpu_mode == CpuViewMode::StackedCores && total_cores > 0 {
+        spans.push(Span::styled(
+            "total ",
+            Style::default().fg(theme.muted.to_color()),
+        ));
+        spans.push(Span::styled(
+            format!("{total_used_cores:.1}/{total_cores}c"),
+            Style::default()
+                .fg(theme.fg.to_color())
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw("  "));
+    }
+
+    for (idx, entry) in entries.into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled("■ ", Style::default().fg(entry.color)));
+        spans.push(Span::styled(
+            entry.node_id.as_str(),
+            Style::default()
+                .fg(theme.fg.to_color())
+                .add_modifier(Modifier::BOLD),
+        ));
+        match (state.cpu_mode, entry.metrics) {
+            (_, None) => {
+                spans.push(Span::styled(
+                    " --",
+                    Style::default().fg(theme.muted.to_color()),
+                ));
+            }
+            (CpuViewMode::StackedCores, Some((pct, cores))) => {
+                #[allow(clippy::cast_precision_loss)]
+                let used = (pct / 100.0) * (cores as f64);
+                spans.push(Span::styled(
+                    format!(" {used:.1}c ({pct:.0}%)"),
+                    Style::default().fg(theme.muted.to_color()),
+                ));
+            }
+            (CpuViewMode::NormalizedPerNode, Some((pct, _))) => {
+                spans.push(Span::styled(
+                    format!(" {pct:.1}%"),
+                    Style::default().fg(theme.muted.to_color()),
+                ));
+            }
+        }
+    }
+
+    Line::from(spans)
+}
+
+fn build_single_cpu_summary<'a>(sample: Option<&NodeSample>, theme: &'a Theme) -> Line<'a> {
     let Some(cpu) = sample.and_then(|s| s.cpu.as_ref()) else {
         return Line::from(Span::styled(
             "waiting for sample...",
@@ -208,69 +384,41 @@ fn build_cpu_summary<'a>(sample: Option<&NodeSample>, theme: &'a Theme) -> Line<
     ])
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn render_cpu_chart(frame: &mut Frame, area: Rect, state: &TuiState) {
-    if area.width < 8 || area.height < 2 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     let theme = &state.theme;
-    let points: Vec<(f64, f64)> = state
-        .cpu_history
-        .iter()
-        .enumerate()
-        .map(|(i, &val)| (i as f64, val))
-        .collect();
-    let max_x = points.len().saturating_sub(1).max(1) as f64;
+    let mut series = Vec::with_capacity(state.node_order.len());
+    let mut total_cores = 0usize;
 
-    let dataset = Dataset::default()
-        .marker(symbols::Marker::Braille)
-        .graph_type(GraphType::Line)
-        .style(Style::default().fg(theme.cpu_line.to_color()))
-        .data(&points);
+    for (idx, node_id) in state.node_order.iter().enumerate() {
+        let Some(view) = state.nodes.get(node_id) else {
+            continue;
+        };
+        let cores = node_core_count(view);
+        total_cores += cores;
+        let color = if state.node_order.len() == 1 {
+            theme.cpu_line.to_color()
+        } else {
+            okabe_ito_color(idx, state.truecolor)
+        };
+        series.push(CpuSeries {
+            id: node_id.as_str(),
+            color,
+            cores,
+            history: &view.history,
+        });
+    }
 
-    let y_labels = if area.height >= 3 {
-        vec![
-            Line::from(Span::styled(
-                "0%",
-                Style::default().fg(theme.muted.to_color()),
-            )),
-            Line::from(Span::styled(
-                "50%",
-                Style::default().fg(theme.muted.to_color()),
-            )),
-            Line::from(Span::styled(
-                "100%",
-                Style::default().fg(theme.muted.to_color()),
-            )),
-        ]
-    } else {
-        vec![
-            Line::from(Span::styled(
-                "0%",
-                Style::default().fg(theme.muted.to_color()),
-            )),
-            Line::from(Span::styled(
-                "100%",
-                Style::default().fg(theme.muted.to_color()),
-            )),
-        ]
+    let widget = CpuChartWidget {
+        series,
+        mode: state.cpu_mode,
+        total_cores: total_cores.max(1),
+        axis_style: Style::default().fg(theme.muted.to_color()),
+        bg_style: Style::default().bg(theme.bg.to_color()),
     };
-
-    let chart = Chart::new(vec![dataset])
-        .style(Style::default().bg(theme.bg.to_color()))
-        .x_axis(
-            Axis::default()
-                .bounds([0.0, max_x])
-                .style(Style::default().fg(theme.border.to_color())),
-        )
-        .y_axis(
-            Axis::default()
-                .bounds([0.0, 100.0])
-                .labels(y_labels)
-                .style(Style::default().fg(theme.border.to_color())),
-        );
-
-    frame.render_widget(chart, area);
+    frame.render_widget(widget, area);
 }
 
 fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -284,8 +432,8 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     let Some(cores) = state
-        .latest
-        .as_ref()
+        .primary_node()
+        .and_then(|(_, v)| v.latest.as_ref())
         .and_then(|s| s.cpu.as_ref())
         .map(|c| &c.cores)
     else {
@@ -340,11 +488,7 @@ fn append_core_spans(
     avail_width: usize,
     theme: &Theme,
 ) {
-    let pct = if core.total_pct.is_nan() {
-        0.0
-    } else {
-        core.total_pct.clamp(0.0, 100.0)
-    };
+    let pct = clamp_pct(core.total_pct);
     let color = theme.gradient(pct);
     let label = format!("C{:<2}", core.id);
     let pct_str = format!("{pct:5.1}%");
@@ -385,7 +529,11 @@ fn render_memory_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let Some(mem) = state.latest.as_ref().and_then(|s| s.mem.as_ref()) else {
+    let Some(mem) = state
+        .primary_node()
+        .and_then(|(_, v)| v.latest.as_ref())
+        .and_then(|s| s.mem.as_ref())
+    else {
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "no memory data",
@@ -549,7 +697,17 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
                 .fg(theme.title_accent.to_color())
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" cycle theme", Style::default().fg(theme.muted.to_color())),
+        Span::styled(
+            " cycle theme  ",
+            Style::default().fg(theme.muted.to_color()),
+        ),
+        Span::styled(
+            "c",
+            Style::default()
+                .fg(theme.title_accent.to_color())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" cpu mode", Style::default().fg(theme.muted.to_color())),
     ]);
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(theme.bg.to_color())),

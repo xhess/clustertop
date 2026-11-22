@@ -120,26 +120,38 @@ async fn main() -> ExitCode {
         .collect();
 
     if !cli.once {
-        let node = nodes
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| NodeId::from("localhost"));
-        let (tx, rx) = mpsc::channel(64);
-        let session_node = node.clone();
+        let mut tui_nodes = Vec::new();
+        for n in nodes {
+            if !tui_nodes.contains(&n) {
+                tui_nodes.push(n);
+            }
+        }
+        if tui_nodes.is_empty() {
+            tui_nodes.push(NodeId::from("localhost"));
+        }
+        let (tx, rx) = mpsc::channel(64 * tui_nodes.len().max(1));
         let config = SessionConfig::new(cli.interval);
-        let session_task = tokio::spawn(async move {
-            run_node_session(
-                session_node.clone(),
-                NodeTransport::for_node(&session_node),
-                config,
-                tx,
-            )
-            .await;
-        });
+        let mut session_tasks = Vec::with_capacity(tui_nodes.len());
+        for session_node in &tui_nodes {
+            let node_clone = session_node.clone();
+            let tx_clone = tx.clone();
+            session_tasks.push(tokio::spawn(async move {
+                run_node_session(
+                    node_clone.clone(),
+                    NodeTransport::for_node(&node_clone),
+                    config,
+                    tx_clone,
+                )
+                .await;
+            }));
+        }
+        drop(tx);
 
-        let mut tui_state = TuiState::new(node, theme);
+        let mut tui_state = TuiState::new(tui_nodes, theme);
         let res = run_tui(&mut tui_state, rx).await;
-        session_task.abort();
+        for task in session_tasks {
+            task.abort();
+        }
 
         return match res {
             Ok(()) => ExitCode::SUCCESS,

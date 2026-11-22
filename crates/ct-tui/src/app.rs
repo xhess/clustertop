@@ -1,6 +1,6 @@
-//! Application state and terminal event loop for the M1 1-node TUI.
+//! Application state and terminal event loop for the multi-node TUI.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,72 +17,168 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 use tokio::time::{interval, MissedTickBehavior};
 
-use crate::theme::Theme;
+use crate::cpu_chart::estimate_chart_width;
+use crate::theme::{supports_truecolor, Theme};
 use crate::view::render;
 
-/// Default number of CPU total % samples retained in the ring buffer.
+/// Default number of samples retained per node in the ring buffer.
 pub const DEFAULT_HISTORY_CAP: usize = 240;
 
 /// Target UI refresh interval (~10 fps).
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
-/// State for the minimal 1-node M1 TUI.
+/// Display mode for the multi-node CPU braille chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CpuViewMode {
+    /// Stack all nodes in config order; Y-axis scales to total cores (`Σ cores`).
+    #[default]
+    StackedCores,
+    /// Render one `0..=100%` horizontal stripe per node.
+    NormalizedPerNode,
+}
+
+impl CpuViewMode {
+    /// Toggles between [`CpuViewMode::StackedCores`] and [`CpuViewMode::NormalizedPerNode`].
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::StackedCores => Self::NormalizedPerNode,
+            Self::NormalizedPerNode => Self::StackedCores,
+        }
+    }
+
+    /// Short human-readable label for the mode.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StackedCores => "stacked",
+            Self::NormalizedPerNode => "normalized",
+        }
+    }
+}
+
+/// Per-node state, latest sample, and live ring buffer.
 #[derive(Debug, Clone)]
-pub struct TuiState {
-    /// Target node identifier.
-    pub node: NodeId,
+pub struct NodeView {
     /// Current connection/health state of the node.
     pub state: NodeState,
     /// Most recent computed metric sample, if any.
     pub latest: Option<NodeSample>,
-    /// Ring buffer of recent CPU total utilization percentages (`0.0..=100.0`).
-    pub cpu_history: VecDeque<f64>,
-    /// Maximum number of samples stored in `cpu_history`.
+    /// Ring buffer of recent samples (oldest first), bounded by `TuiState::history_cap`.
+    pub history: VecDeque<NodeSample>,
+}
+
+impl NodeView {
+    /// Creates a new [`NodeView`] in [`NodeState::Connecting`] with capacity `cap`.
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            state: NodeState::Connecting,
+            latest: None,
+            history: VecDeque::with_capacity(cap),
+        }
+    }
+
+    /// Pushes a new sample into the ring buffer, evicting the oldest if at `cap`.
+    pub fn push_sample(&mut self, sample: NodeSample, cap: usize) {
+        if cap == 0 {
+            self.history.clear();
+        } else {
+            while self.history.len() >= cap {
+                self.history.pop_front();
+            }
+            self.history.push_back(sample.clone());
+        }
+        self.latest = Some(sample);
+    }
+
+    /// Trims the ring buffer to hold at most `cap` most recent samples.
+    pub fn resize_history(&mut self, cap: usize) {
+        if cap == 0 {
+            self.history.clear();
+            return;
+        }
+        while self.history.len() > cap {
+            self.history.pop_front();
+        }
+    }
+}
+
+/// Multi-node TUI application state.
+#[derive(Debug, Clone)]
+pub struct TuiState {
+    /// Nodes in config/CLI order.
+    pub node_order: Vec<NodeId>,
+    /// Per-node view state keyed by [`NodeId`].
+    pub nodes: HashMap<NodeId, NodeView>,
+    /// Active CPU chart display mode.
+    pub cpu_mode: CpuViewMode,
+    /// Maximum number of samples stored in each node's ring buffer (`chart_width * 2`).
     pub history_cap: usize,
     /// Active color theme.
     pub theme: Theme,
+    /// Whether the terminal supports 24-bit truecolor (`COLORTERM`).
+    pub truecolor: bool,
     /// Set to `true` when the user requests exit (`q` or `Ctrl-C`).
     pub should_quit: bool,
 }
 
 impl TuiState {
-    /// Creates a new [`TuiState`] in [`NodeState::Connecting`] with the given [`Theme`].
+    /// Creates a new [`TuiState`] for `nodes` (deduplicated, preserving order) in [`NodeState::Connecting`].
     #[must_use]
-    pub fn new(node: NodeId, theme: Theme) -> Self {
+    pub fn new(nodes: Vec<NodeId>, theme: Theme) -> Self {
+        let mut node_order = Vec::new();
+        let mut node_map = HashMap::new();
+        for id in nodes {
+            if !node_map.contains_key(&id) {
+                node_map.insert(id.clone(), NodeView::with_capacity(DEFAULT_HISTORY_CAP));
+                node_order.push(id);
+            }
+        }
         Self {
-            node,
-            state: NodeState::Connecting,
-            latest: None,
-            cpu_history: VecDeque::with_capacity(DEFAULT_HISTORY_CAP),
+            node_order,
+            nodes: node_map,
+            cpu_mode: CpuViewMode::default(),
             history_cap: DEFAULT_HISTORY_CAP,
             theme,
+            truecolor: supports_truecolor(),
             should_quit: false,
         }
     }
 
-    /// Applies an incoming [`NodeEvent`] if it belongs to `self.node`.
+    /// Returns the first node in config order and its [`NodeView`], if any.
+    #[must_use]
+    pub fn primary_node(&self) -> Option<(&NodeId, &NodeView)> {
+        let id = self.node_order.first()?;
+        self.nodes.get(id).map(|view| (id, view))
+    }
+
+    /// Applies an incoming [`NodeEvent`] to the matching node, if present.
     pub fn apply_event(&mut self, event: NodeEvent) {
         match event {
-            NodeEvent::StateChanged { node, state } if node == self.node => {
-                self.state = state;
-            }
-            NodeEvent::Sample { node, sample } if node == self.node => {
-                if let Some(cpu) = &sample.cpu {
-                    let pct = if cpu.total_pct.is_nan() {
-                        0.0
-                    } else {
-                        cpu.total_pct.clamp(0.0, 100.0)
-                    };
-                    if self.history_cap > 0 {
-                        if self.cpu_history.len() >= self.history_cap {
-                            self.cpu_history.pop_front();
-                        }
-                        self.cpu_history.push_back(pct);
-                    }
+            NodeEvent::StateChanged { node, state } => {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    view.state = state;
                 }
-                self.latest = Some(sample);
             }
-            NodeEvent::StateChanged { .. } | NodeEvent::Sample { .. } => {}
+            NodeEvent::Sample { node, sample } => {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    view.push_sample(sample, self.history_cap);
+                }
+            }
+        }
+    }
+
+    /// Updates ring buffer capacity to `chart_width * 2` (2 braille columns per cell).
+    pub fn set_chart_width(&mut self, chart_width: u16) {
+        self.resize_history(usize::from(chart_width).saturating_mul(2));
+    }
+
+    /// Resizes all node ring buffers to hold at most `cap` samples.
+    pub fn resize_history(&mut self, cap: usize) {
+        self.history_cap = cap;
+        for view in self.nodes.values_mut() {
+            view.resize_history(cap);
         }
     }
 
@@ -91,20 +187,34 @@ impl TuiState {
         self.theme = Theme::next(&self.theme.name);
     }
 
-    /// Handles a terminal keyboard event (`q`/`Ctrl-C` to quit, `t` to cycle theme).
+    /// Toggles [`CpuViewMode`] between stacked cores and normalized per-node stripes.
+    pub fn toggle_cpu_mode(&mut self) {
+        self.cpu_mode = self.cpu_mode.toggle();
+    }
+
+    /// Handles a terminal keyboard event (`q`/`Ctrl-C` quit, `t` theme, `c` CPU mode).
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        let has_ctrl_or_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('q' | 'Q') => self.should_quit = true,
             KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.should_quit = true;
             }
-            KeyCode::Char('t' | 'T') => self.cycle_theme(),
+            KeyCode::Char('q' | 'Q') if !has_ctrl_or_alt => self.should_quit = true,
+            KeyCode::Char('c' | 'C') if !has_ctrl_or_alt => self.toggle_cpu_mode(),
+            KeyCode::Char('t' | 'T') if !has_ctrl_or_alt => self.cycle_theme(),
             _ => {}
         }
     }
+}
+
+enum InputEvent {
+    Key(KeyEvent),
+    Resize(u16),
 }
 
 /// RAII guard that enters raw mode + alternate screen and restores the terminal on drop.
@@ -166,8 +276,12 @@ impl Drop for InputThreadGuard {
 /// or restoring the terminal.
 pub async fn run_tui(state: &mut TuiState, mut rx: mpsc::Receiver<NodeEvent>) -> io::Result<()> {
     let mut guard = TerminalGuard::enter()?;
+    if let Ok(size) = guard.terminal.size() {
+        state.set_chart_width(estimate_chart_width(size.width));
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
-    let (key_tx, mut key_rx) = mpsc::channel::<KeyEvent>(32);
+    let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(32);
 
     let stop_reader = Arc::clone(&stop);
     let reader_handle = std::thread::Builder::new()
@@ -177,7 +291,12 @@ pub async fn run_tui(state: &mut TuiState, mut rx: mpsc::Receiver<NodeEvent>) ->
                 match event::poll(Duration::from_millis(50)) {
                     Ok(true) => match event::read() {
                         Ok(Event::Key(key)) => {
-                            if key_tx.blocking_send(key).is_err() {
+                            if input_tx.blocking_send(InputEvent::Key(key)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Event::Resize(w, _h)) => {
+                            if input_tx.blocking_send(InputEvent::Resize(w)).is_err() {
                                 break;
                             }
                         }
@@ -195,14 +314,14 @@ pub async fn run_tui(state: &mut TuiState, mut rx: mpsc::Receiver<NodeEvent>) ->
         handle: Some(reader_handle),
     };
 
-    run_event_loop(&mut guard.terminal, state, &mut rx, &mut key_rx).await
+    run_event_loop(&mut guard.terminal, state, &mut rx, &mut input_rx).await
 }
 
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut TuiState,
     rx: &mut mpsc::Receiver<NodeEvent>,
-    key_rx: &mut mpsc::Receiver<KeyEvent>,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
 ) -> io::Result<()> {
     let mut frame_tick = interval(FRAME_INTERVAL);
     frame_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -226,12 +345,16 @@ async fn run_event_loop(
                     None => rx_open = false,
                 }
             }
-            maybe_key = key_rx.recv() => {
-                if let Some(key) = maybe_key {
-                    state.handle_key(key);
-                } else {
-                    state.should_quit = true;
-                    break;
+            maybe_input = input_rx.recv() => {
+                match maybe_input {
+                    Some(InputEvent::Key(key)) => state.handle_key(key),
+                    Some(InputEvent::Resize(w)) => {
+                        state.set_chart_width(estimate_chart_width(w));
+                    }
+                    None => {
+                        state.should_quit = true;
+                        break;
+                    }
                 }
             }
             _ = frame_tick.tick() => {}
