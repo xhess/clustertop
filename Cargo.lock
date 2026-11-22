@@ -3,21 +3,21 @@
 version = 4
 
 [[package]]
-name = "ct"
-version = "0.0.0"
+name = "clustertop"
+version = "2026.11.0"
 
 [[package]]
 name = "ct-agent"
-version = "0.0.0"
+version = "2026.11.0"
 
 [[package]]
 name = "ct-collect"
-version = "0.0.0"
+version = "2026.11.0"
 
 [[package]]
 name = "ct-proto"
-version = "0.0.0"
+version = "2026.11.0"
 
 [[package]]
 name = "ct-tui"
-version = "0.0.0"
+version = "2026.11.0"

@@ -1,9 +1,11 @@
 [package]
-name = "ct"
+name = "clustertop"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+authors.workspace = true
 
 [[bin]]
-name = "ct"
+name = "clustertop"
 path = "src/main.rs"
