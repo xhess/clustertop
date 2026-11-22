@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.2 (2026-11-22)
+
+### Features
+- feat(tui): add multi-node state and 2x4 braille CPU chart
+
 ## v2026.11.0.1 (2026-11-22)
 
 ### Features
