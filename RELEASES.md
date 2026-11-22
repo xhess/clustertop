@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.4 (2026-11-22)
+
+### Features
+- feat(ct): add TOML config loader, CLI precedence, and custom themes
+
 ## v2026.11.0.3 (2026-11-22)
 
 ### Features
