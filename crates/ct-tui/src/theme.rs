@@ -162,9 +162,9 @@ impl Default for Theme {
 
 impl Theme {
     /// Interpolates the 3-stop gradient (`grad_low` -> `grad_mid` -> `grad_high`)
-    /// for a percentage clamped to `0.0..=100.0`.
+    /// for a percentage clamped to `0.0..=100.0`, returning a [`ThemeColor`].
     #[must_use]
-    pub fn gradient(&self, pct: f64) -> Color {
+    pub fn gradient_theme_color(&self, pct: f64) -> ThemeColor {
         let clamped = if pct.is_nan() {
             0.0
         } else {
@@ -175,41 +175,67 @@ impl Theme {
         } else {
             (self.grad_mid, self.grad_high, (clamped - 50.0) / 50.0)
         };
-        Color::Rgb(
+        ThemeColor::new(
             lerp_channel(a.r, b.r, t),
             lerp_channel(a.g, b.g, t),
             lerp_channel(a.b, b.b, t),
         )
     }
 
+    /// Interpolates the 3-stop gradient (`grad_low` -> `grad_mid` -> `grad_high`)
+    /// for a percentage clamped to `0.0..=100.0` as 24-bit RGB.
+    #[must_use]
+    pub fn gradient(&self, pct: f64) -> Color {
+        self.gradient_theme_color(pct).to_color()
+    }
+
+    /// Interpolates the 3-stop gradient for `pct`, using 24-bit RGB when `truecolor`
+    /// is `true` or xterm 256-color fallback otherwise.
+    #[must_use]
+    pub fn gradient_color(&self, pct: f64, truecolor: bool) -> Color {
+        self.gradient_theme_color(pct).to_terminal_color(truecolor)
+    }
+
     /// Builds a `btop`-style `─┐title┌` pill [`Line`] for use in [`Block::title`].
     #[must_use]
     pub fn border_pill<'a>(&self, title: &'a str) -> Line<'a> {
+        self.border_pill_for(title, true)
+    }
+
+    /// Builds a `btop`-style `─┐title┌` pill [`Line`] respecting `truecolor`.
+    #[must_use]
+    pub fn border_pill_for<'a>(&self, title: &'a str, truecolor: bool) -> Line<'a> {
+        let border = self.border.to_terminal_color(truecolor);
+        let title_fg = self.title.to_terminal_color(truecolor);
         Line::from(vec![
-            Span::styled("─┐", Style::default().fg(self.border.to_color())),
+            Span::styled("─┐", Style::default().fg(border)),
             Span::styled(
                 title,
-                Style::default()
-                    .fg(self.title.to_color())
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(title_fg).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("┌", Style::default().fg(self.border.to_color())),
+            Span::styled("┌", Style::default().fg(border)),
         ])
     }
 
     /// Builds a rounded-border [`Block`] (`╭─┐title┌─╮`) styled with this theme.
     #[must_use]
     pub fn block<'a>(&self, title: &'a str) -> Block<'a> {
+        self.block_for(title, true)
+    }
+
+    /// Builds a rounded-border [`Block`] styled with this theme, respecting `truecolor`.
+    #[must_use]
+    pub fn block_for<'a>(&self, title: &'a str, truecolor: bool) -> Block<'a> {
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(self.border.to_color()))
+            .border_style(Style::default().fg(self.border.to_terminal_color(truecolor)))
             .style(
                 Style::default()
-                    .bg(self.bg.to_color())
-                    .fg(self.fg.to_color()),
+                    .bg(self.bg.to_terminal_color(truecolor))
+                    .fg(self.fg.to_terminal_color(truecolor)),
             )
-            .title(self.border_pill(title))
+            .title(self.border_pill_for(title, truecolor))
     }
 
     /// Looks up a built-in theme by name (case-insensitive).

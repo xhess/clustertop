@@ -13,6 +13,12 @@ use crate::transport::{ProbeExit, SpawnedProbe, Transport};
 /// Maximum size of a single accumulated probe tick buffer (512 KiB, above 6 x 64 KiB `head` output).
 const MAX_TICK_BYTES: usize = 512 * 1024;
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Configuration for a node session task.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SessionConfig {
@@ -189,7 +195,8 @@ async fn run_connected_probe(
         }
 
         if let Some(prev) = prev_tick.as_ref() {
-            let sample = delta(prev, &tick);
+            let mut sample = delta(prev, &tick);
+            sample.timestamp_ms = now_unix_ms();
             if tx
                 .send(NodeEvent::Sample {
                     node: node.clone(),

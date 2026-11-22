@@ -119,6 +119,10 @@ pub struct TuiState {
     pub theme: Theme,
     /// Whether the terminal supports 24-bit truecolor (`COLORTERM`).
     pub truecolor: bool,
+    /// Active tab index (`0` = `All`, `1..=node_order.len()` = per-node tab).
+    pub active_tab: usize,
+    /// Whether the centered help overlay is currently visible.
+    pub show_help: bool,
     /// Set to `true` when the user requests exit (`q` or `Ctrl-C`).
     pub should_quit: bool,
 }
@@ -142,8 +146,48 @@ impl TuiState {
             history_cap: DEFAULT_HISTORY_CAP,
             theme,
             truecolor: supports_truecolor(),
+            active_tab: 0,
+            show_help: false,
             should_quit: false,
         }
+    }
+
+    /// Total number of tabs (`All` + one tab per node).
+    #[must_use]
+    pub fn tab_count(&self) -> usize {
+        1 + self.node_order.len()
+    }
+
+    /// Returns the active node and its [`NodeView`] when a per-node tab (`active_tab >= 1`) is selected.
+    #[must_use]
+    pub fn active_node(&self) -> Option<(&NodeId, &NodeView)> {
+        let idx = self.active_tab.checked_sub(1)?;
+        let id = self.node_order.get(idx)?;
+        self.nodes.get(id).map(|view| (id, view))
+    }
+
+    /// Advances to the next tab, wrapping around to `All`.
+    pub fn next_tab(&mut self) {
+        let count = self.tab_count();
+        self.active_tab = (self.active_tab + 1) % count;
+    }
+
+    /// Moves to the previous tab, wrapping around to the last node.
+    pub fn prev_tab(&mut self) {
+        let count = self.tab_count();
+        self.active_tab = (self.active_tab + count - 1) % count;
+    }
+
+    /// Selects tab `index` (`0` = `All`, `1..` = node tabs) if it is within range.
+    pub fn select_tab(&mut self, index: usize) {
+        if index < self.tab_count() {
+            self.active_tab = index;
+        }
+    }
+
+    /// Toggles the centered help overlay.
+    pub fn toggle_help(&mut self) {
+        self.show_help = !self.show_help;
     }
 
     /// Returns the first node in config order and its [`NodeView`], if any.
@@ -192,7 +236,8 @@ impl TuiState {
         self.cpu_mode = self.cpu_mode.toggle();
     }
 
-    /// Handles a terminal keyboard event (`q`/`Ctrl-C` quit, `t` theme, `c` CPU mode).
+    /// Handles a terminal keyboard event (`q`/`Ctrl-C` quit, `t` theme, `c` CPU mode,
+    /// `Tab`/`BackTab`/`Left`/`Right`/`1..=9` tabs, `?`/`h`/`Esc` help).
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -205,8 +250,18 @@ impl TuiState {
                 self.should_quit = true;
             }
             KeyCode::Char('q' | 'Q') if !has_ctrl_or_alt => self.should_quit = true,
+            KeyCode::Esc if !has_ctrl_or_alt && self.show_help => {
+                self.show_help = false;
+            }
+            KeyCode::Char('?' | 'h' | 'H') if !has_ctrl_or_alt => self.toggle_help(),
             KeyCode::Char('c' | 'C') if !has_ctrl_or_alt => self.toggle_cpu_mode(),
             KeyCode::Char('t' | 'T') if !has_ctrl_or_alt => self.cycle_theme(),
+            KeyCode::Tab | KeyCode::Right if !has_ctrl_or_alt => self.next_tab(),
+            KeyCode::BackTab | KeyCode::Left if !has_ctrl_or_alt => self.prev_tab(),
+            KeyCode::Char(d @ '1'..='9') if !has_ctrl_or_alt => {
+                let idx = (d as usize) - ('1' as usize);
+                self.select_tab(idx);
+            }
             _ => {}
         }
     }
@@ -326,9 +381,15 @@ async fn run_event_loop(
     let mut frame_tick = interval(FRAME_INTERVAL);
     frame_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rx_open = true;
+    let mut dirty = false;
+    let mut needs_draw = true;
 
     loop {
-        terminal.draw(|frame| render(frame, state))?;
+        if needs_draw {
+            terminal.draw(|frame| render(frame, state))?;
+            dirty = false;
+            needs_draw = false;
+        }
         if state.should_quit {
             break;
         }
@@ -341,15 +402,20 @@ async fn run_event_loop(
                         while let Ok(extra) = rx.try_recv() {
                             state.apply_event(extra);
                         }
+                        dirty = true;
                     }
                     None => rx_open = false,
                 }
             }
             maybe_input = input_rx.recv() => {
                 match maybe_input {
-                    Some(InputEvent::Key(key)) => state.handle_key(key),
+                    Some(InputEvent::Key(key)) => {
+                        state.handle_key(key);
+                        needs_draw = true;
+                    }
                     Some(InputEvent::Resize(w)) => {
                         state.set_chart_width(estimate_chart_width(w));
+                        needs_draw = true;
                     }
                     None => {
                         state.should_quit = true;
@@ -357,7 +423,11 @@ async fn run_event_loop(
                     }
                 }
             }
-            _ = frame_tick.tick() => {}
+            _ = frame_tick.tick() => {
+                if dirty {
+                    needs_draw = true;
+                }
+            }
         }
     }
 

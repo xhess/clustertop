@@ -79,6 +79,7 @@ pub fn delta(prev: &RawTick, cur: &RawTick) -> NodeSample {
         .collect();
 
     NodeSample {
+        timestamp_ms: 0,
         uptime_secs: cur.uptime_secs,
         interval_secs,
         rebooted,

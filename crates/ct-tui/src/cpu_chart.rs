@@ -315,7 +315,7 @@ fn blit_braille_cells(
     }
 }
 
-const fn braille_bit(dx: usize, dy_from_top: usize) -> u8 {
+pub(crate) const fn braille_bit(dx: usize, dy_from_top: usize) -> u8 {
     match (dx, dy_from_top) {
         (0, 0) => 0x01,
         (0, 1) => 0x02,
@@ -329,7 +329,7 @@ const fn braille_bit(dx: usize, dy_from_top: usize) -> u8 {
     }
 }
 
-fn braille_char(mask: u8) -> char {
+pub(crate) fn braille_char(mask: u8) -> char {
     char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ')
 }
 

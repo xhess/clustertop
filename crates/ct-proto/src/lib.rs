@@ -326,6 +326,9 @@ pub struct DiskSample {
 /// Computed node metrics derived from two consecutive [`RawTick`]s.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSample {
+    /// Wall-clock Unix timestamp in milliseconds when the sample was recorded (`0` if unset).
+    #[serde(default)]
+    pub timestamp_ms: u64,
     /// Current node uptime in seconds.
     pub uptime_secs: f64,
     /// Elapsed node uptime between the two ticks in seconds (`0.0` on reboot).
@@ -385,6 +388,7 @@ mod tests {
         assert_eq!(state_back, state);
 
         let sample = NodeSample {
+            timestamp_ms: 0,
             uptime_secs: 1234.5,
             interval_secs: 2.0,
             rebooted: false,

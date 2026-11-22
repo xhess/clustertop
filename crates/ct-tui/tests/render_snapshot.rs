@@ -1,20 +1,26 @@
 //! Snapshot and unit tests for the `ct-tui` theming engine and multi-node renderer.
 
+use std::collections::VecDeque;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ct_proto::{
     CoreSample, CpuSample, DiskSample, LoadAvg, MemSample, NetIfaceSample, NodeEvent, NodeId,
     NodeSample, NodeState, Tier,
 };
 use ct_tui::{
-    okabe_ito_color, render, CpuViewMode, Theme, ThemeColor, TuiState, OKABE_ITO_PALETTE,
+    aggregate_net_stats, is_whole_disk, okabe_ito_color, render, CpuViewMode, NetChartWidget,
+    Theme, ThemeColor, TuiState, OKABE_ITO_PALETTE,
 };
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::style::Color;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::widgets::Widget;
 use ratatui::Terminal;
 
 fn synthetic_sample() -> NodeSample {
     NodeSample {
+        timestamp_ms: 0,
         uptime_secs: 3725.0,
         interval_secs: 2.0,
         rebooted: false,
@@ -416,9 +422,17 @@ fn min_one_dot_height_vs_zero_load_and_256_color_and_adversarial_samples() {
         });
     }
     let zero_buf = render_to_buffer(&state, 80, 24);
+    let cpu_has_braille = (1..10u16).any(|y| {
+        (0..80u16).any(|x| {
+            zero_buf[(x, y)]
+                .symbol()
+                .chars()
+                .any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+        })
+    });
     assert!(
-        !has_braille(&zero_buf),
-        "expected no braille dots when all nodes are at 0.0%"
+        !cpu_has_braille,
+        "expected no CPU braille dots when all nodes are at 0.0%"
     );
 
     // Tiny non-zero load (0.5% on 1 of 16 total cores) -> minimum 1-dot height renders braille
@@ -502,4 +516,369 @@ fn multi_node_renders_panic_free_across_sizes_and_modes() {
             let _ = render_to_string(&state, w, h);
         }
     }
+}
+
+fn three_node_state(truecolor: bool) -> TuiState {
+    let nodes = vec![
+        NodeId::new("node-a"),
+        NodeId::new("node-b"),
+        NodeId::new("node-c"),
+    ];
+    let mut state = TuiState::new(nodes.clone(), Theme::btop_default());
+    state.truecolor = truecolor;
+
+    for node in &nodes {
+        state.apply_event(NodeEvent::StateChanged {
+            node: node.clone(),
+            state: NodeState::Up { tier: Tier::Tier0 },
+        });
+    }
+
+    let make_sample = |cores: usize, base_pct: f64, rx: f64, tx: f64, disk_name: &str| {
+        let mut s = sample_with_cores(cores, base_pct);
+        if let Some(cpu) = &mut s.cpu {
+            for (i, c) in cpu.cores.iter_mut().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    c.total_pct = ((base_pct + (i as f64) * 10.0) % 100.0).max(5.0);
+                }
+            }
+        }
+        s.net = vec![NetIfaceSample {
+            name: "eth0".to_owned(),
+            rx_bytes_per_sec: rx,
+            tx_bytes_per_sec: tx,
+            rx_packets_per_sec: 120.0,
+            tx_packets_per_sec: 80.0,
+            rx_errs_per_sec: 0.0,
+            tx_errs_per_sec: 0.0,
+        }];
+        s.disks = vec![DiskSample {
+            name: disk_name.to_owned(),
+            read_bytes_per_sec: 512.0 * 1024.0,
+            write_bytes_per_sec: 256.0 * 1024.0,
+            reads_per_sec: 25.0,
+            writes_per_sec: 12.0,
+            util_pct: 37.5,
+        }];
+        s
+    };
+
+    for tick in 0..12 {
+        let factor = f64::from(tick + 1);
+        state.apply_event(NodeEvent::Sample {
+            node: NodeId::new("node-a"),
+            sample: make_sample(4, 20.0, 2048.0 * factor, 1024.0 * factor, "sda"),
+        });
+        state.apply_event(NodeEvent::Sample {
+            node: NodeId::new("node-b"),
+            sample: make_sample(4, 55.0, 4096.0 * factor, 2048.0 * factor, "nvme0n1"),
+        });
+        state.apply_event(NodeEvent::Sample {
+            node: NodeId::new("node-c"),
+            sample: make_sample(8, 80.0, 8192.0 * factor, 4096.0 * factor, "vda"),
+        });
+    }
+
+    state
+}
+
+#[test]
+fn per_core_heatmap_mem_net_disk_render_all_nodes() {
+    let state = three_node_state(true);
+    let buf = render_to_buffer(&state, 100, 32);
+    let screen = buffer_to_string(&buf);
+
+    // All four lower panels + CPU panel are present.
+    assert!(screen.contains("CPU [stacked]"));
+    assert!(screen.contains("Cores"));
+    assert!(screen.contains("Memory"));
+    assert!(screen.contains("Net"));
+    assert!(screen.contains("Disk"));
+
+    // Heatmap: node labels use Okabe-Ito colors, and core cells use gradient background colors.
+    let c0 = okabe_ito_color(0, true);
+    let c2 = okabe_ito_color(2, true);
+    assert!(buf.content().iter().any(|cell| cell.fg == c0));
+    assert!(buf.content().iter().any(|cell| cell.fg == c2));
+
+    let grad_mid = state.theme.gradient_color(55.0, true);
+    let grad_high = state.theme.gradient_color(80.0, true);
+    assert!(
+        buf.content().iter().any(|cell| cell.bg == grad_mid),
+        "expected mid-gradient heatmap background cell {grad_mid:?}"
+    );
+    assert!(
+        buf.content().iter().any(|cell| cell.bg == grad_high),
+        "expected high-gradient heatmap background cell {grad_high:?}"
+    );
+
+    // Memory dense bars + totals.
+    assert!(screen.contains('■'));
+    assert!(screen.contains("6.0GiB"));
+
+    // Net mirrored braille + rates.
+    assert!(screen.contains('▲'));
+    assert!(screen.contains('▼'));
+    assert!(has_braille(&buf));
+
+    // Disk devices + rates.
+    assert!(screen.contains("sda"));
+    assert!(screen.contains("nvme0n1"));
+    assert!(screen.contains("vda"));
+    assert!(screen.contains("37.5%"));
+}
+
+#[test]
+fn tabs_and_help_overlay_keybindings_and_rendering() {
+    let mut state = three_node_state(true);
+    assert_eq!(state.active_tab, 0);
+    assert_eq!(state.tab_count(), 4);
+
+    let all_screen = render_to_string(&state, 100, 30);
+    assert!(all_screen.contains("[All]"));
+
+    // Tab -> node-a (index 1)
+    state.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(state.active_tab, 1);
+    let tab_one_screen = render_to_string(&state, 100, 30);
+    assert!(tab_one_screen.contains("[node-a]"));
+    assert!(tab_one_screen.contains("Up (Tier0)"));
+    assert!(tab_one_screen.contains("sda"));
+    assert!(!tab_one_screen.contains("nvme0n1"));
+
+    // '3' -> tab index 2 (node-b)
+    state.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert_eq!(state.active_tab, 2);
+    let tab_two_screen = render_to_string(&state, 100, 30);
+    assert!(tab_two_screen.contains("[node-b]"));
+    assert!(tab_two_screen.contains("nvme0n1"));
+
+    // BackTab -> back to node-a (index 1), Left -> All (index 0)
+    state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert_eq!(state.active_tab, 1);
+    state.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(state.active_tab, 0);
+
+    // Out-of-range digit '9' is ignored
+    state.handle_key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
+    assert_eq!(state.active_tab, 0);
+
+    // '?' toggles Help overlay on, Esc closes it
+    assert!(!state.show_help);
+    state.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert!(state.show_help);
+    let help_screen = render_to_string(&state, 100, 30);
+    assert!(help_screen.contains("Help"));
+    assert!(help_screen.contains("Next tab"));
+    assert!(help_screen.contains("Quit clustertop"));
+
+    state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!state.show_help);
+}
+
+#[test]
+fn truecolor_false_uses_256_color_across_theme_and_heatmap() {
+    let state = three_node_state(false);
+    let buf = render_to_buffer(&state, 100, 30);
+
+    for cell in buf.content() {
+        assert!(
+            !matches!(cell.fg, Color::Rgb(_, _, _)),
+            "unexpected truecolor fg {:?} when truecolor=false",
+            cell.fg
+        );
+        assert!(
+            !matches!(cell.bg, Color::Rgb(_, _, _)),
+            "unexpected truecolor bg {:?} when truecolor=false",
+            cell.bg
+        );
+    }
+
+    let grad_high_256 = state.theme.gradient_color(80.0, false);
+    assert!(matches!(grad_high_256, Color::Indexed(_)));
+    assert!(
+        buf.content().iter().any(|cell| cell.bg == grad_high_256),
+        "expected 256-color heatmap bg {grad_high_256:?}"
+    );
+}
+
+#[test]
+fn panic_free_across_sizes_tabs_and_help_overlay() {
+    let mut state = three_node_state(true);
+    for tab in 0..state.tab_count() {
+        state.select_tab(tab);
+        for help in [false, true] {
+            state.show_help = help;
+            for (w, h) in [(0, 0), (1, 1), (20, 5), (80, 24), (120, 40)] {
+                let _ = render_to_string(&state, w, h);
+            }
+        }
+    }
+}
+
+#[test]
+fn is_whole_disk_filters_partitions_and_virtual_devices() {
+    assert!(is_whole_disk("sda"));
+    assert!(!is_whole_disk("sda1"));
+    assert!(!is_whole_disk("sda12"));
+    assert!(is_whole_disk("nvme0n1"));
+    assert!(!is_whole_disk("nvme0n1p1"));
+    assert!(!is_whole_disk("loop0"));
+    assert!(is_whole_disk("mmcblk0"));
+    assert!(!is_whole_disk("mmcblk0p2"));
+    assert!(is_whole_disk("vda"));
+    assert!(!is_whole_disk("vda1"));
+    assert!(is_whole_disk("hda"));
+    assert!(!is_whole_disk("hda1"));
+    assert!(is_whole_disk("xvda"));
+    assert!(!is_whole_disk("xvda1"));
+    assert!(!is_whole_disk("ram0"));
+    assert!(!is_whole_disk("zram0"));
+    assert!(!is_whole_disk(""));
+}
+
+#[test]
+fn all_view_disk_panel_shows_all_nodes_and_filters_partitions() {
+    let nodes = vec![
+        NodeId::new("node-a"),
+        NodeId::new("node-b"),
+        NodeId::new("node-c"),
+        NodeId::new("node-d"),
+    ];
+    let mut state = TuiState::new(nodes.clone(), Theme::btop_default());
+    for (idx, node) in nodes.iter().enumerate() {
+        state.apply_event(NodeEvent::StateChanged {
+            node: node.clone(),
+            state: NodeState::Up { tier: Tier::Tier0 },
+        });
+        let mut s = synthetic_sample();
+        #[allow(clippy::cast_precision_loss)]
+        let util = 10.0 + (idx as f64) * 15.0;
+        s.disks = vec![
+            DiskSample {
+                name: "loop0".to_owned(),
+                read_bytes_per_sec: 100.0,
+                write_bytes_per_sec: 100.0,
+                reads_per_sec: 1.0,
+                writes_per_sec: 1.0,
+                util_pct: 99.0,
+            },
+            DiskSample {
+                name: "sda".to_owned(),
+                read_bytes_per_sec: 1024.0 * 1024.0,
+                write_bytes_per_sec: 512.0 * 1024.0,
+                reads_per_sec: 10.0,
+                writes_per_sec: 5.0,
+                util_pct: util,
+            },
+            DiskSample {
+                name: "sda1".to_owned(),
+                read_bytes_per_sec: 512.0 * 1024.0,
+                write_bytes_per_sec: 256.0 * 1024.0,
+                reads_per_sec: 5.0,
+                writes_per_sec: 2.0,
+                util_pct: util,
+            },
+            DiskSample {
+                name: "sda2".to_owned(),
+                read_bytes_per_sec: 512.0 * 1024.0,
+                write_bytes_per_sec: 256.0 * 1024.0,
+                reads_per_sec: 5.0,
+                writes_per_sec: 3.0,
+                util_pct: util,
+            },
+            DiskSample {
+                name: "sdb".to_owned(),
+                read_bytes_per_sec: 2048.0 * 1024.0,
+                write_bytes_per_sec: 1024.0 * 1024.0,
+                reads_per_sec: 20.0,
+                writes_per_sec: 10.0,
+                util_pct: util * 0.5,
+            },
+            DiskSample {
+                name: "sdb1".to_owned(),
+                read_bytes_per_sec: 2048.0 * 1024.0,
+                write_bytes_per_sec: 1024.0 * 1024.0,
+                reads_per_sec: 20.0,
+                writes_per_sec: 10.0,
+                util_pct: util * 0.5,
+            },
+        ];
+        state.apply_event(NodeEvent::Sample {
+            node: node.clone(),
+            sample: s,
+        });
+    }
+
+    let screen = render_to_string(&state, 120, 32);
+    for node in &nodes {
+        assert!(
+            screen.contains(node.as_str()),
+            "expected node {} in All view Disk panel",
+            node.as_str()
+        );
+    }
+    assert!(!screen.contains("sda1"));
+    assert!(!screen.contains("sda2"));
+    assert!(!screen.contains("sdb1"));
+    assert!(!screen.contains("loop0"));
+    assert!(screen.contains('■'));
+    assert!(screen.contains('□'));
+}
+
+#[test]
+fn net_chart_and_aggregate_align_by_timestamp_bucket() {
+    let make_net_sample = |ts_ms: u64, rx: f64, tx: f64| -> NodeSample {
+        let mut s = synthetic_sample();
+        s.timestamp_ms = ts_ms;
+        s.net = vec![NetIfaceSample {
+            name: "eth0".to_owned(),
+            rx_bytes_per_sec: rx,
+            tx_bytes_per_sec: tx,
+            rx_packets_per_sec: 10.0,
+            tx_packets_per_sec: 10.0,
+            rx_errs_per_sec: 0.0,
+            tx_errs_per_sec: 0.0,
+        }];
+        s
+    };
+
+    // node-a has 3 samples across buckets 1, 2, 3; node-b has 2 samples across buckets 1, 2.
+    let mut h_a = VecDeque::new();
+    h_a.push_back(make_net_sample(2_000, 100.0, 50.0));
+    h_a.push_back(make_net_sample(4_000, 400.0, 200.0));
+    h_a.push_back(make_net_sample(6_000, 150.0, 75.0));
+
+    let mut h_b = VecDeque::new();
+    h_b.push_back(make_net_sample(2_000, 100.0, 50.0));
+    h_b.push_back(make_net_sample(4_000, 500.0, 300.0));
+
+    let histories = vec![&h_a, &h_b];
+    let agg = aggregate_net_stats(&histories);
+
+    // Bucket 2 (4_000ms) is the peak: 400+500 = 900 rx, 200+300 = 500 tx.
+    assert!((agg.peak_rx - 900.0).abs() < f64::EPSILON);
+    assert!((agg.peak_tx - 500.0).abs() < f64::EPSILON);
+
+    // Bucket 3 (6_000ms) is the latest: only node-a has ticked into bucket 3 (150 rx, 75 tx),
+    // and node-b's bucket 2 sample is NOT shifted into bucket 3.
+    assert!((agg.cur_rx - 150.0).abs() < f64::EPSILON);
+    assert!((agg.cur_tx - 75.0).abs() < f64::EPSILON);
+
+    // Render NetChartWidget into a TestBackend buffer and verify braille output is deterministic.
+    let backend = TestBackend::new(10, 4);
+    let mut terminal = Terminal::new(backend).expect("create TestBackend terminal");
+    terminal
+        .draw(|frame| {
+            NetChartWidget {
+                histories: histories.clone(),
+                tx_color: Color::Yellow,
+                rx_color: Color::Blue,
+                bg_style: Style::default(),
+            }
+            .render(Rect::new(0, 0, 10, 4), frame.buffer_mut());
+        })
+        .expect("draw NetChartWidget");
+    assert!(has_braille(terminal.backend().buffer()));
 }
