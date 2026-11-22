@@ -1,0 +1,32 @@
+#!/bin/sh
+# commit-msg hook: enforce `type(scope)!: subject` (see docs/versioning.md, ADR 0009).
+# Install with: scripts/install-hooks.sh
+set -eu
+msg_file=$1
+subject=$(grep -v '^#' "$msg_file" | sed -n '/[^[:space:]]/{p;q;}')
+
+case $subject in
+  "Merge "*|"Revert \""*|"fixup! "*|"squash! "*|"amend! "*) exit 0 ;;
+esac
+
+types='feat|fix|doc|chore|refactor|test|ci|perf|style'
+if printf '%s\n' "$subject" | grep -Eq "^($types)(\([a-z0-9._/-]+\))?!?: [^[:space:]].*"; then
+  len=$(printf '%s' "$subject" | wc -m)
+  if [ "$len" -gt 100 ]; then
+    echo "commit-msg: subject is $len chars (max 100)." >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+cat >&2 <<EOF
+commit-msg: invalid subject:
+  $subject
+Expected: type(scope)!: subject   (scope and ! optional)
+Types:    ${types}
+Examples: feat(tui): add per-node tabs
+          fix: handle ssh reconnect
+          feat(proto)!: change handshake
+See docs/versioning.md.
+EOF
+exit 1

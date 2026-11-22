@@ -1,6 +1,6 @@
 # ADR 0006: Issue, ADR and release tracking in-repo
 ## Status
-Accepted
+Accepted; amended by ADR 0009 (commit type `bug` dropped, versioning details)
 ## Date
 2026-11-22
 ## Context
