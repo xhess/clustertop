@@ -1,0 +1,191 @@
+//! Integration tests for `LocalShTransport`, session framing/state machine, and `collect_once`.
+
+use std::io;
+use std::time::Duration;
+
+use clustertop::headless::{all_succeeded, collect_once};
+use clustertop::session::{run_node_session, NodeEvent, SessionConfig};
+use clustertop::transport::{spawn_command, LocalShTransport, SpawnedProbe, Transport};
+use ct_proto::{DownReason, NodeId, NodeState, Tier};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+#[derive(Clone)]
+struct InlineShTransport {
+    script: &'static str,
+}
+
+impl Transport for InlineShTransport {
+    fn spawn(&self, _node: &NodeId, interval_secs: f64) -> io::Result<SpawnedProbe> {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", self.script]);
+        spawn_command(cmd, interval_secs)
+    }
+}
+
+#[tokio::test]
+async fn local_sh_transport_collects_real_proc_sample() {
+    let nodes = vec![NodeId::new("node-a")];
+    let results = collect_once(&nodes, 0.05, Duration::from_secs(5), |_| LocalShTransport).await;
+
+    assert_eq!(results.len(), 1);
+    assert!(all_succeeded(&results), "unexpected result: {results:?}");
+    assert_eq!(results[0].state, NodeState::Up { tier: Tier::Tier0 });
+
+    let sample = results[0].sample.as_ref().expect("sample");
+    assert!(sample.uptime_secs > 0.0);
+    assert!(sample.cpu.is_some());
+    assert!(sample.mem.is_some());
+}
+
+#[tokio::test]
+async fn session_detects_reboot_and_resets_baseline() {
+    let script = r"
+printf 'CTPROBE 1\n'
+printf '@T 100.0 10.0\n==> /proc/uptime <==\n100.0 10.0\n==> /proc/loadavg <==\n0.10 0.10 0.10 1/100 1\n@E\n'
+printf '@T 102.0 11.0\n==> /proc/uptime <==\n102.0 11.0\n==> /proc/loadavg <==\n0.20 0.10 0.10 1/100 2\n@E\n'
+printf '@T 5.0 1.0\n==> /proc/uptime <==\n5.0 1.0\n==> /proc/loadavg <==\n0.30 0.10 0.10 1/100 3\n@E\n'
+sleep 2
+";
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let node = NodeId::new("node-a");
+    let handle = tokio::spawn(run_node_session(
+        node,
+        InlineShTransport { script },
+        SessionConfig::new(0.5),
+        tx,
+    ));
+
+    let mut samples = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while samples.len() < 2 {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out")
+            .expect("channel closed");
+        if let NodeEvent::Sample { sample, .. } = ev {
+            samples.push(sample);
+        }
+    }
+
+    handle.abort();
+
+    assert!(!samples[0].rebooted);
+    assert!((samples[0].interval_secs - 2.0).abs() < 1e-6);
+    assert!(samples[1].rebooted);
+    assert!(samples[1].interval_secs.abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn session_transitions_connecting_up_stale_up() {
+    let script = r"
+printf 'CTPROBE 1\n'
+printf '@T 10.0 1.0\n==> /proc/uptime <==\n10.0 1.0\n@E\n'
+sleep 0.35
+printf '@T 10.4 1.1\n==> /proc/uptime <==\n10.4 1.1\n@E\n'
+sleep 2
+";
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let node = NodeId::new("node-b");
+    let mut cfg = SessionConfig::new(0.05);
+    cfg.stale_multiplier = 3.0; // 150ms stale window
+
+    let handle = tokio::spawn(run_node_session(
+        node,
+        InlineShTransport { script },
+        cfg,
+        tx,
+    ));
+
+    let mut states = Vec::new();
+    let mut got_sample = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !got_sample {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out")
+            .expect("channel closed");
+        match ev {
+            NodeEvent::StateChanged { state, .. } => states.push(state),
+            NodeEvent::Sample { .. } => got_sample = true,
+        }
+    }
+
+    handle.abort();
+
+    assert_eq!(
+        states,
+        vec![
+            NodeState::Connecting,
+            NodeState::Up { tier: Tier::Tier0 },
+            NodeState::Stale,
+            NodeState::Up { tier: Tier::Tier0 },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn collect_once_reports_auth_failed_and_probe_error() {
+    let nodes = vec![NodeId::new("node-a"), NodeId::new("node-b")];
+    let results = collect_once(&nodes, 0.1, Duration::from_secs(3), |node| {
+        if node.as_str() == "node-a" {
+            InlineShTransport {
+                script: "echo 'Permission denied (publickey).' >&2; exit 255",
+            }
+        } else {
+            InlineShTransport {
+                script: "printf 'CTPROBE 999\n'",
+            }
+        }
+    })
+    .await;
+
+    assert!(!all_succeeded(&results));
+    assert!(matches!(
+        results[0].state,
+        NodeState::Down {
+            reason: DownReason::AuthFailed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        results[1].state,
+        NodeState::Down {
+            reason: DownReason::ProbeError(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn probe_error_kills_streaming_child_without_hanging() {
+    let nodes = vec![NodeId::new("node-a")];
+    let results = collect_once(&nodes, 0.1, Duration::from_secs(2), |_| InlineShTransport {
+        script: "printf 'CTPROBE 999\n'; sleep 30",
+    })
+    .await;
+
+    assert!(!all_succeeded(&results));
+    assert!(matches!(
+        results[0].state,
+        NodeState::Down {
+            reason: DownReason::ProbeError(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn collect_once_handles_duplicate_nodes_and_empty_input() {
+    assert!(!all_succeeded(&[]));
+
+    let nodes = vec![NodeId::new("node-a"), NodeId::new("node-a")];
+    let results = collect_once(&nodes, 0.05, Duration::from_secs(5), |_| LocalShTransport).await;
+
+    assert_eq!(results.len(), 2);
+    assert!(all_succeeded(&results), "unexpected results: {results:?}");
+    assert!(results[0].sample.is_some());
+    assert!(results[1].sample.is_some());
+}
