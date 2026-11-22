@@ -74,12 +74,26 @@ impl Drop for SpawnedProbe {
 
 /// Spawns a Tier 0 probe process for a target node.
 pub trait Transport: Send + Sync {
-    /// Starts the probe process for `node` with sampling interval `interval_secs`.
+    /// Starts an arbitrary POSIX `sh` probe `script` for `node` with sampling interval `interval_secs`.
     ///
     /// # Errors
     ///
     /// Returns an `io::Error` if the child process cannot be spawned.
-    fn spawn(&self, node: &NodeId, interval_secs: f64) -> io::Result<SpawnedProbe>;
+    fn spawn_script(
+        &self,
+        node: &NodeId,
+        script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe>;
+
+    /// Starts the default [`PROBE_SCRIPT`] for `node` with sampling interval `interval_secs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if the child process cannot be spawned.
+    fn spawn(&self, node: &NodeId, interval_secs: f64) -> io::Result<SpawnedProbe> {
+        self.spawn_script(node, PROBE_SCRIPT, interval_secs)
+    }
 }
 
 /// Local `sh -s` transport for `localhost` and integration tests.
@@ -87,10 +101,15 @@ pub trait Transport: Send + Sync {
 pub struct LocalShTransport;
 
 impl Transport for LocalShTransport {
-    fn spawn(&self, _node: &NodeId, interval_secs: f64) -> io::Result<SpawnedProbe> {
+    fn spawn_script(
+        &self,
+        _node: &NodeId,
+        script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe> {
         let mut cmd = Command::new("sh");
         cmd.arg("-s");
-        spawn_command(cmd, interval_secs)
+        spawn_command_with_script(cmd, script, interval_secs)
     }
 }
 
@@ -99,7 +118,12 @@ impl Transport for LocalShTransport {
 pub struct SshTransport;
 
 impl Transport for SshTransport {
-    fn spawn(&self, node: &NodeId, interval_secs: f64) -> io::Result<SpawnedProbe> {
+    fn spawn_script(
+        &self,
+        node: &NodeId,
+        script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe> {
         let mut cmd = Command::new("ssh");
         cmd.args([
             "-T",
@@ -115,7 +139,7 @@ impl Transport for SshTransport {
             node.as_str(),
             "sh -s",
         ]);
-        spawn_command(cmd, interval_secs)
+        spawn_command_with_script(cmd, script, interval_secs)
     }
 }
 
@@ -125,7 +149,21 @@ impl Transport for SshTransport {
 /// # Errors
 ///
 /// Returns an `io::Error` if spawning `cmd` fails.
-pub fn spawn_command(mut cmd: Command, interval_secs: f64) -> io::Result<SpawnedProbe> {
+pub fn spawn_command(cmd: Command, interval_secs: f64) -> io::Result<SpawnedProbe> {
+    spawn_command_with_script(cmd, PROBE_SCRIPT, interval_secs)
+}
+
+/// Spawns `cmd` with piped stdio, writes `CT_INTERVAL=<n>\n` + `script`
+/// to stdin, closes stdin, and captures up to [`MAX_STDERR_BYTES`] of stderr.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if spawning `cmd` fails.
+pub fn spawn_command_with_script(
+    mut cmd: Command,
+    script: &str,
+    interval_secs: f64,
+) -> io::Result<SpawnedProbe> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -146,9 +184,10 @@ pub fn spawn_command(mut cmd: Command, interval_secs: f64) -> io::Result<Spawned
         .ok_or_else(|| io::Error::other("missing child stderr"))?;
 
     let preamble = format!("CT_INTERVAL={interval_secs}\n");
+    let script_bytes = script.as_bytes().to_vec();
     let stdin_task = tokio::spawn(async move {
         let _ = stdin.write_all(preamble.as_bytes()).await;
-        let _ = stdin.write_all(PROBE_SCRIPT.as_bytes()).await;
+        let _ = stdin.write_all(&script_bytes).await;
         let _ = stdin.shutdown().await;
     });
 

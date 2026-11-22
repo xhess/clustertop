@@ -1,15 +1,19 @@
 //! Pure ratatui rendering functions for the multi-node TUI.
 
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 
-use ct_proto::{DiskSample, DownReason, MemSample, NodeId, NodeSample, NodeState, Tier};
+use ct_proto::{
+    DiskSample, DownReason, MemSample, NodeId, NodeSample, NodeState, ProcessSample, Tier,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{CpuViewMode, NodeView, TuiState};
+use crate::app::{CpuViewMode, NodeView, ProcSort, TuiState};
 use crate::cpu_chart::{CpuChartWidget, CpuSeries};
 use crate::net_chart::{aggregate_net_stats, NetChartWidget};
 use crate::theme::{okabe_ito_color, Theme, ThemeColor};
@@ -218,6 +222,11 @@ fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
+    if state.show_processes {
+        render_body_with_processes(frame, area, state);
+        return;
+    }
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
@@ -264,6 +273,56 @@ fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
         render_memory_panel(frame, sub_rows[1], state);
     } else {
         render_cores_panel(frame, bottom, state);
+    }
+}
+
+fn render_body_with_processes(frame: &mut Frame, area: Rect, state: &TuiState) {
+    if area.height >= 14 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(28),
+                Constraint::Percentage(32),
+                Constraint::Percentage(40),
+            ])
+            .split(area);
+
+        render_cpu_panel(frame, rows[0], state);
+
+        let mid = rows[1];
+        if mid.width >= 76 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(34),
+                    Constraint::Percentage(33),
+                    Constraint::Percentage(33),
+                ])
+                .split(mid);
+            render_memory_panel(frame, cols[0], state);
+            render_net_panel(frame, cols[1], state);
+            render_disk_panel(frame, cols[2], state);
+        } else if mid.width >= 48 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(mid);
+            render_memory_panel(frame, cols[0], state);
+            render_net_panel(frame, cols[1], state);
+        } else {
+            render_memory_panel(frame, mid, state);
+        }
+
+        render_processes_panel(frame, rows[2], state);
+    } else if area.height >= 8 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .split(area);
+        render_cpu_panel(frame, rows[0], state);
+        render_processes_panel(frame, rows[1], state);
+    } else {
+        render_processes_panel(frame, area, state);
     }
 }
 
@@ -1168,20 +1227,55 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         .add_modifier(Modifier::BOLD);
     let label_style = Style::default().fg(tc(theme.muted, truecolor));
 
-    let line = Line::from(vec![
-        Span::styled(" q", key_style),
-        Span::styled(" quit  ", label_style),
-        Span::styled("Tab/1-9", key_style),
-        Span::styled(" tabs  ", label_style),
-        Span::styled("c", key_style),
-        Span::styled(" cpu  ", label_style),
-        Span::styled("t", key_style),
-        Span::styled(" theme  ", label_style),
-        Span::styled("?", key_style),
-        Span::styled(" help", label_style),
-        Span::styled(" │ ", Style::default().fg(tc(theme.border, truecolor))),
-        Span::styled(format!("theme: {}", theme.name), label_style),
-    ]);
+    let line = if state.proc_filter_active {
+        Line::from(vec![
+            Span::styled(" /", key_style),
+            Span::styled(
+                format!("{}_  ", state.proc_filter),
+                Style::default().fg(tc(theme.fg, truecolor)),
+            ),
+            Span::styled("Enter", key_style),
+            Span::styled(" apply  ", label_style),
+            Span::styled("Esc", key_style),
+            Span::styled(" clear", label_style),
+        ])
+    } else if state.show_processes {
+        Line::from(vec![
+            Span::styled(" q", key_style),
+            Span::styled(" quit  ", label_style),
+            Span::styled("p", key_style),
+            Span::styled(" procs  ", label_style),
+            Span::styled("s", key_style),
+            Span::styled(" sort  ", label_style),
+            Span::styled("r", key_style),
+            Span::styled(" rev  ", label_style),
+            Span::styled("/", key_style),
+            Span::styled(" filter  ", label_style),
+            Span::styled("T", key_style),
+            Span::styled(" tree  ", label_style),
+            Span::styled("t", key_style),
+            Span::styled(" theme  ", label_style),
+            Span::styled("?", key_style),
+            Span::styled(" help", label_style),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" q", key_style),
+            Span::styled(" quit  ", label_style),
+            Span::styled("Tab/1-9", key_style),
+            Span::styled(" tabs  ", label_style),
+            Span::styled("c", key_style),
+            Span::styled(" cpu  ", label_style),
+            Span::styled("p", key_style),
+            Span::styled(" procs  ", label_style),
+            Span::styled("t", key_style),
+            Span::styled(" theme  ", label_style),
+            Span::styled("?", key_style),
+            Span::styled(" help", label_style),
+            Span::styled(" │ ", Style::default().fg(tc(theme.border, truecolor))),
+            Span::styled(format!("theme: {}", theme.name), label_style),
+        ])
+    };
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(tc(theme.bg, truecolor))),
         area,
@@ -1191,8 +1285,8 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
 fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let popup_w = area.width.min(54);
-    let popup_h = area.height.min(12);
+    let popup_w = area.width.min(56);
+    let popup_h = area.height.min(18);
     if popup_w < 6 || popup_h < 4 {
         return;
     }
@@ -1234,6 +1328,22 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
         Line::from(vec![
             Span::styled("c            ", key_style),
             Span::styled("Toggle CPU stacked / normalized", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("p            ", key_style),
+            Span::styled("Toggle merged process table", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("s / r        ", key_style),
+            Span::styled("Cycle / reverse process sort", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("/            ", key_style),
+            Span::styled("Filter processes (Enter/Esc)", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("T            ", key_style),
+            Span::styled("Toggle per-node process tree", desc_style),
         ]),
         Line::from(vec![
             Span::styled("t            ", key_style),
@@ -1359,5 +1469,299 @@ fn format_bytes_rate(bytes_per_sec: f64) -> String {
         format!("{:.1}KiB", bytes_per_sec / KIB)
     } else {
         format!("{bytes_per_sec:.0}B")
+    }
+}
+
+struct ProcRow<'a> {
+    node_idx: usize,
+    node: &'a NodeId,
+    proc: &'a ProcessSample,
+    prefix: String,
+}
+
+fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let visible = visible_nodes(state);
+    let rows = build_process_rows(&visible, state);
+
+    let dir_arrow = if state.proc_sort_desc { "↓" } else { "↑" };
+    let mut title = format!(
+        "Processes ({}) [{}{}]",
+        rows.len(),
+        state.proc_sort.label(),
+        dir_arrow
+    );
+    if state.proc_tree {
+        title.push_str(" [tree]");
+    }
+    if state.proc_filter_active {
+        let _ = write!(title, " [/{}_]", state.proc_filter);
+    } else if !state.proc_filter.is_empty() {
+        let _ = write!(title, " [/{}]", state.proc_filter);
+    }
+
+    let block = theme.block_for(&title, truecolor);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 12 || inner.height == 0 {
+        return;
+    }
+
+    let show_node_col = state.active_tab == 0;
+    let hdr_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+
+    let mut lines = Vec::with_capacity(usize::from(inner.height));
+    let header = if show_node_col {
+        format!(
+            "{:<8} {:>6} {:<8} {:>6} {:>7} {} {}",
+            "NODE", "PID", "USER", "CPU%", "MEM", "S", "COMMAND"
+        )
+    } else {
+        format!(
+            "{:>6} {:<8} {:>6} {:>7} {} {}",
+            "PID", "USER", "CPU%", "MEM", "S", "COMMAND"
+        )
+    };
+    lines.push(Line::from(Span::styled(header, hdr_style)));
+
+    let max_rows = usize::from(inner.height.saturating_sub(1));
+    if rows.is_empty() && max_rows > 0 {
+        let msg = if state.proc_filter.is_empty() {
+            " (waiting for process scan...)"
+        } else {
+            " (no matching processes)"
+        };
+        lines.push(Line::from(Span::styled(msg, muted_style)));
+    } else {
+        for row in rows.into_iter().take(max_rows) {
+            let p = row.proc;
+            let cpu_pct = if p.cpu_pct.is_finite() {
+                p.cpu_pct.clamp(0.0, 9999.9)
+            } else {
+                0.0
+            };
+            let cpu_s = format!("{cpu_pct:>5.1}%");
+            let mem_s = format!("{:>7}", format_bytes(p.mem_bytes));
+            let user_s = truncate_pad(&p.user, 8);
+            let cmd_s = format!("{}{}", row.prefix, p.command);
+
+            let mut spans = Vec::with_capacity(6);
+            if show_node_col {
+                let node_color = okabe_ito_color(row.node_idx, truecolor);
+                spans.push(Span::styled(
+                    format!("{} ", truncate_pad(row.node.as_str(), 8)),
+                    Style::default().fg(node_color),
+                ));
+            }
+            spans.push(Span::styled(
+                format!("{:>6} {} {} {} {} ", p.pid, user_s, cpu_s, mem_s, p.state),
+                fg_style,
+            ));
+            spans.push(Span::styled(cmd_s, fg_style));
+            lines.push(Line::from(spans));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn truncate_pad(s: &str, width: usize) -> String {
+    let char_count = s.chars().count();
+    if char_count <= width {
+        format!("{s:<width$}")
+    } else if width > 1 {
+        let mut out: String = s.chars().take(width - 1).collect();
+        out.push('~');
+        out
+    } else {
+        s.chars().take(width).collect()
+    }
+}
+
+fn matches_proc_filter(node: &NodeId, proc: &ProcessSample, filter_lower: &str) -> bool {
+    if filter_lower.is_empty() {
+        return true;
+    }
+    proc.command.to_ascii_lowercase().contains(filter_lower)
+        || proc.user.to_ascii_lowercase().contains(filter_lower)
+        || node.as_str().to_ascii_lowercase().contains(filter_lower)
+        || proc.pid.to_string().contains(filter_lower)
+}
+
+fn build_process_rows<'a>(
+    visible: &[(usize, &'a NodeId, &'a NodeView)],
+    state: &TuiState,
+) -> Vec<ProcRow<'a>> {
+    let filter_lower = state.proc_filter.trim().to_ascii_lowercase();
+
+    if !state.proc_tree {
+        let mut rows = Vec::new();
+        for &(node_idx, node, view) in visible {
+            for proc in &view.processes {
+                if matches_proc_filter(node, proc, &filter_lower) {
+                    rows.push(ProcRow {
+                        node_idx,
+                        node,
+                        proc,
+                        prefix: String::new(),
+                    });
+                }
+            }
+        }
+        rows.sort_by(|a, b| cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc));
+        return rows;
+    }
+
+    let mut rows = Vec::new();
+    for &(node_idx, node, view) in visible {
+        let filtered: Vec<&ProcessSample> = view
+            .processes
+            .iter()
+            .filter(|p| matches_proc_filter(node, p, &filter_lower))
+            .collect();
+        let pid_set: HashSet<u32> = filtered.iter().map(|p| p.pid).collect();
+        let mut children: HashMap<u32, Vec<&ProcessSample>> = HashMap::new();
+        let mut roots: Vec<&ProcessSample> = Vec::new();
+
+        for p in &filtered {
+            if p.ppid == 0 || p.ppid == p.pid || !pid_set.contains(&p.ppid) {
+                roots.push(p);
+            } else {
+                children.entry(p.ppid).or_default().push(p);
+            }
+        }
+
+        roots.sort_by(|a, b| cmp_proc_sample(a, b, state.proc_sort, state.proc_sort_desc));
+        for list in children.values_mut() {
+            list.sort_by(|a, b| cmp_proc_sample(a, b, state.proc_sort, state.proc_sort_desc));
+        }
+
+        let mut visited: HashSet<u32> = HashSet::with_capacity(filtered.len());
+        for root in roots {
+            append_tree_rows(
+                node_idx,
+                node,
+                root,
+                "",
+                true,
+                true,
+                &children,
+                &mut visited,
+                &mut rows,
+            );
+        }
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_tree_rows<'a>(
+    node_idx: usize,
+    node: &'a NodeId,
+    proc: &'a ProcessSample,
+    ancestor_prefix: &str,
+    is_root: bool,
+    is_last: bool,
+    children: &HashMap<u32, Vec<&'a ProcessSample>>,
+    visited: &mut HashSet<u32>,
+    out: &mut Vec<ProcRow<'a>>,
+) {
+    if !visited.insert(proc.pid) {
+        return;
+    }
+    let prefix = if is_root {
+        String::new()
+    } else if is_last {
+        format!("{ancestor_prefix}└─ ")
+    } else {
+        format!("{ancestor_prefix}├─ ")
+    };
+    out.push(ProcRow {
+        node_idx,
+        node,
+        proc,
+        prefix,
+    });
+
+    if let Some(kids) = children.get(&proc.pid) {
+        let next_ancestor = if is_root {
+            String::new()
+        } else if is_last {
+            format!("{ancestor_prefix}   ")
+        } else {
+            format!("{ancestor_prefix}│  ")
+        };
+        let last_idx = kids.len().saturating_sub(1);
+        for (i, kid) in kids.iter().enumerate() {
+            append_tree_rows(
+                node_idx,
+                node,
+                kid,
+                &next_ancestor,
+                false,
+                i == last_idx,
+                children,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+fn cmp_proc_row(a: &ProcRow<'_>, b: &ProcRow<'_>, sort: ProcSort, desc: bool) -> Ordering {
+    match sort {
+        ProcSort::Node => {
+            let node_ord = if desc {
+                b.node.cmp(a.node)
+            } else {
+                a.node.cmp(b.node)
+            };
+            node_ord
+                .then_with(|| b.proc.cpu_pct.total_cmp(&a.proc.cpu_pct))
+                .then_with(|| a.proc.pid.cmp(&b.proc.pid))
+        }
+        other => {
+            let ord =
+                cmp_proc_sample(a.proc, b.proc, other, false).then_with(|| a.node.cmp(b.node));
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+    }
+}
+
+fn cmp_proc_sample(a: &ProcessSample, b: &ProcessSample, sort: ProcSort, desc: bool) -> Ordering {
+    let ord = match sort {
+        ProcSort::Cpu => a
+            .cpu_pct
+            .total_cmp(&b.cpu_pct)
+            .then_with(|| a.pid.cmp(&b.pid)),
+        ProcSort::Mem => a
+            .mem_bytes
+            .cmp(&b.mem_bytes)
+            .then_with(|| a.pid.cmp(&b.pid)),
+        ProcSort::Pid => a.pid.cmp(&b.pid),
+        ProcSort::Node => a
+            .cpu_pct
+            .total_cmp(&b.cpu_pct)
+            .then_with(|| a.pid.cmp(&b.pid)),
+        ProcSort::Command => a
+            .command
+            .to_ascii_lowercase()
+            .cmp(&b.command.to_ascii_lowercase())
+            .then_with(|| a.pid.cmp(&b.pid)),
+    };
+    if desc {
+        ord.reverse()
+    } else {
+        ord
     }
 }

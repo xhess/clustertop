@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use clap::Parser;
 use clustertop::headless::{all_succeeded, collect_once};
-use clustertop::session::{run_node_session, SessionConfig};
+use clustertop::session::{run_node_session, run_proc_scan_manager, SessionConfig};
 use clustertop::transport::{LocalShTransport, SpawnedProbe, SshTransport, Transport};
 use ct_proto::{NodeId, NodeState};
 use ct_tui::{run_tui, Theme, TuiState};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -76,10 +76,15 @@ fn is_local_node(host: &str) -> bool {
 }
 
 impl Transport for NodeTransport {
-    fn spawn(&self, node: &NodeId, interval_secs: f64) -> io::Result<SpawnedProbe> {
+    fn spawn_script(
+        &self,
+        node: &NodeId,
+        script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe> {
         match self {
-            Self::Local(t) => t.spawn(node, interval_secs),
-            Self::Ssh(t) => t.spawn(node, interval_secs),
+            Self::Local(t) => t.spawn_script(node, script, interval_secs),
+            Self::Ssh(t) => t.spawn_script(node, script, interval_secs),
         }
     }
 }
@@ -120,46 +125,7 @@ async fn main() -> ExitCode {
         .collect();
 
     if !cli.once {
-        let mut tui_nodes = Vec::new();
-        for n in nodes {
-            if !tui_nodes.contains(&n) {
-                tui_nodes.push(n);
-            }
-        }
-        if tui_nodes.is_empty() {
-            tui_nodes.push(NodeId::from("localhost"));
-        }
-        let (tx, rx) = mpsc::channel(64 * tui_nodes.len().max(1));
-        let config = SessionConfig::new(cli.interval);
-        let mut session_tasks = Vec::with_capacity(tui_nodes.len());
-        for session_node in &tui_nodes {
-            let node_clone = session_node.clone();
-            let tx_clone = tx.clone();
-            session_tasks.push(tokio::spawn(async move {
-                run_node_session(
-                    node_clone.clone(),
-                    NodeTransport::for_node(&node_clone),
-                    config,
-                    tx_clone,
-                )
-                .await;
-            }));
-        }
-        drop(tx);
-
-        let mut tui_state = TuiState::new(tui_nodes, theme);
-        let res = run_tui(&mut tui_state, rx).await;
-        for task in session_tasks {
-            task.abort();
-        }
-
-        return match res {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: TUI failed: {err}");
-                ExitCode::FAILURE
-            }
-        };
+        return run_tui_mode(nodes, cli.interval, theme).await;
     }
 
     if nodes.is_empty() {
@@ -202,6 +168,64 @@ async fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+async fn run_tui_mode(nodes: Vec<NodeId>, interval_secs: f64, theme: Theme) -> ExitCode {
+    let mut tui_nodes = Vec::new();
+    for n in nodes {
+        if !tui_nodes.contains(&n) {
+            tui_nodes.push(n);
+        }
+    }
+    if tui_nodes.is_empty() {
+        tui_nodes.push(NodeId::from("localhost"));
+    }
+    let (tx, rx) = mpsc::channel(64 * tui_nodes.len().max(1));
+    let config = SessionConfig::new(interval_secs);
+    let mut session_tasks = Vec::with_capacity(tui_nodes.len());
+    for session_node in &tui_nodes {
+        let node_clone = session_node.clone();
+        let tx_clone = tx.clone();
+        session_tasks.push(tokio::spawn(async move {
+            run_node_session(
+                node_clone.clone(),
+                NodeTransport::for_node(&node_clone),
+                config,
+                tx_clone,
+            )
+            .await;
+        }));
+    }
+    let (proc_visible_tx, proc_visible_rx) = watch::channel(false);
+    let proc_tx = tx.clone();
+    let proc_nodes = tui_nodes.clone();
+    let proc_manager_task = tokio::spawn(async move {
+        run_proc_scan_manager(
+            proc_nodes,
+            NodeTransport::for_node,
+            config,
+            proc_tx,
+            proc_visible_rx,
+        )
+        .await;
+    });
+    drop(tx);
+
+    let mut tui_state = TuiState::new(tui_nodes, theme);
+    tui_state.set_proc_visible_tx(proc_visible_tx);
+    let res = run_tui(&mut tui_state, rx).await;
+    proc_manager_task.abort();
+    for task in session_tasks {
+        task.abort();
+    }
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: TUI failed: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

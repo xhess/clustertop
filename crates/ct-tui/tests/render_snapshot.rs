@@ -882,3 +882,176 @@ fn net_chart_and_aggregate_align_by_timestamp_bucket() {
         .expect("draw NetChartWidget");
     assert!(has_braille(terminal.backend().buffer()));
 }
+
+fn sample_processes_state() -> TuiState {
+    let nodes = vec![NodeId::new("node-a"), NodeId::new("node-b")];
+    let mut state = TuiState::new(nodes, Theme::builtin("btop-default").unwrap());
+    for (i, n) in ["node-a", "node-b"].iter().enumerate() {
+        let node = NodeId::new(*n);
+        state.apply_event(NodeEvent::StateChanged {
+            node: node.clone(),
+            state: NodeState::Up { tier: Tier::Tier0 },
+        });
+        let mut s = synthetic_sample();
+        s.timestamp_ms = (i as u64 + 1) * 2000;
+        state.apply_event(NodeEvent::Sample { node, sample: s });
+    }
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-a"),
+        processes: vec![
+            ct_proto::ProcessSample {
+                pid: 1,
+                ppid: 0,
+                uid: 0,
+                user: "root".to_owned(),
+                cpu_pct: 1.0,
+                mem_bytes: 16 * 1024 * 1024,
+                state: 'S',
+                command: "/sbin/init".to_owned(),
+            },
+            ct_proto::ProcessSample {
+                pid: 42,
+                ppid: 1,
+                uid: 1000,
+                user: "alice".to_owned(),
+                cpu_pct: 65.5,
+                mem_bytes: 128 * 1024 * 1024,
+                state: 'R',
+                command: "python3 -m worker".to_owned(),
+            },
+            ct_proto::ProcessSample {
+                pid: 99,
+                ppid: 42,
+                uid: 1000,
+                user: "alice".to_owned(),
+                cpu_pct: 5.0,
+                mem_bytes: 32 * 1024 * 1024,
+                state: 'S',
+                command: "worker-child".to_owned(),
+            },
+        ],
+    });
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-b"),
+        processes: vec![ct_proto::ProcessSample {
+            pid: 10,
+            ppid: 1,
+            uid: 0,
+            user: "root".to_owned(),
+            cpu_pct: 25.0,
+            mem_bytes: 512 * 1024 * 1024,
+            state: 'S',
+            command: "postgres: writer".to_owned(),
+        }],
+    });
+    state
+}
+
+#[test]
+fn process_toggle_notifies_watch_and_clears_when_hidden() {
+    let (vis_tx, vis_rx) = tokio::sync::watch::channel(false);
+    let mut state = sample_processes_state();
+    state.set_proc_visible_tx(vis_tx);
+    assert!(!state.show_processes);
+    assert!(!*vis_rx.borrow());
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    assert!(state.show_processes);
+    assert!(*vis_rx.borrow());
+
+    let screen = render_to_string(&state, 100, 30);
+    assert!(screen.contains("Processes (4)"));
+    assert!(screen.contains("python3 -m worker"));
+    assert!(screen.contains("postgres: writer"));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    assert!(!state.show_processes);
+    assert!(!*vis_rx.borrow());
+    assert_eq!(state.nodes[&NodeId::new("node-a")].processes, []);
+    assert_eq!(state.nodes[&NodeId::new("node-b")].processes, []);
+}
+
+#[test]
+fn process_sort_reverse_and_filter_controls() {
+    let mut state = sample_processes_state();
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+
+    // Default sort: Cpu desc -> python3 (65.5%) before postgres (25.0%).
+    let s1 = render_to_string(&state, 100, 30);
+    let python_pos = s1.find("python3 -m worker").unwrap();
+    let postgres_pos = s1.find("postgres: writer").unwrap();
+    assert!(python_pos < postgres_pos);
+
+    // Cycle sort (`s` -> Mem desc): postgres (512MiB) before python3 (128MiB).
+    state.handle_key(KeyEvent::from(KeyCode::Char('s')));
+    assert_eq!(state.proc_sort, ct_tui::ProcSort::Mem);
+    let s2 = render_to_string(&state, 100, 30);
+    assert!(s2.find("postgres: writer").unwrap() < s2.find("python3 -m worker").unwrap());
+
+    // Reverse sort (`r` -> Mem asc): init (16MiB) before postgres (512MiB).
+    state.handle_key(KeyEvent::from(KeyCode::Char('r')));
+    assert!(!state.proc_sort_desc);
+    let s3 = render_to_string(&state, 100, 30);
+    assert!(s3.find("/sbin/init").unwrap() < s3.find("postgres: writer").unwrap());
+
+    // Enter `/` filter mode, type "POST", accept with Enter.
+    state.handle_key(KeyEvent::from(KeyCode::Char('/')));
+    assert!(state.proc_filter_active);
+    for ch in ['P', 'O', 'S', 'T'] {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(!state.proc_filter_active);
+    assert_eq!(state.proc_filter, "POST");
+    let s4 = render_to_string(&state, 100, 30);
+    assert!(s4.contains("Processes (1)"));
+    assert!(s4.contains("postgres: writer"));
+    assert!(!s4.contains("python3 -m worker"));
+
+    // Re-enter `/` and press Esc to clear filter.
+    state.handle_key(KeyEvent::from(KeyCode::Char('/')));
+    state.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(!state.proc_filter_active);
+    assert_eq!(state.proc_filter, "");
+    let s5 = render_to_string(&state, 100, 30);
+    assert!(s5.contains("Processes (4)"));
+}
+
+#[test]
+fn process_tree_toggle_renders_tree_and_keeps_lowercase_t_for_theme() {
+    let mut state = sample_processes_state();
+    let initial_theme = state.theme.name.clone();
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('T')));
+    assert!(state.proc_tree);
+    assert_eq!(state.theme.name, initial_theme);
+
+    let screen = render_to_string(&state, 100, 30);
+    assert!(screen.contains("[tree]"));
+    assert!(screen.contains("└─ python3 -m worker") || screen.contains("├─ python3 -m worker"));
+    assert!(screen.contains("└─ worker-child"));
+
+    // Lowercase `t` cycles theme without toggling tree.
+    state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    assert_ne!(state.theme.name, initial_theme);
+    assert!(state.proc_tree);
+}
+
+#[test]
+fn process_view_renders_cleanly_at_80x24_and_panic_free_on_tiny_terminals() {
+    let mut state = sample_processes_state();
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('T')));
+
+    let screen_80x24 = render_to_string(&state, 80, 24);
+    assert!(screen_80x24.contains("Processes (4)"));
+    assert!(screen_80x24.contains("python3"));
+
+    for (w, h) in [(0, 0), (1, 1), (20, 5), (40, 12), (80, 24)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).expect("create TestBackend");
+        terminal
+            .draw(|frame| render(frame, &state))
+            .expect("panic-free render with processes visible");
+    }
+}

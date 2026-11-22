@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 /// Version of the Tier 0 POSIX `sh` probe script output format.
 pub const PROBE_SCRIPT_VERSION: u32 = 1;
 
+/// Version of the Tier 0 on-demand POSIX `sh` process probe script output format.
+pub const PROC_PROBE_SCRIPT_VERSION: u32 = 1;
+
 /// Opaque identifier for a monitored cluster node (typically its SSH host alias).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -347,6 +350,27 @@ pub struct NodeSample {
     pub disks: Vec<DiskSample>,
 }
 
+/// Computed resource usage and metadata for a single OS process on a node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessSample {
+    /// Process ID.
+    pub pid: u32,
+    /// Parent process ID.
+    pub ppid: u32,
+    /// Real user ID from `/proc/[pid]/status`.
+    pub uid: u32,
+    /// Resolved username from `/etc/passwd`, or numeric UID string if unmapped.
+    pub user: String,
+    /// CPU utilization percentage over the sampling interval (`0.0..=100.0 * cores`).
+    pub cpu_pct: f64,
+    /// Resident set size (RSS) in bytes.
+    pub mem_bytes: u64,
+    /// Process state character from `/proc/[pid]/stat` (e.g. `'R'`, `'S'`, `'D'`, `'Z'`).
+    pub state: char,
+    /// Command line from `/proc/[pid]/cmdline`, or `[comm]` fallback.
+    pub command: String,
+}
+
 /// Events emitted by a per-node collection session task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NodeEvent {
@@ -363,6 +387,13 @@ pub enum NodeEvent {
         node: NodeId,
         /// Computed sample.
         sample: NodeSample,
+    },
+    /// A new process list snapshot was computed from the on-demand process scan.
+    Processes {
+        /// Target node identifier.
+        node: NodeId,
+        /// Active processes on the node.
+        processes: Vec<ProcessSample>,
     },
 }
 
@@ -451,5 +482,26 @@ mod tests {
         };
         assert_eq!(j.total(), 1000);
         assert_eq!(j.active(), 180);
+    }
+
+    #[test]
+    fn process_sample_and_event_round_trip_json() {
+        let ev = NodeEvent::Processes {
+            node: NodeId::new("node-a"),
+            processes: vec![ProcessSample {
+                pid: 42,
+                ppid: 1,
+                uid: 1000,
+                user: "alice".to_owned(),
+                cpu_pct: 12.5,
+                mem_bytes: 64 * 1024 * 1024,
+                state: 'R',
+                command: "/usr/bin/python3 -m http.server".to_owned(),
+            }],
+        };
+        let json = serde_json::to_string(&ev).expect("serialize NodeEvent::Processes");
+        let back: NodeEvent =
+            serde_json::from_str(&json).expect("deserialize NodeEvent::Processes");
+        assert_eq!(back, ev);
     }
 }

@@ -16,7 +16,12 @@ struct InlineShTransport {
 }
 
 impl Transport for InlineShTransport {
-    fn spawn(&self, _node: &NodeId, interval_secs: f64) -> io::Result<SpawnedProbe> {
+    fn spawn_script(
+        &self,
+        _node: &NodeId,
+        _script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe> {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", self.script]);
         spawn_command(cmd, interval_secs)
@@ -110,6 +115,7 @@ sleep 2
         match ev {
             NodeEvent::StateChanged { state, .. } => states.push(state),
             NodeEvent::Sample { .. } => got_sample = true,
+            NodeEvent::Processes { .. } => {}
         }
     }
 
@@ -188,4 +194,50 @@ async fn collect_once_handles_duplicate_nodes_and_empty_input() {
     assert!(all_succeeded(&results), "unexpected results: {results:?}");
     assert!(results[0].sample.is_some());
     assert!(results[1].sample.is_some());
+}
+
+#[tokio::test]
+async fn proc_scan_manager_spawns_only_while_visible() {
+    use clustertop::session::run_proc_scan_manager;
+    use tokio::sync::watch;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let (vis_tx, vis_rx) = watch::channel(false);
+    let mgr = tokio::spawn(run_proc_scan_manager(
+        vec![NodeId::new("node-a"), NodeId::new("node-a")],
+        |_| LocalShTransport,
+        SessionConfig::new(0.05),
+        tx,
+        vis_rx,
+    ));
+
+    // When hidden, no process events should arrive.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), rx.recv())
+            .await
+            .is_err(),
+        "expected no process events while hidden"
+    );
+
+    // Show processes: should receive NodeEvent::Processes for node-a.
+    vis_tx.send(true).unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for process event")
+        .expect("channel closed unexpectedly");
+    match ev {
+        NodeEvent::Processes { node, processes } => {
+            assert_eq!(node, NodeId::new("node-a"));
+            assert!(!processes.is_empty(), "expected at least one local process");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Hide processes and drop sender: manager should exit cleanly without hanging.
+    vis_tx.send(false).unwrap();
+    drop(vis_tx);
+    tokio::time::timeout(Duration::from_secs(2), mgr)
+        .await
+        .expect("proc scan manager did not exit cleanly")
+        .expect("proc scan manager task panicked");
 }

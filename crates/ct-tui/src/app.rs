@@ -11,10 +11,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ct_proto::{NodeEvent, NodeId, NodeSample, NodeState};
+use ct_proto::{NodeEvent, NodeId, NodeSample, NodeState, ProcessSample};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, MissedTickBehavior};
 
 use crate::cpu_chart::estimate_chart_width;
@@ -57,6 +57,48 @@ impl CpuViewMode {
     }
 }
 
+/// Sort column for the merged process table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcSort {
+    /// Sort by CPU percentage.
+    #[default]
+    Cpu,
+    /// Sort by resident memory bytes.
+    Mem,
+    /// Sort by process ID.
+    Pid,
+    /// Sort by node identifier.
+    Node,
+    /// Sort by command string.
+    Command,
+}
+
+impl ProcSort {
+    /// Cycles to the next process sort column.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Cpu => Self::Mem,
+            Self::Mem => Self::Pid,
+            Self::Pid => Self::Node,
+            Self::Node => Self::Command,
+            Self::Command => Self::Cpu,
+        }
+    }
+
+    /// Short human-readable label for the sort column.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Mem => "mem",
+            Self::Pid => "pid",
+            Self::Node => "node",
+            Self::Command => "cmd",
+        }
+    }
+}
+
 /// Per-node state, latest sample, and live ring buffer.
 #[derive(Debug, Clone)]
 pub struct NodeView {
@@ -66,6 +108,8 @@ pub struct NodeView {
     pub latest: Option<NodeSample>,
     /// Ring buffer of recent samples (oldest first), bounded by `TuiState::history_cap`.
     pub history: VecDeque<NodeSample>,
+    /// Latest on-demand process snapshot for this node (empty when process table is hidden).
+    pub processes: Vec<ProcessSample>,
 }
 
 impl NodeView {
@@ -76,6 +120,7 @@ impl NodeView {
             state: NodeState::Connecting,
             latest: None,
             history: VecDeque::with_capacity(cap),
+            processes: Vec::new(),
         }
     }
 
@@ -106,6 +151,7 @@ impl NodeView {
 
 /// Multi-node TUI application state.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TuiState {
     /// Nodes in config/CLI order.
     pub node_order: Vec<NodeId>,
@@ -123,6 +169,20 @@ pub struct TuiState {
     pub active_tab: usize,
     /// Whether the centered help overlay is currently visible.
     pub show_help: bool,
+    /// Whether the merged process table is currently visible (drives on-demand scan).
+    pub show_processes: bool,
+    /// Active sort column for the process table.
+    pub proc_sort: ProcSort,
+    /// Whether process sorting is descending (`true`) or ascending (`false`).
+    pub proc_sort_desc: bool,
+    /// Case-insensitive filter string for the process table.
+    pub proc_filter: String,
+    /// Whether `/` filter input mode is currently active.
+    pub proc_filter_active: bool,
+    /// Whether per-node `ppid` tree indentation (`T`) is enabled.
+    pub proc_tree: bool,
+    /// Optional watch channel notifying the on-demand process scan manager.
+    proc_visible_tx: Option<watch::Sender<bool>>,
     /// Set to `true` when the user requests exit (`q` or `Ctrl-C`).
     pub should_quit: bool,
 }
@@ -148,8 +208,51 @@ impl TuiState {
             truecolor: supports_truecolor(),
             active_tab: 0,
             show_help: false,
+            show_processes: false,
+            proc_sort: ProcSort::default(),
+            proc_sort_desc: true,
+            proc_filter: String::new(),
+            proc_filter_active: false,
+            proc_tree: false,
+            proc_visible_tx: None,
             should_quit: false,
         }
+    }
+
+    /// Attaches a `watch::Sender<bool>` notified whenever `show_processes` changes.
+    pub fn set_proc_visible_tx(&mut self, tx: watch::Sender<bool>) {
+        let _ = tx.send(self.show_processes);
+        self.proc_visible_tx = Some(tx);
+    }
+
+    /// Toggles process table visibility (`p`), clearing cached processes when hidden
+    /// and notifying the on-demand scan manager.
+    pub fn toggle_processes(&mut self) {
+        self.show_processes = !self.show_processes;
+        if !self.show_processes {
+            self.proc_filter_active = false;
+            for view in self.nodes.values_mut() {
+                view.processes.clear();
+            }
+        }
+        if let Some(tx) = &self.proc_visible_tx {
+            let _ = tx.send(self.show_processes);
+        }
+    }
+
+    /// Cycles the process table sort column (`s`).
+    pub fn cycle_proc_sort(&mut self) {
+        self.proc_sort = self.proc_sort.cycle();
+    }
+
+    /// Reverses the process table sort direction (`r`).
+    pub fn reverse_proc_sort(&mut self) {
+        self.proc_sort_desc = !self.proc_sort_desc;
+    }
+
+    /// Toggles per-node `ppid` tree indentation (`T`).
+    pub fn toggle_proc_tree(&mut self) {
+        self.proc_tree = !self.proc_tree;
     }
 
     /// Total number of tabs (`All` + one tab per node).
@@ -210,6 +313,11 @@ impl TuiState {
                     view.push_sample(sample, self.history_cap);
                 }
             }
+            NodeEvent::Processes { node, processes } => {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    view.processes = processes;
+                }
+            }
         }
     }
 
@@ -237,7 +345,8 @@ impl TuiState {
     }
 
     /// Handles a terminal keyboard event (`q`/`Ctrl-C` quit, `t` theme, `c` CPU mode,
-    /// `Tab`/`BackTab`/`Left`/`Right`/`1..=9` tabs, `?`/`h`/`Esc` help).
+    /// `p` processes, `s`/`r`/`/`/`T` process controls, `Tab`/`BackTab`/`Left`/`Right`/`1..=9` tabs,
+    /// `?`/`h`/`Esc` help).
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -245,17 +354,46 @@ impl TuiState {
         let has_ctrl_or_alt = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
+        if matches!(key.code, KeyCode::Char('c' | 'C'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.should_quit = true;
+            return;
+        }
+        if self.proc_filter_active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.proc_filter.clear();
+                    self.proc_filter_active = false;
+                }
+                KeyCode::Enter => {
+                    self.proc_filter_active = false;
+                }
+                KeyCode::Backspace => {
+                    self.proc_filter.pop();
+                }
+                KeyCode::Char(c) if !has_ctrl_or_alt => {
+                    self.proc_filter.push(c);
+                }
+                _ => {}
             }
+            return;
+        }
+        match key.code {
             KeyCode::Char('q' | 'Q') if !has_ctrl_or_alt => self.should_quit = true,
             KeyCode::Esc if !has_ctrl_or_alt && self.show_help => {
                 self.show_help = false;
             }
             KeyCode::Char('?' | 'h' | 'H') if !has_ctrl_or_alt => self.toggle_help(),
             KeyCode::Char('c' | 'C') if !has_ctrl_or_alt => self.toggle_cpu_mode(),
-            KeyCode::Char('t' | 'T') if !has_ctrl_or_alt => self.cycle_theme(),
+            KeyCode::Char('t') if !has_ctrl_or_alt => self.cycle_theme(),
+            KeyCode::Char('T') if !has_ctrl_or_alt => self.toggle_proc_tree(),
+            KeyCode::Char('p' | 'P') if !has_ctrl_or_alt => self.toggle_processes(),
+            KeyCode::Char('s' | 'S') if !has_ctrl_or_alt => self.cycle_proc_sort(),
+            KeyCode::Char('r' | 'R') if !has_ctrl_or_alt => self.reverse_proc_sort(),
+            KeyCode::Char('/') if !has_ctrl_or_alt && self.show_processes => {
+                self.proc_filter_active = true;
+            }
             KeyCode::Tab | KeyCode::Right if !has_ctrl_or_alt => self.next_tab(),
             KeyCode::BackTab | KeyCode::Left if !has_ctrl_or_alt => self.prev_tab(),
             KeyCode::Char(d @ '1'..='9') if !has_ctrl_or_alt => {
