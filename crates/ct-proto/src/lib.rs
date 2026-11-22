@@ -1,1 +1,451 @@
-//! ct-proto (stub)
+//! Shared protocol types and data model for `clustertop`.
+//!
+//! This crate intentionally has no I/O, async runtime, or UI dependencies.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Version of the Tier 0 POSIX `sh` probe script output format.
+pub const PROBE_SCRIPT_VERSION: u32 = 1;
+
+/// Opaque identifier for a monitored cluster node (typically its SSH host alias).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NodeId(String);
+
+impl NodeId {
+    /// Creates a new `NodeId` from a string-like value.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Returns the node identifier as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for NodeId {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+}
+
+impl From<String> for NodeId {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl AsRef<str> for NodeId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Collection backend tier active for a node (see ADR 0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Tier {
+    /// Embedded POSIX `sh` probe over `ssh -T` (nothing installed remotely).
+    Tier0,
+    /// `ct agent --stdio` over SSH.
+    Tier1,
+    /// `ct agent --connect` to the local Unix socket daemon over SSH.
+    Tier2,
+}
+
+/// Reason a node session transitioned to [`NodeState::Down`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownReason {
+    /// SSH authentication failed (`BatchMode=yes`).
+    AuthFailed,
+    /// Host unreachable, DNS failure, or connection timed out.
+    HostUnreachable,
+    /// Remote probe or protocol error (includes truncated stderr/reason).
+    ProbeError(String),
+    /// Remote process exited unexpectedly with an optional exit code.
+    Exited(Option<i32>),
+    /// Any other connection or transport failure.
+    Other(String),
+}
+
+/// Connection and health state of a monitored node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeState {
+    /// Initial SSH/probe connection in progress.
+    Connecting,
+    /// Receiving ticks normally on the given backend tier.
+    Up {
+        /// Active collection tier.
+        tier: Tier,
+    },
+    /// No tick received within the expected staleness window.
+    Stale,
+    /// Disconnected and waiting to reconnect.
+    Down {
+        /// Failure cause.
+        reason: DownReason,
+        /// Monotonic or epoch timestamp in milliseconds when the next retry is scheduled.
+        retry_at_ms: u64,
+    },
+}
+
+/// Cumulative CPU time counters in `USER_HZ` jiffies from `/proc/stat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CpuJiffies {
+    /// Normal processes executing in user mode.
+    pub user: u64,
+    /// Niced processes executing in user mode.
+    pub nice: u64,
+    /// Processes executing in kernel mode.
+    pub system: u64,
+    /// Idle time.
+    pub idle: u64,
+    /// Waiting for I/O to complete.
+    pub iowait: u64,
+    /// Servicing hardware interrupts.
+    pub irq: u64,
+    /// Servicing softirqs.
+    pub softirq: u64,
+    /// Time spent in other operating systems (virtualized environments).
+    pub steal: u64,
+}
+
+impl CpuJiffies {
+    /// Sum of all CPU jiffy fields.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.user
+            .saturating_add(self.nice)
+            .saturating_add(self.system)
+            .saturating_add(self.idle)
+            .saturating_add(self.iowait)
+            .saturating_add(self.irq)
+            .saturating_add(self.softirq)
+            .saturating_add(self.steal)
+    }
+
+    /// Non-idle CPU jiffies (`total - idle - iowait`).
+    #[must_use]
+    pub const fn active(&self) -> u64 {
+        self.total()
+            .saturating_sub(self.idle)
+            .saturating_sub(self.iowait)
+    }
+}
+
+/// Per-core cumulative jiffies entry from `/proc/stat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreJiffies {
+    /// Logical CPU core ID (`cpu0` -> `0`).
+    pub id: u32,
+    /// Cumulative jiffies for this core.
+    pub jiffies: CpuJiffies,
+}
+
+/// Raw CPU counters parsed from `/proc/stat`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CpuRaw {
+    /// Aggregate `cpu` line.
+    pub total: CpuJiffies,
+    /// Per-core `cpu<N>` lines.
+    pub cores: Vec<CoreJiffies>,
+}
+
+/// Raw memory and swap counters in bytes parsed from `/proc/meminfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MemRaw {
+    /// Total usable physical RAM (`MemTotal`).
+    pub total_bytes: u64,
+    /// Unused physical RAM (`MemFree`).
+    pub free_bytes: u64,
+    /// Estimated available RAM (`MemAvailable`), if reported by the kernel.
+    pub available_bytes: Option<u64>,
+    /// Temporary storage for raw disk blocks (`Buffers`).
+    pub buffers_bytes: u64,
+    /// In-memory page cache (`Cached`).
+    pub cached_bytes: u64,
+    /// Total swap space (`SwapTotal`).
+    pub swap_total_bytes: u64,
+    /// Free swap space (`SwapFree`).
+    pub swap_free_bytes: u64,
+}
+
+/// System load averages from `/proc/loadavg`.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct LoadAvg {
+    /// 1-minute load average.
+    pub one: f64,
+    /// 5-minute load average.
+    pub five: f64,
+    /// 15-minute load average.
+    pub fifteen: f64,
+}
+
+/// Raw cumulative network interface counters from `/proc/net/dev`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetIfaceRaw {
+    /// Interface name (e.g. `eth0`, `lo`).
+    pub name: String,
+    /// Total bytes received.
+    pub rx_bytes: u64,
+    /// Total packets received.
+    pub rx_packets: u64,
+    /// Receive errors.
+    pub rx_errs: u64,
+    /// Received packets dropped.
+    pub rx_drop: u64,
+    /// Total bytes transmitted.
+    pub tx_bytes: u64,
+    /// Total packets transmitted.
+    pub tx_packets: u64,
+    /// Transmit errors.
+    pub tx_errs: u64,
+    /// Transmitted packets dropped.
+    pub tx_drop: u64,
+}
+
+/// Raw cumulative block device counters from `/proc/diskstats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskRaw {
+    /// Device name (e.g. `sda`, `nvme0n1`).
+    pub name: String,
+    /// Reads completed successfully.
+    pub reads_completed: u64,
+    /// 512-byte sectors read.
+    pub sectors_read: u64,
+    /// Writes completed successfully.
+    pub writes_completed: u64,
+    /// 512-byte sectors written.
+    pub sectors_written: u64,
+    /// Milliseconds spent doing I/Os (field 13 of `/proc/diskstats`).
+    pub time_io_ms: u64,
+}
+
+/// Un-differenced counters from a single probe tick.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawTick {
+    /// Node uptime in seconds from `/proc/uptime`.
+    pub uptime_secs: f64,
+    /// Raw CPU counters from `/proc/stat`, if readable.
+    pub cpu: Option<CpuRaw>,
+    /// Raw memory counters from `/proc/meminfo`, if readable.
+    pub mem: Option<MemRaw>,
+    /// Load average from `/proc/loadavg`, if readable.
+    pub loadavg: Option<LoadAvg>,
+    /// Network interface counters from `/proc/net/dev`.
+    pub net: Vec<NetIfaceRaw>,
+    /// Block device counters from `/proc/diskstats`.
+    pub disks: Vec<DiskRaw>,
+}
+
+/// Computed per-core CPU utilization percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CoreSample {
+    /// Logical CPU core ID.
+    pub id: u32,
+    /// Active utilization percentage (`0.0..=100.0`).
+    pub total_pct: f64,
+}
+
+/// Computed CPU utilization percentages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CpuSample {
+    /// Aggregate active CPU utilization percentage (`0.0..=100.0`).
+    pub total_pct: f64,
+    /// User-space percentage (`user + nice`).
+    pub user_pct: f64,
+    /// Kernel-space percentage (`system + irq + softirq`).
+    pub system_pct: f64,
+    /// I/O wait percentage.
+    pub iowait_pct: f64,
+    /// Per-core utilization percentages.
+    pub cores: Vec<CoreSample>,
+}
+
+/// Computed memory and swap usage in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemSample {
+    /// Total physical RAM in bytes.
+    pub total_bytes: u64,
+    /// Used RAM in bytes (`total - available`).
+    pub used_bytes: u64,
+    /// Available RAM in bytes.
+    pub available_bytes: u64,
+    /// Total swap space in bytes.
+    pub swap_total_bytes: u64,
+    /// Used swap space in bytes.
+    pub swap_used_bytes: u64,
+}
+
+/// Computed network interface throughput rates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetIfaceSample {
+    /// Interface name.
+    pub name: String,
+    /// Receive throughput in bytes/sec.
+    pub rx_bytes_per_sec: f64,
+    /// Transmit throughput in bytes/sec.
+    pub tx_bytes_per_sec: f64,
+    /// Receive packet rate in packets/sec.
+    pub rx_packets_per_sec: f64,
+    /// Transmit packet rate in packets/sec.
+    pub tx_packets_per_sec: f64,
+    /// Receive error rate in errors/sec.
+    pub rx_errs_per_sec: f64,
+    /// Transmit error rate in errors/sec.
+    pub tx_errs_per_sec: f64,
+}
+
+/// Computed block device throughput and utilization rates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskSample {
+    /// Device name.
+    pub name: String,
+    /// Read throughput in bytes/sec.
+    pub read_bytes_per_sec: f64,
+    /// Write throughput in bytes/sec.
+    pub write_bytes_per_sec: f64,
+    /// Completed read operations per second.
+    pub reads_per_sec: f64,
+    /// Completed write operations per second.
+    pub writes_per_sec: f64,
+    /// Device busy percentage (`0.0..=100.0`).
+    pub util_pct: f64,
+}
+
+/// Computed node metrics derived from two consecutive [`RawTick`]s.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeSample {
+    /// Current node uptime in seconds.
+    pub uptime_secs: f64,
+    /// Elapsed node uptime between the two ticks in seconds (`0.0` on reboot).
+    pub interval_secs: f64,
+    /// True if node uptime decreased between ticks (node rebooted).
+    pub rebooted: bool,
+    /// Computed CPU percentages, if `/proc/stat` was available.
+    pub cpu: Option<CpuSample>,
+    /// Computed memory usage, if `/proc/meminfo` was available.
+    pub mem: Option<MemSample>,
+    /// Load averages, if `/proc/loadavg` was available.
+    pub loadavg: Option<LoadAvg>,
+    /// Computed per-interface network rates.
+    pub net: Vec<NetIfaceSample>,
+    /// Computed per-device disk rates.
+    pub disks: Vec<DiskSample>,
+}
+
+/// Events emitted by a per-node collection session task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NodeEvent {
+    /// The node's connection or health state changed.
+    StateChanged {
+        /// Target node identifier.
+        node: NodeId,
+        /// New node state.
+        state: NodeState,
+    },
+    /// A new metric sample was computed from two consecutive ticks.
+    Sample {
+        /// Target node identifier.
+        node: NodeId,
+        /// Computed sample.
+        sample: NodeSample,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_id_serializes_transparently() {
+        let id = NodeId::new("node-a");
+        let json = serde_json::to_string(&id).expect("serialize NodeId");
+        assert_eq!(json, "\"node-a\"");
+        let back: NodeId = serde_json::from_str(&json).expect("deserialize NodeId");
+        assert_eq!(back, id);
+    }
+
+    #[test]
+    fn node_state_and_sample_round_trip_json() {
+        let state = NodeState::Up { tier: Tier::Tier0 };
+        let state_json = serde_json::to_string(&state).expect("serialize NodeState");
+        let state_back: NodeState =
+            serde_json::from_str(&state_json).expect("deserialize NodeState");
+        assert_eq!(state_back, state);
+
+        let sample = NodeSample {
+            uptime_secs: 1234.5,
+            interval_secs: 2.0,
+            rebooted: false,
+            cpu: Some(CpuSample {
+                total_pct: 25.0,
+                user_pct: 15.0,
+                system_pct: 8.0,
+                iowait_pct: 2.0,
+                cores: vec![CoreSample {
+                    id: 0,
+                    total_pct: 25.0,
+                }],
+            }),
+            mem: Some(MemSample {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                used_bytes: 4 * 1024 * 1024 * 1024,
+                available_bytes: 12 * 1024 * 1024 * 1024,
+                swap_total_bytes: 0,
+                swap_used_bytes: 0,
+            }),
+            loadavg: Some(LoadAvg {
+                one: 0.5,
+                five: 0.4,
+                fifteen: 0.3,
+            }),
+            net: vec![NetIfaceSample {
+                name: "eth0".to_owned(),
+                rx_bytes_per_sec: 1024.0,
+                tx_bytes_per_sec: 512.0,
+                rx_packets_per_sec: 10.0,
+                tx_packets_per_sec: 5.0,
+                rx_errs_per_sec: 0.0,
+                tx_errs_per_sec: 0.0,
+            }],
+            disks: vec![DiskSample {
+                name: "sda".to_owned(),
+                read_bytes_per_sec: 4096.0,
+                write_bytes_per_sec: 8192.0,
+                reads_per_sec: 2.0,
+                writes_per_sec: 4.0,
+                util_pct: 1.5,
+            }],
+        };
+        let json = serde_json::to_string(&sample).expect("serialize NodeSample");
+        let back: NodeSample = serde_json::from_str(&json).expect("deserialize NodeSample");
+        assert_eq!(back, sample);
+    }
+
+    #[test]
+    fn cpu_jiffies_total_and_active() {
+        let j = CpuJiffies {
+            user: 100,
+            nice: 10,
+            system: 50,
+            idle: 800,
+            iowait: 20,
+            irq: 5,
+            softirq: 10,
+            steal: 5,
+        };
+        assert_eq!(j.total(), 1000);
+        assert_eq!(j.active(), 180);
+    }
+}
