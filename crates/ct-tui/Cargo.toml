@@ -7,5 +7,15 @@ publish.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[dependencies]
+crossterm.workspace = true
+ct-proto.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
