@@ -22,6 +22,7 @@ Parsers take text and return types so they are testable with fixtures; I/O lives
 
 ## Commands
 ```
+./scripts/check.sh
 cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
@@ -29,6 +30,10 @@ cargo fmt --all --check
 # release build (static):
 cargo build --release --target x86_64-unknown-linux-musl
 ```
+
+### Static musl target setup
+- Via `rustup`: `rustup target add x86_64-unknown-linux-musl` (and `musl-tools` / `musl` C toolchain if linking any C deps).
+- Via distro packages (without `rustup`): Arch Linux `pacman -S rust-musl`; Debian/Ubuntu `apt install musl-tools` alongside the musl stdlib target.
 
 ## Testing
 - Parser tests use captured fixtures under `crates/<crate>/tests/fixtures/<case>/` (copies of `/proc/stat`, `/proc/meminfo`, cgroup files...). Fixture hostnames/paths must be neutral (`node-a`).

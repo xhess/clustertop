@@ -1,0 +1,16 @@
+{
+  "fmt-and-sh-check": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd .. && rc=0 && { cargo fmt --all --check >&2 || rc=1; } && for f in scripts/*.sh .githooks/*; do [ -f \"$f\" ] || continue; sh -n \"$f\" >&2 || rc=1; done; printf '{}\\n'; exit \"$rc\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

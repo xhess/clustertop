@@ -1,1 +1,3 @@
-fn main() { println!("clustertop: not implemented yet"); }
+fn main() {
+    println!("clustertop: not implemented yet");
+}

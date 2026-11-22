@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run workspace checks before pushing.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+exec ./scripts/check.sh

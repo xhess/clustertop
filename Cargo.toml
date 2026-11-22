@@ -3,9 +3,18 @@ resolver = "2"
 members = ["crates/ct-proto", "crates/ct-collect", "crates/ct-agent", "crates/ct-tui", "crates/ct"]
 
 [workspace.package]
+# Keep edition 2021 with MSRV 1.85 for broad distro toolchain compatibility (e.g. Debian 13).
 edition = "2021"
+rust-version = "1.85"
 version = "2026.11.0"
 publish = false
 license = "MIT OR Apache-2.0"
 authors = ["xHeSs"]
 description = "Read-only multi-node btop-like TUI over SSH"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"

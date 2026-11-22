@@ -1,7 +1,8 @@
 # 0008: Developer tooling baseline
-- Status: open
+- Status: closed
 - Type: chore
 - Opened: 2026-11-22
+- Closed: 2026-11-22
 ## Description
 Pin toolchain expectations and add a single local check entry point before feature work starts.
 ## Acceptance criteria
@@ -12,3 +13,5 @@ Pin toolchain expectations and add a single local check entry point before featu
 - Optional: `.githooks/pre-push` running `scripts/check.sh`.
 ## Notes
 No CI forge chosen yet (no git remote). Revisit when the repo is published.
+## Resolution
+Pinned `edition = "2021"` and `rust-version = "1.85"` in `Cargo.toml`, added `[workspace.lints.rust]` (`unsafe_code = "forbid"`) and `[workspace.lints.clippy]` (`pedantic` warn, `module_name_repetitions = "allow"`), `rustfmt.toml`, `scripts/check.sh`, `.githooks/pre-push`, `.agents/hooks.json`, and musl setup docs in `.agents/skills/ct-development/SKILL.md`.
