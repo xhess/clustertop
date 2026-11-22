@@ -19,23 +19,25 @@ Combined CPU/memory/disk/network graphs, a merged process table and a per-contai
 | Tier | Remote needs | Mechanism |
 |---|---|---|
 | 0 | `sh` + `/proc` | embedded probe script streamed via `ssh -T` |
-| 1 | `ct` in `$PATH` | `ssh node ct agent --stdio` |
-| 2 | `ct` + systemd unit | read-only daemon on a unix socket, bridged by `ct agent --connect` |
+| 1 | `clustertop` in `$PATH` | `ssh node clustertop agent --stdio` |
+| 2 | `clustertop` + systemd units | read-only daemon (user `clustertop`) on a unix socket for group `clustertop` (ADR 0007), bridged by `clustertop agent --connect` |
 
-The TUI auto-detects the best tier per node.
+The TUI auto-detects the best tier per node. Root SSH users get full visibility already with Tier 1.
+
+The binary is installed as `clustertop`; `ct` is an optional symlink (ADR 0008).
 
 ## Language / layout
 
-Rust, static musl binary. Cargo workspace in [`crates/`](crates): `ct-proto`, `ct-collect`, `ct-agent`, `ct-tui`, `ct` (binary).
+Rust, static musl binary. Cargo workspace in [`crates/`](crates): `ct-proto`, `ct-collect`, `ct-agent`, `ct-tui`, `clustertop` (binary, in `crates/ct`).
 
 ## Project conventions
 
 - Docs: [`AGENTS.md`](AGENTS.md) (contributors and AI agents), [`ADR/`](ADR) (decisions), [`docs/`](docs).
 - Issues are plain markdown: `issues/` (open), `issues/closed/`, `issues/plans/`. See [`issues/README.md`](issues/README.md).
-- Commits use prefixes `feat|fix|bug|doc|chore|refactor|test|ci|perf|style`.
-- Versions: `vYYYY.MM.major.minor` git tags, see [`docs/versioning.md`](docs/versioning.md). Releases tracked in [`RELEASES.md`](RELEASES.md).
-- Packaging for distros (deb/pkg) and Ansible deployment live outside the program core; see [`ansible/`](ansible).
+- Commits use prefixes `feat|fix|doc|chore|refactor|test|ci|perf|style`, enforced by `.githooks/commit-msg` (run `scripts/install-hooks.sh` once).
+- Versions: `vYYYY.MM.major.minor` git tags, see [`docs/versioning.md`](docs/versioning.md). Releases tracked in [`RELEASES.md`](RELEASES.md), cut with `scripts/release.sh`.
+- Packaging (musl tarball, .deb, Arch PKGBUILD) and Ansible deployment live outside the program core (ADR 0008); see [`ansible/`](ansible).
 
 ## License
 
-Not yet chosen (see issue 0001).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Keep the [NOTICE](NOTICE) file when redistributing.

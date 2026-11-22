@@ -3,7 +3,7 @@
 Instructions for AI assistants and human contributors.
 
 ## What this is
-`clustertop` (`ct`): read-only multi-node btop-like TUI over SSH. Rust. Read [`README.md`](README.md) and [`ADR/`](ADR) first.
+`clustertop` (binary `clustertop`, optional alias `ct`): read-only multi-node btop-like TUI over SSH. Rust. Read [`README.md`](README.md) and [`ADR/`](ADR) first.
 
 ## Hard rules
 1. **Generic.** No hard-coded hostnames, IPs, or assumptions about any one user's cluster. Examples/tests use neutral names (`node-a`, `node-b`).
@@ -20,10 +20,13 @@ Instructions for AI assistants and human contributors.
 - `RELEASES.md`: one entry per release tag.
 
 ## Commits and versions
-- Message: `type(scope): subject`. Types: `feat fix bug doc chore refactor test ci perf style`.
-- Only `feat`, `fix`, `bug`, `perf` (and any `!`/`BREAKING CHANGE`) bump the version; see `docs/versioning.md`. Tag `vYYYY.MM.major.minor` and add a `RELEASES.md` entry.
-- `scripts/next-version.sh` computes the next tag.
+- Message: `type(scope): subject`. Types: `feat fix doc chore refactor test ci perf style` (enforced by `.githooks/commit-msg`; run `scripts/install-hooks.sh` once per clone).
+- Only `feat`, `fix`, `perf` (and any `!`/`BREAKING CHANGE`) bump the version; see `docs/versioning.md`. Tag `vYYYY.MM.major.minor` and add a `RELEASES.md` entry.
+- `scripts/next-version.sh` computes the next tag; `scripts/release.sh` (dry run by default, `--yes` to apply) updates Cargo version + `RELEASES.md`, commits and tags. Never push without the maintainer.
 - Reference issues as `#NNNN` in commit bodies; move closed issues to `issues/closed/`.
+
+## Skills
+Project skills in `.agents/skills/`: `ct-development`, `ct-issues-adrs`, `ct-release`, `ct-probe-authoring`. `CLAUDE.md`/`GEMINI.md` only point here.
 
 ## Build
 `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace`; release: musl target.
