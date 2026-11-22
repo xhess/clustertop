@@ -1,0 +1,32 @@
+# AGENTS.md: clustertop
+
+Instructions for AI assistants and human contributors.
+
+## What this is
+`clustertop` (`ct`): read-only multi-node btop-like TUI over SSH. Rust. Read [`README.md`](README.md) and [`ADR/`](ADR) first.
+
+## Hard rules
+1. **Generic.** No hard-coded hostnames, IPs, or assumptions about any one user's cluster. Examples/tests use neutral names (`node-a`, `node-b`).
+2. **Read-only.** The program, probes and agent must never modify remote state. No kill/restart/write APIs, ever, without a new ADR.
+3. **Linux only**, cgroup v2 first. No non-Linux support.
+4. **No history/persistence** of metrics. Live window only (ring buffers).
+5. Remote side: Tier 0 needs only POSIX `sh` + `/proc`. Never upload files to remote disks.
+6. The agent daemon must stay minimal: unix socket only, no network port, hardening via systemd.
+
+## Documentation hierarchy
+- `ADR/NNNN-kebab-title.md`: decisions (Status, Date, Context, Decision, Consequences). Immutable; supersede with a new ADR.
+- `docs/`: specs, protocol, versioning.
+- `issues/`: open issues; `issues/closed/`: done; `issues/plans/`: implementation plans. Format in `issues/README.md`.
+- `RELEASES.md`: one entry per release tag.
+
+## Commits and versions
+- Message: `type(scope): subject`. Types: `feat fix bug doc chore refactor test ci perf style`.
+- Only `feat`, `fix`, `bug`, `perf` (and any `!`/`BREAKING CHANGE`) bump the version; see `docs/versioning.md`. Tag `vYYYY.MM.major.minor` and add a `RELEASES.md` entry.
+- `scripts/next-version.sh` computes the next tag.
+- Reference issues as `#NNNN` in commit bodies; move closed issues to `issues/closed/`.
+
+## Build
+`cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace`; release: musl target.
+
+## Session handoff
+A local untracked `HANDOFF.md` may exist; read it at session start.

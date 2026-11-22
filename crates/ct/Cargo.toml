@@ -1,0 +1,9 @@
+[package]
+name = "ct"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ct"
+path = "src/main.rs"

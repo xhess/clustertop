@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/ct-proto", "crates/ct-collect", "crates/ct-agent", "crates/ct-tui", "crates/ct"]
+
+[workspace.package]
+edition = "2021"
+version = "0.0.0"
+publish = false
