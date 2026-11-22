@@ -1,5 +1,11 @@
 # Releases
 
+## v2026.11.0.3 (2026-11-22)
+
+### Features
+- feat(tui): add on-demand process scan and merged process table
+- feat(tui): add heatmap, mem/net/disk panels, tabs, and help overlay
+
 ## v2026.11.0.2 (2026-11-22)
 
 ### Features
