@@ -24,6 +24,7 @@ Write or update `HANDOFF.md` (gitignored, local to this workspace) with four con
      - Pass **file paths and issue/plan references** (e.g. `issues/plans/0002-ssh-session-manager.md`), never paste file contents into subagent prompts.
      - Have `ct-coder` close its own `./scripts/check.sh` loop before reporting back.
      - Reuse an idle subagent via `send_message` for follow-up fixes on the same slice; kill finished subagents via `manage_subagents` (`kill` / `kill_all`) once the slice is verified.
+     - **Prevent subagent context bloat**: For long-running tasks or multi-round fix loops, don't keep reusing the same subagent indefinitely—once a subagent's context grows large (~200–300k tokens or after several heavy iterations), kill it and spawn a fresh subagent with the current file/issue paths and a brief status summary.
      - Note that `ct-verifier` (`EnableWriteTools: false`) has no shell tool, so run `./scripts/check.sh` and `git status` in the coordinator or `ct-coder` before/after verification.
      - Use `/compact` if the coordinator context grows long.
 4. **Next**: Exact next milestone/issue and first concrete step.
