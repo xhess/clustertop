@@ -1055,3 +1055,31 @@ fn process_view_renders_cleanly_at_80x24_and_panic_free_on_tiny_terminals() {
             .expect("panic-free render with processes visible");
     }
 }
+
+#[test]
+fn custom_themes_cycle_alongside_builtins_and_render() {
+    let mut custom = Theme::btop_default();
+    custom.name = "solar-custom".to_owned();
+
+    let mut state = TuiState::new(vec![NodeId::new("node-a")], custom.clone())
+        .with_custom_themes(vec![custom.clone()]);
+
+    assert_eq!(state.theme.name, "solar-custom");
+    assert_eq!(
+        state.available_themes().len(),
+        Theme::builtin_names().len() + 1
+    );
+
+    // Pressing `t` wraps from the custom theme back to the first built-in,
+    // and cycling through all built-ins reaches the custom theme again.
+    state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    assert_eq!(state.theme.name, Theme::builtin_names()[0]);
+
+    for _ in 0..Theme::builtin_names().len() {
+        state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    }
+    assert_eq!(state.theme.name, "solar-custom");
+
+    let screen = render_to_string(&state, 80, 24);
+    assert!(screen.contains("node-a"));
+}

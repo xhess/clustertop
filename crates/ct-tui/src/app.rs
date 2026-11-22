@@ -163,6 +163,8 @@ pub struct TuiState {
     pub history_cap: usize,
     /// Active color theme.
     pub theme: Theme,
+    /// Available themes for `t` cycling (built-ins + custom themes).
+    themes: Vec<Theme>,
     /// Whether the terminal supports 24-bit truecolor (`COLORTERM`).
     pub truecolor: bool,
     /// Active tab index (`0` = `All`, `1..=node_order.len()` = per-node tab).
@@ -199,12 +201,20 @@ impl TuiState {
                 node_order.push(id);
             }
         }
+        let mut themes = Theme::all_builtins();
+        if !themes
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(&theme.name))
+        {
+            themes.push(theme.clone());
+        }
         Self {
             node_order,
             nodes: node_map,
             cpu_mode: CpuViewMode::default(),
             history_cap: DEFAULT_HISTORY_CAP,
             theme,
+            themes,
             truecolor: supports_truecolor(),
             active_tab: 0,
             show_help: false,
@@ -334,9 +344,56 @@ impl TuiState {
         }
     }
 
-    /// Cycles to the next built-in theme.
+    /// Registers custom themes alongside the built-in themes for `t` cycling.
+    ///
+    /// If a custom theme has the same name (case-insensitive) as a built-in theme,
+    /// it replaces that built-in entry in place.
+    pub fn set_custom_themes(&mut self, custom: Vec<Theme>) {
+        let mut themes = Theme::all_builtins();
+        for c in custom {
+            if let Some(slot) = themes
+                .iter_mut()
+                .find(|t| t.name.eq_ignore_ascii_case(&c.name))
+            {
+                *slot = c;
+            } else {
+                themes.push(c);
+            }
+        }
+        if !themes
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(&self.theme.name))
+        {
+            themes.push(self.theme.clone());
+        }
+        self.themes = themes;
+    }
+
+    /// Builder-style helper to register custom themes alongside built-in themes.
+    #[must_use]
+    pub fn with_custom_themes(mut self, custom: Vec<Theme>) -> Self {
+        self.set_custom_themes(custom);
+        self
+    }
+
+    /// Returns all available themes (built-ins plus any registered custom themes).
+    #[must_use]
+    pub fn available_themes(&self) -> &[Theme] {
+        &self.themes
+    }
+
+    /// Cycles to the next available theme (built-ins + custom themes).
     pub fn cycle_theme(&mut self) {
-        self.theme = Theme::next(&self.theme.name);
+        if self.themes.is_empty() {
+            self.theme = Theme::next(&self.theme.name);
+            return;
+        }
+        let idx = self
+            .themes
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(&self.theme.name))
+            .map_or(0, |i| (i + 1) % self.themes.len());
+        self.theme = self.themes[idx].clone();
     }
 
     /// Toggles [`CpuViewMode`] between stacked cores and normalized per-node stripes.

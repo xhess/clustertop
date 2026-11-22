@@ -21,6 +21,15 @@ pub struct OnceNodeResult {
     pub sample: Option<NodeSample>,
 }
 
+/// Target node and sampling interval for [`collect_once_with_intervals`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnceTarget {
+    /// Target node identifier.
+    pub node: NodeId,
+    /// Sampling interval in seconds for this node.
+    pub interval_secs: f64,
+}
+
 /// Collects a single [`NodeSample`] (or terminal [`NodeState::Down`]) for each node
 /// concurrently, bounded by `timeout`.
 pub async fn collect_once<F, T>(
@@ -33,10 +42,31 @@ where
     F: Fn(&NodeId) -> T,
     T: Transport + 'static,
 {
-    let mut results: Vec<OnceNodeResult> = nodes
+    let targets: Vec<OnceTarget> = nodes
         .iter()
-        .map(|node| OnceNodeResult {
+        .map(|node| OnceTarget {
             node: node.clone(),
+            interval_secs,
+        })
+        .collect();
+    collect_once_with_intervals(&targets, timeout, transport_for).await
+}
+
+/// Collects a single [`NodeSample`] (or terminal [`NodeState::Down`]) for each target
+/// concurrently using per-node sampling intervals, bounded by `timeout`.
+pub async fn collect_once_with_intervals<F, T>(
+    targets: &[OnceTarget],
+    timeout: Duration,
+    transport_for: F,
+) -> Vec<OnceNodeResult>
+where
+    F: Fn(&NodeId) -> T,
+    T: Transport + 'static,
+{
+    let mut results: Vec<OnceNodeResult> = targets
+        .iter()
+        .map(|target| OnceNodeResult {
+            node: target.node.clone(),
             state: NodeState::Connecting,
             sample: None,
         })
@@ -46,16 +76,16 @@ where
         return results;
     }
 
-    let mut done = vec![false; nodes.len()];
-    let mut remaining = nodes.len();
+    let mut done = vec![false; targets.len()];
+    let mut remaining = targets.len();
 
-    let (agg_tx, mut agg_rx) = mpsc::channel(nodes.len().saturating_mul(8).max(16));
-    let config = SessionConfig::new(interval_secs);
+    let (agg_tx, mut agg_rx) = mpsc::channel(targets.len().saturating_mul(8).max(16));
 
-    let mut handles = Vec::with_capacity(nodes.len());
-    for (idx, node) in nodes.iter().enumerate() {
-        let transport = transport_for(node);
-        let node_id = node.clone();
+    let mut handles = Vec::with_capacity(targets.len());
+    for (idx, target) in targets.iter().enumerate() {
+        let transport = transport_for(&target.node);
+        let node_id = target.node.clone();
+        let config = SessionConfig::new(target.interval_secs);
         let (node_tx, mut node_rx) = mpsc::channel(8);
         let agg_tx = agg_tx.clone();
 

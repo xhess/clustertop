@@ -1,12 +1,15 @@
 //! CLI entrypoint for `clustertop`.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use clustertop::headless::{all_succeeded, collect_once};
+use clustertop::config::{load_config, EffectiveNode, MAX_INTERVAL_SECS};
+use clustertop::headless::{all_succeeded, collect_once_with_intervals, OnceTarget};
 use clustertop::session::{run_node_session, run_proc_scan_manager, SessionConfig};
 use clustertop::transport::{LocalShTransport, SpawnedProbe, SshTransport, Transport};
 use ct_proto::{NodeId, NodeState};
@@ -20,13 +23,17 @@ use tokio::sync::{mpsc, watch};
     about = "Read-only multi-node TUI over SSH"
 )]
 struct Cli {
+    /// Path to configuration file (overrides `XDG_CONFIG_HOME` / `~/.config`).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
     /// Target node hostnames or SSH aliases (comma-separated or repeatable).
     #[arg(short = 'n', long = "nodes", value_delimiter = ',')]
     nodes: Vec<String>,
 
-    /// Sampling interval in seconds (> 0).
-    #[arg(long, default_value_t = 2.0, value_parser = parse_positive_interval)]
-    interval: f64,
+    /// Sampling interval in seconds (> 0, overrides config).
+    #[arg(long, value_parser = parse_positive_interval)]
+    interval: Option<f64>,
 
     /// Collect one sample per node and exit.
     #[arg(long)]
@@ -36,24 +43,31 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
-    /// Color theme name (btop-default, nord, gruvbox, dracula, catppuccin-mocha).
-    #[arg(long, default_value = "btop-default")]
-    theme: String,
+    /// Color theme name (built-in or custom from config).
+    #[arg(long, value_name = "NAME")]
+    theme: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum NodeTransport {
     Local(LocalShTransport),
-    Ssh(SshTransport),
+    Ssh { host: String },
 }
 
 impl NodeTransport {
-    fn for_node(node: &NodeId) -> Self {
-        if is_local_node(node.as_str()) {
+    fn for_host(host: &str) -> Self {
+        if is_local_node(host) {
             Self::Local(LocalShTransport)
         } else {
-            Self::Ssh(SshTransport)
+            Self::Ssh {
+                host: host.to_owned(),
+            }
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn for_node(node: &NodeId) -> Self {
+        Self::for_host(node.as_str())
     }
 }
 
@@ -84,12 +98,13 @@ impl Transport for NodeTransport {
     ) -> io::Result<SpawnedProbe> {
         match self {
             Self::Local(t) => t.spawn_script(node, script, interval_secs),
-            Self::Ssh(t) => t.spawn_script(node, script, interval_secs),
+            Self::Ssh { host } => {
+                let target = NodeId::from(host.as_str());
+                SshTransport.spawn_script(&target, script, interval_secs)
+            }
         }
     }
 }
-
-const MAX_INTERVAL_SECS: f64 = 86_400.0;
 
 fn parse_positive_interval(raw: &str) -> Result<f64, String> {
     let val: f64 = raw
@@ -107,35 +122,53 @@ fn parse_positive_interval(raw: &str) -> Result<f64, String> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let Some(theme) = Theme::builtin(&cli.theme) else {
-        eprintln!(
-            "error: unknown theme '{}' (available: {})",
-            cli.theme,
-            Theme::builtin_names().join(", ")
-        );
-        return ExitCode::from(2);
+    let cfg = match load_config(cli.config.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
     };
 
-    let nodes: Vec<NodeId> = cli
-        .nodes
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(NodeId::from)
-        .collect();
+    let theme = match cfg.resolve_theme(cli.theme.as_deref()) {
+        Ok(theme) => theme,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let global_interval = cli.interval.unwrap_or(cfg.interval_secs);
+    let effective_nodes = cfg.resolve_nodes(&cli.nodes, cli.interval);
 
     if !cli.once {
-        return run_tui_mode(nodes, cli.interval, theme).await;
+        return run_tui_mode(effective_nodes, global_interval, theme, cfg.themes).await;
     }
 
-    if nodes.is_empty() {
-        eprintln!("error: --once requires at least one node via -n/--nodes");
-        return ExitCode::from(2);
-    }
-
-    let timeout = Duration::try_from_secs_f64((cli.interval * 5.0).max(15.0))
+    let host_map: HashMap<NodeId, String> = effective_nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.host.clone()))
+        .collect();
+    let targets: Vec<OnceTarget> = effective_nodes
+        .iter()
+        .map(|n| OnceTarget {
+            node: n.id.clone(),
+            interval_secs: n.interval_secs,
+        })
+        .collect();
+    let max_interval = targets
+        .iter()
+        .map(|t| t.interval_secs)
+        .fold(global_interval, f64::max);
+    let timeout = Duration::try_from_secs_f64((max_interval * 5.0).max(15.0))
         .unwrap_or(Duration::from_secs(3600));
-    let results = collect_once(&nodes, cli.interval, timeout, NodeTransport::for_node).await;
+    let results = collect_once_with_intervals(&targets, timeout, |id| {
+        host_map.get(id).map_or_else(
+            || NodeTransport::for_host(id.as_str()),
+            |host| NodeTransport::for_host(host),
+        )
+    })
+    .await;
     let ok = all_succeeded(&results);
 
     if cli.json {
@@ -171,27 +204,30 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run_tui_mode(nodes: Vec<NodeId>, interval_secs: f64, theme: Theme) -> ExitCode {
-    let mut tui_nodes = Vec::new();
-    for n in nodes {
-        if !tui_nodes.contains(&n) {
-            tui_nodes.push(n);
-        }
-    }
-    if tui_nodes.is_empty() {
-        tui_nodes.push(NodeId::from("localhost"));
-    }
+async fn run_tui_mode(
+    nodes: Vec<EffectiveNode>,
+    global_interval_secs: f64,
+    theme: Theme,
+    custom_themes: Vec<Theme>,
+) -> ExitCode {
+    let tui_nodes: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
+    let host_map: HashMap<NodeId, String> = nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.host.clone()))
+        .collect();
+
     let (tx, rx) = mpsc::channel(64 * tui_nodes.len().max(1));
-    let config = SessionConfig::new(interval_secs);
-    let mut session_tasks = Vec::with_capacity(tui_nodes.len());
-    for session_node in &tui_nodes {
-        let node_clone = session_node.clone();
+    let mut session_tasks = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        let node_id = node.id.clone();
+        let host = node.host.clone();
+        let session_config = SessionConfig::new(node.interval_secs);
         let tx_clone = tx.clone();
         session_tasks.push(tokio::spawn(async move {
             run_node_session(
-                node_clone.clone(),
-                NodeTransport::for_node(&node_clone),
-                config,
+                node_id,
+                NodeTransport::for_host(&host),
+                session_config,
                 tx_clone,
             )
             .await;
@@ -200,11 +236,17 @@ async fn run_tui_mode(nodes: Vec<NodeId>, interval_secs: f64, theme: Theme) -> E
     let (proc_visible_tx, proc_visible_rx) = watch::channel(false);
     let proc_tx = tx.clone();
     let proc_nodes = tui_nodes.clone();
+    let proc_config = SessionConfig::new(global_interval_secs);
     let proc_manager_task = tokio::spawn(async move {
         run_proc_scan_manager(
             proc_nodes,
-            NodeTransport::for_node,
-            config,
+            move |id| {
+                host_map.get(id).map_or_else(
+                    || NodeTransport::for_host(id.as_str()),
+                    |host| NodeTransport::for_host(host),
+                )
+            },
+            proc_config,
             proc_tx,
             proc_visible_rx,
         )
@@ -212,7 +254,7 @@ async fn run_tui_mode(nodes: Vec<NodeId>, interval_secs: f64, theme: Theme) -> E
     });
     drop(tx);
 
-    let mut tui_state = TuiState::new(tui_nodes, theme);
+    let mut tui_state = TuiState::new(tui_nodes, theme).with_custom_themes(custom_themes);
     tui_state.set_proc_visible_tx(proc_visible_tx);
     let res = run_tui(&mut tui_state, rx).await;
     proc_manager_task.abort();
@@ -256,7 +298,7 @@ mod tests {
             assert!(
                 matches!(
                     NodeTransport::for_node(&NodeId::new(remote)),
-                    NodeTransport::Ssh(_)
+                    NodeTransport::Ssh { .. }
                 ),
                 "expected SshTransport for {remote}"
             );
