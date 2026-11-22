@@ -7,5 +7,8 @@ publish.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[dependencies]
+ct-proto.workspace = true
+
 [lints]
 workspace = true

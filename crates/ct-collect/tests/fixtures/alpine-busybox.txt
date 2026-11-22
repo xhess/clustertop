@@ -1,0 +1,31 @@
+CTPROBE 1
+@T 420.50 810.25
+==> /proc/uptime <==
+420.50 810.25
+
+==> /proc/stat <==
+cpu  1200 0 400 79000 100 0 50 10 0 0
+cpu0 600 0 200 39500 50 0 25 5 0 0
+cpu1 600 0 200 39500 50 0 25 5 0 0
+
+==> /proc/meminfo <==
+MemTotal:        2048000 kB
+MemFree:         1024000 kB
+Buffers:          128000 kB
+Cached:           512000 kB
+SwapTotal:        512000 kB
+SwapFree:         512000 kB
+
+==> /proc/loadavg <==
+0.05 0.08 0.02 1/64 1024
+
+==> /proc/net/dev <==
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:    10240     128    0    0    0     0          0         0    10240     128    0    0    0     0       0          0
+  eth0:  2048000    2000    0    0    0     0          0         0  1024000    1000    0    0    0     0       0          0
+
+==> /proc/diskstats <==
+ 254       0 vda 500 10 8000 200 300 20 4000 150 0 300 350
+
+@E

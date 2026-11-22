@@ -1,0 +1,42 @@
+CTPROBE 1
+@T 12345.67 48123.45
+==> /proc/uptime <==
+12345.67 48123.45
+
+==> /proc/stat <==
+cpu  101321 2906 30847 4682848 16683 0 2519 120 0 0
+cpu0 25330 726 7711 1170712 4170 0 629 30 0 0
+cpu1 25330 726 7711 1170712 4170 0 629 30 0 0
+cpu2 25330 727 7712 1170712 4171 0 630 30 0 0
+cpu3 25331 727 7713 1170712 4172 0 631 30 0 0
+intr 1234567 0 0 0 0 0
+ctxt 9876543
+btime 1700000000
+processes 4321
+procs_running 2
+procs_blocked 0
+
+==> /proc/meminfo <==
+MemTotal:       16384000 kB
+MemFree:         2048000 kB
+MemAvailable:   10240000 kB
+Buffers:          512000 kB
+Cached:          8192000 kB
+SwapCached:            0 kB
+SwapTotal:       2097152 kB
+SwapFree:        2000000 kB
+
+==> /proc/loadavg <==
+0.42 0.38 0.31 2/215 9876
+
+==> /proc/net/dev <==
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:  1048576    1024    0    0    0     0          0         0  1048576    1024    0    0    0     0       0          0
+  eth0: 98765432   85000    1    2    0     0          0         0 12345678   42000    0    0    0     0       0          0
+
+==> /proc/diskstats <==
+   8       0 sda 12000 300 960000 15000 8000 400 640000 12000 0 9500 27000 0 0 0 0 0 0
+   8       1 sda1 11900 300 958000 14800 7900 400 638000 11800 0 9400 26600 0 0 0 0 0 0
+
+@E
