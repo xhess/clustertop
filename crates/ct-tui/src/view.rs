@@ -1036,7 +1036,7 @@ fn render_multi_node_memory(
             ),
             Span::styled(
                 format!(
-                    " {} / {} ({ram_pct:.0}%)",
+                    " {} / {} ({ram_pct:.1}%)",
                     format_bytes(mem.used_bytes),
                     format_bytes(mem.total_bytes)
                 ),
@@ -1320,11 +1320,15 @@ fn build_multi_node_disk_lines<'a>(
         let read_s = format_bytes_rate(total_read);
         let write_s = format_bytes_rate(total_write);
         let disk_tag = format!(" {:<7}", hottest.name);
-        let metrics_s = format!(" R:{read_s:>8}/s W:{write_s:>8}/s ");
-        let pct_s = format!("{max_util:4.1}%");
-
-        let used =
-            2 + node_w.max(node_id.as_str().len()) + disk_tag.len() + metrics_s.len() + pct_s.len();
+        let fixed = 2 + node_w.max(node_id.as_str().len()) + disk_tag.len();
+        let mut metrics_s = format!(" R:{read_s:>8}/s W:{write_s:>8}/s ");
+        let mut pct_s = format!("{max_util:4.1}%");
+        if fixed + metrics_s.len() + pct_s.len() > w {
+            // Narrow panel: drop the column padding so the utilisation still fits.
+            metrics_s = format!(" R:{read_s}/s W:{write_s}/s ");
+            pct_s = format!("{max_util:.1}%");
+        }
+        let used = fixed + metrics_s.len() + pct_s.len();
         let rem = w.saturating_sub(used);
 
         let mut spans = vec![
@@ -1392,9 +1396,12 @@ fn build_single_node_disk_lines(
         let read_s = format_bytes_rate(disk.read_bytes_per_sec);
         let write_s = format_bytes_rate(disk.write_bytes_per_sec);
         let name_s = format!("{:<8}", disk.name);
-        let metrics_s = format!(" R:{read_s:>8}/s W:{write_s:>8}/s ");
-        let pct_s = format!("{util:4.1}%");
-
+        let mut metrics_s = format!(" R:{read_s:>8}/s W:{write_s:>8}/s ");
+        let mut pct_s = format!("{util:4.1}%");
+        if name_s.len() + metrics_s.len() + pct_s.len() > w {
+            metrics_s = format!(" R:{read_s}/s W:{write_s}/s ");
+            pct_s = format!("{util:.1}%");
+        }
         let used = name_s.len() + metrics_s.len() + pct_s.len();
         let rem = w.saturating_sub(used);
 
@@ -1483,12 +1490,14 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         footer_hints(
             &[
                 (" q", " quit  "),
+                ("?", " help  "),
+                ("Tab/1-9", " tabs  "),
                 ("j/k", " sel  "),
                 ("Space", " toggle  "),
                 ("J/K", " move  "),
                 ("a", " add  "),
                 ("e", " edit  "),
-                ("g", " global  "),
+                ("g", " glob  "),
                 ("d", " del  "),
                 ("s", " save"),
             ],
@@ -1499,13 +1508,14 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         footer_hints(
             &[
                 (" q", " quit  "),
+                ("?", " help  "),
+                ("Tab/1-9", " tabs  "),
                 ("g", " grp  "),
                 ("s", " sort  "),
                 ("r", " rev  "),
                 ("/", " filter  "),
                 ("↑↓/PgUpDn", " sel  "),
-                ("Enter", " procs  "),
-                ("?", " help"),
+                ("Enter", " procs"),
             ],
             key_style,
             label_style,
@@ -1516,6 +1526,8 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         let mut line = footer_hints(
             &[
                 (" q", " quit  "),
+                ("?", " help  "),
+                ("Tab/1-9", " tabs  "),
                 ("p", " procs  "),
                 ("s", " sort  "),
                 ("r", " rev  "),
@@ -1531,19 +1543,17 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             line.spans.push(Span::styled(" clear cg  ", label_style));
         }
         line.spans.push(Span::styled("t", key_style));
-        line.spans.push(Span::styled(" theme  ", label_style));
-        line.spans.push(Span::styled("?", key_style));
-        line.spans.push(Span::styled(" help", label_style));
+        line.spans.push(Span::styled(" theme", label_style));
         line
     } else {
         let mut line = footer_hints(
             &[
                 (" q", " quit  "),
+                ("?", " help  "),
                 ("Tab/1-9", " tabs  "),
                 ("c", " cpu  "),
                 ("p", " procs  "),
-                ("t", " theme  "),
-                ("?", " help"),
+                ("t", " theme"),
             ],
             key_style,
             label_style,

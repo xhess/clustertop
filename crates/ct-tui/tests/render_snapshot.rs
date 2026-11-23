@@ -2263,3 +2263,28 @@ fn cores_panel_groups_multi_node_cores_with_same_bar_style() {
     assert!(rows.iter().any(|l| l.contains("node-b")), "{screen}");
     assert!(rows.iter().any(|l| l.contains("node-c")), "{screen}");
 }
+
+#[test]
+fn footers_on_every_tab_offer_help_and_tab_hints() {
+    let mut state = three_node_state(true);
+    for tab in 0..state.tab_count() {
+        state.select_tab(tab);
+        let screen = render_to_string(&state, 120, 30);
+        let footer = screen.lines().last().unwrap_or_default().to_owned();
+        assert!(footer.contains("? help"), "tab {tab} footer: {footer}");
+        assert!(
+            footer.contains("Tab/1-9 tabs"),
+            "tab {tab} footer: {footer}"
+        );
+    }
+}
+
+#[test]
+fn narrow_all_view_disk_rows_keep_utilisation_visible() {
+    let state = three_node_state(true);
+    let screen = render_to_string(&state, 80, 40);
+    assert!(
+        screen.lines().any(|l| l.contains("37.5%")),
+        "disk utilisation clipped:\n{screen}"
+    );
+}
