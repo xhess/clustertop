@@ -759,24 +759,7 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     if visible.len() == 1 {
-        let (_, _, view) = visible[0];
-        let cores = view
-            .latest
-            .as_ref()
-            .and_then(|s| s.cpu.as_ref())
-            .map(|c| c.cores.as_slice())
-            .unwrap_or_default();
-        if cores.is_empty() {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "no core data",
-                    Style::default().fg(tc(theme.muted, truecolor)),
-                )),
-                inner,
-            );
-        } else {
-            render_single_node_cores(frame, inner, cores, theme, truecolor);
-        }
+        render_single_node_cores_panel(frame, inner, visible[0].2, theme, truecolor);
         return;
     }
 
@@ -857,6 +840,32 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_single_node_cores_panel(
+    frame: &mut Frame,
+    inner: Rect,
+    view: &NodeView,
+    theme: &Theme,
+    truecolor: bool,
+) {
+    let cores = view
+        .latest
+        .as_ref()
+        .and_then(|s| s.cpu.as_ref())
+        .map(|c| c.cores.as_slice())
+        .unwrap_or_default();
+    if cores.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "no core data",
+                Style::default().fg(tc(theme.muted, truecolor)),
+            )),
+            inner,
+        );
+    } else {
+        render_single_node_cores(frame, inner, cores, theme, truecolor);
+    }
 }
 
 /// Renders one text bar per core for a single node, in a column-major grid that uses as many
