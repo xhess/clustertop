@@ -47,7 +47,14 @@ fn node_sample(node: usize, tick: u32) -> NodeSample {
             user_pct: total * 0.6,
             system_pct: total * 0.3,
             iowait_pct: total * 0.05,
-            modes: CpuModes::default(),
+            modes: CpuModes {
+                user: total * 0.5,
+                nice: total * 0.05 * wave(1 + n, tick) / 50.0,
+                system: total * 0.25,
+                iowait: total * 0.1 * wave(2 + n, tick) / 50.0,
+                irq: total * 0.04,
+                steal: total * 0.02 * wave(4 + n, tick) / 50.0,
+            },
             cores,
         }),
         mem: Some(MemSample {
@@ -324,6 +331,51 @@ fn snapshots_overview() {
 fn snapshots_node_tab() {
     for n in [1, 2] {
         all_sizes("node_tab", n, view_node);
+    }
+}
+
+/// A node whose CPU time moves through user-heavy, system-heavy, iowait-heavy and
+/// steal/irq-heavy phases, so the mode stacking is visible in the text snapshot.
+fn mode_phase_state() -> TuiState {
+    let id = NodeId::new("node-a");
+    let mut st = TuiState::new(vec![id.clone()], Theme::btop_default());
+    st.truecolor = true;
+    st.set_chart_width(180);
+    st.apply_event(NodeEvent::StateChanged {
+        node: id.clone(),
+        state: NodeState::Up { tier: Tier::Tier0 },
+    });
+    for tick in 0..400u32 {
+        let mut s = node_sample(0, tick);
+        let (user, nice, system, iowait, irq, steal) = match (tick / 25) % 4 {
+            0 => (30.0, 5.0, 5.0, 0.0, 1.0, 0.0),
+            1 => (15.0, 0.0, 35.0, 5.0, 8.0, 0.0),
+            2 => (5.0, 0.0, 5.0, 25.0, 2.0, 0.0),
+            _ => (20.0, 10.0, 15.0, 5.0, 20.0, 25.0),
+        };
+        let cpu = s.cpu.as_mut().expect("cpu");
+        cpu.modes = CpuModes {
+            user,
+            nice,
+            system,
+            iowait,
+            irq,
+            steal,
+        };
+        cpu.total_pct = user + nice + system + irq + steal;
+        st.apply_event(NodeEvent::Sample {
+            node: id.clone(),
+            sample: s,
+        });
+    }
+    st.select_tab(1);
+    st
+}
+
+#[test]
+fn snapshots_cpu_mode_chart() {
+    for (w, h) in SIZES {
+        snap("cpu_mode_chart", &mode_phase_state(), w, h);
     }
 }
 

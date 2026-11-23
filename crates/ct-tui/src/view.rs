@@ -16,7 +16,7 @@ use ratatui::Frame;
 
 use crate::app::{CgroupGroup, CgroupSort, CpuViewMode, NodeView, ProcSort, TuiState};
 use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditNodeField};
-use crate::cpu_chart::{CpuChartWidget, CpuSeries};
+use crate::cpu_chart::{CpuChartWidget, CpuModeChartWidget, CpuSeries};
 use crate::net_chart::{aggregate_net_stats, NetChartWidget};
 use crate::theme::{Theme, ThemeColor};
 use crate::ui_kit::{self as ui, Skin};
@@ -552,6 +552,9 @@ fn build_cpu_legend<'a>(
 
     if visible.len() == 1 {
         let (_, _, view) = visible[0];
+        if state.active_tab > 0 {
+            return build_cpu_mode_legend(view.latest.as_ref(), state);
+        }
         return build_single_cpu_summary(view.latest.as_ref(), theme, truecolor);
     }
 
@@ -635,6 +638,35 @@ fn build_cpu_legend<'a>(
     Line::from(spans)
 }
 
+/// Short legend labels for the CPU mode chart, in [`ct_proto::CpuModes::values`] order.
+const CPU_MODE_LABELS: [&str; 6] = ["user", "nice", "sys", "iowait", "irq", "steal"];
+
+/// Legend of the single-node CPU mode chart: the total, then a colour marker, name and current
+/// percentage per mode.
+fn build_cpu_mode_legend<'a>(sample: Option<&NodeSample>, state: &'a TuiState) -> Line<'a> {
+    let skin = Skin::new(&state.theme, state.truecolor);
+    let Some(cpu) = sample.and_then(|s| s.cpu.as_ref()) else {
+        return Line::from(Span::styled("waiting for sample...", skin.muted()));
+    };
+    let mut spans = vec![
+        Span::styled("total ", skin.muted()),
+        Span::styled(
+            ui::pct_w(cpu.total_pct, 5),
+            Style::default()
+                .fg(skin.gradient(cpu.total_pct))
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let colors = skin.cpu_modes();
+    for ((label, color), value) in CPU_MODE_LABELS.iter().zip(colors).zip(cpu.modes.values()) {
+        spans.push(Span::raw("  "));
+        spans.push(ui::marker(color));
+        spans.push(Span::styled(format!("{label} "), skin.muted()));
+        spans.push(Span::styled(ui::pct_w(value, 5), skin.fg()));
+    }
+    Line::from(spans)
+}
+
 fn build_single_cpu_summary<'a>(
     sample: Option<&NodeSample>,
     theme: &'a Theme,
@@ -684,6 +716,19 @@ fn render_cpu_chart(
     }
     let theme = &state.theme;
     let truecolor = state.truecolor;
+    if visible.len() == 1 && state.active_tab > 0 {
+        let skin = Skin::new(theme, truecolor);
+        frame.render_widget(
+            CpuModeChartWidget {
+                history: &visible[0].2.history,
+                colors: skin.cpu_modes(),
+                axis_style: skin.muted(),
+                bg_style: Style::default().bg(tc(theme.bg, truecolor)),
+            },
+            area,
+        );
+        return;
+    }
     let mut series = Vec::with_capacity(visible.len());
     let mut total_cores = 0usize;
 

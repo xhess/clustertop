@@ -17,7 +17,7 @@ pub use config_ui::{
     ConfigTier, ConfigUiState, EditGlobalField, EditGlobalFormState, EditNodeField,
     EditNodeFormState, SshSuggestionItem,
 };
-pub use cpu_chart::{estimate_chart_width, CpuChartWidget, CpuSeries};
+pub use cpu_chart::{estimate_chart_width, CpuChartWidget, CpuModeChartWidget, CpuSeries};
 pub use net_chart::{aggregate_net_stats, NetAggregate, NetChartWidget};
 pub use theme::{
     okabe_ito_color, okabe_ito_theme_color, supports_truecolor, supports_truecolor_from, Theme,

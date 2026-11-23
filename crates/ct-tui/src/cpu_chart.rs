@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use ct_proto::NodeSample;
+use ct_proto::{CpuModes, NodeSample};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -71,28 +71,7 @@ impl CpuChartWidget<'_> {
         let (plot_area, draw_axis) = split_axis_and_plot(area, label_w, 2);
 
         if draw_axis {
-            draw_right_aligned(buf, area.x, area.y, label_w, &top_label, self.axis_style);
-            if area.height >= 3 {
-                let mid_label = ui::pct0(50.0);
-                draw_right_aligned(
-                    buf,
-                    area.x,
-                    area.y + area.height / 2,
-                    label_w,
-                    &mid_label,
-                    self.axis_style,
-                );
-            }
-            if area.height >= 2 {
-                draw_right_aligned(
-                    buf,
-                    area.x,
-                    area.y + area.height - 1,
-                    label_w,
-                    &bot_label,
-                    self.axis_style,
-                );
-            }
+            draw_pct_axis(buf, area, label_w, self.axis_style);
         }
 
         if plot_area.width == 0 || plot_area.height == 0 {
@@ -137,7 +116,8 @@ impl CpuChartWidget<'_> {
             }
         }
 
-        blit_braille_cells(plot_area, buf, &column_owners, &self.series, self.bg_style);
+        let colors: Vec<Color> = self.series.iter().map(|s| s.color).collect();
+        blit_braille_cells(plot_area, buf, &column_owners, &colors, self.bg_style);
     }
 
     fn render_normalized(&self, area: Rect, buf: &mut Buffer) {
@@ -163,6 +143,7 @@ impl CpuChartWidget<'_> {
         let base_h = total_h / num_stripes;
         let rem_h = total_h % num_stripes;
         let mut y_cursor = area.y;
+        let colors: Vec<Color> = self.series.iter().map(|s| s.color).collect();
 
         for (idx, s) in self.series[..num_stripes].iter().enumerate() {
             let stripe_h_usize = base_h + usize::from(idx < rem_h);
@@ -205,13 +186,7 @@ impl CpuChartWidget<'_> {
                 }
             }
 
-            blit_braille_cells(
-                stripe_plot,
-                buf,
-                &column_owners,
-                &self.series,
-                self.bg_style,
-            );
+            blit_braille_cells(stripe_plot, buf, &column_owners, &colors, self.bg_style);
 
             y_cursor = y_cursor.saturating_add(stripe_h);
         }
@@ -290,33 +265,42 @@ fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Opt
         .collect()
 }
 
-fn sample_pct_at_col(
+/// Index-aligned sample for column `col_idx` (newest at the right edge), for histories
+/// without timestamps.
+fn sample_at_col(
     history: &VecDeque<NodeSample>,
     num_cols: usize,
     col_idx: usize,
-) -> Option<f64> {
+) -> Option<&NodeSample> {
     let len = history.len();
-    let sample = if len >= num_cols {
-        history.get(len - num_cols + col_idx)?
+    if len >= num_cols {
+        history.get(len - num_cols + col_idx)
     } else {
         let offset = num_cols - len;
         if col_idx < offset {
             return None;
         }
-        history.get(col_idx - offset)?
-    };
-    cpu_pct(sample)
+        history.get(col_idx - offset)
+    }
+}
+
+fn sample_pct_at_col(
+    history: &VecDeque<NodeSample>,
+    num_cols: usize,
+    col_idx: usize,
+) -> Option<f64> {
+    sample_at_col(history, num_cols, col_idx).and_then(cpu_pct)
 }
 
 fn blit_braille_cells(
     plot_area: Rect,
     buf: &mut Buffer,
     column_owners: &[Vec<Option<usize>>],
-    series: &[CpuSeries<'_>],
+    colors: &[Color],
     bg_style: Style,
 ) {
     let dot_height = usize::from(plot_area.height) * 4;
-    let mut counts = vec![0u8; series.len()];
+    let mut counts = vec![0u8; colors.len()];
 
     for cell_y in 0..plot_area.height {
         for cell_x in 0..plot_area.width {
@@ -353,11 +337,113 @@ fn blit_braille_cells(
                         .enumerate()
                         .max_by_key(|&(_, count)| *count)
                         .map_or(0, |(idx, _)| idx);
-                    let fg = series.get(winner).map_or(Color::Reset, |s| s.color);
+                    let fg = colors.get(winner).copied().unwrap_or(Color::Reset);
                     cell.set_char(braille_char(mask)).set_style(bg_style.fg(fg));
                 }
             }
         }
+    }
+}
+
+/// Per-mode share of one chart column, in `0.0..=100.0` per mode (see [`CpuModes::values`]).
+type ModeColumn = Option<[f64; CpuModes::COUNT]>;
+
+/// Builds one [`ModeColumn`] per chart column for a single node.
+///
+/// With timestamps the columns are the same equal time buckets as the stacked chart
+/// ([`TimeGrid`]) with sample-and-hold ([`sample_at`]); without them it aligns by index.
+fn mode_columns(history: &VecDeque<NodeSample>, num_cols: usize) -> Vec<ModeColumn> {
+    let modes_of = |s: &NodeSample| {
+        s.cpu.as_ref().map(|c| {
+            c.modes.values().map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            })
+        })
+    };
+    let has_ts = history.iter().any(|x| x.timestamp_ms > 0);
+    if !has_ts {
+        return (0..num_cols)
+            .map(|c| sample_at_col(history, num_cols, c).and_then(modes_of))
+            .collect();
+    }
+    let Some(grid) = TimeGrid::new([history]) else {
+        return vec![None; num_cols];
+    };
+    (0..num_cols)
+        .map(|col| {
+            let age = (num_cols - 1 - col) as u64;
+            let end = grid.end_ms(age)?;
+            sample_at(history, end, grid.bucket_ms).and_then(modes_of)
+        })
+        .collect()
+}
+
+/// Smallest mode share (percent) that is drawn; below this the legend shows `0.0%`.
+const MIN_MODE_PCT: f64 = 0.05;
+
+/// 2x4 braille chart of one node's CPU time, stacked by mode from the bottom up
+/// (`user`, `nice`, `system`, `iowait`, `irq`, `steal`) on a `0..=100%` axis.
+#[derive(Debug, Clone)]
+pub struct CpuModeChartWidget<'a> {
+    /// Ring buffer of the node's samples, oldest first.
+    pub history: &'a VecDeque<NodeSample>,
+    /// One color per mode, in [`CpuModes::values`] order.
+    pub colors: [Color; CpuModes::COUNT],
+    /// Style for Y-axis labels.
+    pub axis_style: Style,
+    /// Background style applied to empty cells.
+    pub bg_style: Style,
+}
+
+impl Widget for CpuModeChartWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let top_label = ui::pct0(100.0);
+        let bot_label = ui::pct0(0.0);
+        let label_w = top_label.len().max(bot_label.len());
+        let (plot_area, draw_axis) = split_axis_and_plot(area, label_w, 2);
+        if draw_axis {
+            draw_pct_axis(buf, area, label_w, self.axis_style);
+        }
+        if plot_area.width == 0 || plot_area.height == 0 {
+            return;
+        }
+
+        let num_cols = usize::from(plot_area.width) * 2;
+        let dot_height = usize::from(plot_area.height) * 4;
+        #[allow(clippy::cast_precision_loss)]
+        let dot_height_f = dot_height as f64;
+
+        let mut column_owners: Vec<Vec<Option<usize>>> = vec![vec![None; dot_height]; num_cols];
+        for (col_dots, modes) in column_owners
+            .iter_mut()
+            .zip(mode_columns(self.history, num_cols))
+        {
+            let Some(modes) = modes else { continue };
+            let mut cursor = 0usize;
+            for (mode_idx, pct) in modes.into_iter().enumerate() {
+                if cursor >= dot_height {
+                    break;
+                }
+                if pct < MIN_MODE_PCT {
+                    continue;
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let dots = ((pct / 100.0) * dot_height_f).round().max(1.0) as usize;
+                let end = (cursor + dots).min(dot_height);
+                for dot in col_dots.iter_mut().take(end).skip(cursor) {
+                    *dot = Some(mode_idx);
+                }
+                cursor = end;
+            }
+        }
+        blit_braille_cells(plot_area, buf, &column_owners, &self.colors, self.bg_style);
     }
 }
 
@@ -377,6 +463,19 @@ pub(crate) const fn braille_bit(dx: usize, dy_from_top: usize) -> u8 {
 
 pub(crate) fn braille_char(mask: u8) -> char {
     char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ')
+}
+
+/// Draws the `100%` / `50%` / `0%` labels down the left edge of `area`.
+fn draw_pct_axis(buf: &mut Buffer, area: Rect, label_w: usize, style: Style) {
+    draw_right_aligned(buf, area.x, area.y, label_w, &ui::pct0(100.0), style);
+    if area.height >= 3 {
+        let y = area.y + area.height / 2;
+        draw_right_aligned(buf, area.x, y, label_w, &ui::pct0(50.0), style);
+    }
+    if area.height >= 2 {
+        let y = area.y + area.height - 1;
+        draw_right_aligned(buf, area.x, y, label_w, &ui::pct0(0.0), style);
+    }
 }
 
 fn draw_right_aligned(buf: &mut Buffer, x: u16, y: u16, width: usize, text: &str, style: Style) {
@@ -401,9 +500,14 @@ fn draw_left_aligned(buf: &mut Buffer, x: u16, y: u16, width: usize, text: &str,
 
 #[cfg(test)]
 mod tests {
-    use super::{aligned_pct_columns, braille_bit, braille_char, CpuSeries};
+    use super::{
+        aligned_pct_columns, braille_bit, braille_char, mode_columns, CpuModeChartWidget, CpuSeries,
+    };
     use ct_proto::{CpuModes, CpuSample, NodeSample};
-    use ratatui::style::Color;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Style};
+    use ratatui::widgets::Widget;
     use std::collections::VecDeque;
 
     fn sample(ts: u64, pct: f64) -> NodeSample {
@@ -455,6 +559,84 @@ mod tests {
         let cols = aligned_pct_columns(&series, 4);
         assert_eq!(cols[0], vec![None, Some(10.0), Some(20.0), Some(30.0)]);
         assert_eq!(cols[1], vec![None, None, None, Some(90.0)]);
+    }
+
+    fn mode_sample(ts: u64, modes: CpuModes) -> NodeSample {
+        let mut s = sample(ts, 0.0);
+        s.cpu.as_mut().expect("cpu").modes = modes;
+        s
+    }
+
+    #[test]
+    fn mode_columns_use_time_buckets_and_hold_samples() {
+        let m = |user| CpuModes {
+            user,
+            ..CpuModes::default()
+        };
+        // Interval 2 s: 2 s buckets, a sample is held for up to two buckets, none before it.
+        let h: VecDeque<_> = [mode_sample(2_000, m(10.0)), mode_sample(6_000, m(30.0))].into();
+        let cols = mode_columns(&h, 4);
+        let user: Vec<Option<f64>> = cols.iter().map(|c| c.map(|v| v[0])).collect();
+        assert_eq!(user, vec![None, Some(10.0), Some(10.0), Some(30.0)]);
+    }
+
+    #[test]
+    fn mode_columns_without_timestamps_align_by_index() {
+        let h: VecDeque<_> = [
+            mode_sample(
+                0,
+                CpuModes {
+                    user: 5.0,
+                    ..CpuModes::default()
+                },
+            ),
+            mode_sample(
+                0,
+                CpuModes {
+                    user: 7.0,
+                    ..CpuModes::default()
+                },
+            ),
+        ]
+        .into();
+        let cols = mode_columns(&h, 3);
+        assert_eq!(cols[0], None);
+        assert_eq!(cols[1].map(|v| v[0]), Some(5.0));
+        assert_eq!(cols[2].map(|v| v[0]), Some(7.0));
+    }
+
+    #[test]
+    fn mode_chart_stacks_modes_bottom_up_in_order() {
+        let modes = CpuModes {
+            user: 25.0,
+            system: 25.0,
+            iowait: 25.0,
+            ..CpuModes::default()
+        };
+        let h: VecDeque<_> = [mode_sample(0, modes)].into();
+        let colors = [
+            Color::Red,
+            Color::Green,
+            Color::Blue,
+            Color::Yellow,
+            Color::Magenta,
+            Color::Cyan,
+        ];
+        // 4 rows (16 dots), no axis (width <= label + 2): 25% is 4 dots = one row per mode.
+        let area = Rect::new(0, 0, 4, 4);
+        let mut buf = Buffer::empty(area);
+        CpuModeChartWidget {
+            history: &h,
+            colors,
+            axis_style: Style::default(),
+            bg_style: Style::default(),
+        }
+        .render(area, &mut buf);
+        let fg = |y| buf[(3, y)].fg;
+        assert_eq!(fg(3), Color::Red); // bottom: user
+        assert_eq!(fg(2), Color::Blue); // nice is 0 so system follows user
+        assert_eq!(fg(1), Color::Yellow); // then iowait
+        assert_eq!(buf[(3, 0)].symbol(), " "); // idle remainder stays empty
     }
 
     #[test]
