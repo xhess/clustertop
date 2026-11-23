@@ -633,7 +633,7 @@ fn per_core_heatmap_mem_net_disk_render_all_nodes() {
 fn tabs_and_help_overlay_keybindings_and_rendering() {
     let mut state = three_node_state(true);
     assert_eq!(state.active_tab, 0);
-    assert_eq!(state.tab_count(), 4);
+    assert_eq!(state.tab_count(), 5);
 
     let all_screen = render_to_string(&state, 100, 30);
     assert!(all_screen.contains("[All]"));
@@ -1086,4 +1086,338 @@ fn custom_themes_cycle_alongside_builtins_and_render() {
 
     let screen = render_to_string(&state, 80, 24);
     assert!(screen.contains("node-a"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_cgroup_sample(
+    id: &str,
+    kind: ct_proto::CgroupKind,
+    name: &str,
+    runtime_id: Option<&str>,
+    parent: Option<&str>,
+    cpu_pct: f64,
+    mem_mib: u64,
+    io_rw: (f64, f64),
+    pids: u64,
+    net: ct_proto::CgroupNet,
+) -> ct_proto::CgroupSample {
+    ct_proto::CgroupSample {
+        id: ct_proto::CgroupId::new(id),
+        kind,
+        name: name.to_owned(),
+        runtime_id: runtime_id.map(ToOwned::to_owned),
+        parent: parent.map(ct_proto::CgroupId::new),
+        cpu_pct,
+        mem_bytes: mem_mib * 1024 * 1024,
+        mem_anon_bytes: (mem_mib / 2) * 1024 * 1024,
+        mem_file_bytes: (mem_mib / 4) * 1024 * 1024,
+        io_read_bytes_per_sec: io_rw.0,
+        io_write_bytes_per_sec: io_rw.1,
+        pids,
+        net,
+    }
+}
+
+fn sample_cgroups_state() -> TuiState {
+    let nodes = vec![NodeId::new("node-a"), NodeId::new("node-b")];
+    let mut state = TuiState::new(nodes, Theme::btop_default());
+    for n in ["node-a", "node-b"] {
+        let node = NodeId::new(n);
+        state.apply_event(NodeEvent::StateChanged {
+            node: node.clone(),
+            state: NodeState::Up { tier: Tier::Tier0 },
+        });
+        state.apply_event(NodeEvent::Sample {
+            node,
+            sample: synthetic_sample(),
+        });
+    }
+
+    // Switch to Containers tab (index 3: All=0, node-a=1, node-b=2, Containers=3).
+    state.select_tab(state.containers_tab_index());
+
+    // Feed 3 ticks so sparklines accumulate history.
+    for tick in 1..=3 {
+        let factor = f64::from(tick);
+        state.apply_event(NodeEvent::Cgroups {
+            node: NodeId::new("node-a"),
+            cgroups: vec![
+                make_cgroup_sample(
+                    "/lxc.payload.web-01",
+                    ct_proto::CgroupKind::IncusLxc,
+                    "web-01",
+                    None,
+                    None,
+                    15.0 * factor,
+                    256,
+                    (1024.0, 2048.0),
+                    24,
+                    ct_proto::CgroupNet::Isolated {
+                        rx_bytes_per_sec: 4096.0,
+                        tx_bytes_per_sec: 2048.0,
+                        ifaces: Vec::new(),
+                    },
+                ),
+                make_cgroup_sample(
+                    "/lxc.payload.web-01/docker/abc123def456",
+                    ct_proto::CgroupKind::Docker,
+                    "api-proxy",
+                    Some("abc123def4567890"),
+                    Some("/lxc.payload.web-01"),
+                    5.0 * factor,
+                    64,
+                    (0.0, 512.0),
+                    8,
+                    ct_proto::CgroupNet::Unreadable,
+                ),
+                make_cgroup_sample(
+                    "/system.slice/ssh.service",
+                    ct_proto::CgroupKind::SystemdUnit,
+                    "ssh.service",
+                    None,
+                    None,
+                    0.5,
+                    8,
+                    (0.0, 0.0),
+                    2,
+                    ct_proto::CgroupNet::Host,
+                ),
+            ],
+        });
+        state.apply_event(NodeEvent::Cgroups {
+            node: NodeId::new("node-b"),
+            cgroups: vec![
+                make_cgroup_sample(
+                    "/user.slice/user-1000.slice/user@1000.service",
+                    ct_proto::CgroupKind::SystemdUser,
+                    "user@1000",
+                    None,
+                    None,
+                    2.0,
+                    32,
+                    (0.0, 0.0),
+                    5,
+                    ct_proto::CgroupNet::Host,
+                ),
+                make_cgroup_sample(
+                    "/user.slice/user-1000.slice/user@1000.service/app.slice/libpod-deadbeef1234.scope",
+                    ct_proto::CgroupKind::Podman,
+                    "deadbeef1234",
+                    Some("deadbeef1234567890"),
+                    Some("/user.slice/user-1000.slice/user@1000.service"),
+                    12.0 * factor,
+                    128,
+                    (2048.0, 4096.0),
+                    12,
+                    ct_proto::CgroupNet::Isolated {
+                        rx_bytes_per_sec: 1024.0,
+                        tx_bytes_per_sec: 512.0,
+                        ifaces: Vec::new(),
+                    },
+                ),
+            ],
+        });
+    }
+
+    state
+}
+
+#[test]
+fn containers_tab_switching_notifies_watch_and_clears_on_leave() {
+    let (cg_tx, cg_rx) = tokio::sync::watch::channel(false);
+    let mut state = sample_cgroups_state();
+    // Already on Containers tab when attaching tx -> immediate true.
+    assert!(state.is_containers_tab());
+    state.set_cgroup_visible_tx(cg_tx);
+    assert!(*cg_rx.borrow());
+    assert_ne!(state.nodes[&NodeId::new("node-a")].cgroups.len(), 0);
+    assert!(!state.cgroup_history.is_empty());
+
+    // Tab wraps back to All (index 0) -> notifies false and clears cgroups/history.
+    state.handle_key(KeyEvent::from(KeyCode::Tab));
+    assert_eq!(state.active_tab, 0);
+    assert!(!state.is_containers_tab());
+    assert!(!*cg_rx.borrow());
+    assert_eq!(state.nodes[&NodeId::new("node-a")].cgroups.len(), 0);
+    assert_eq!(state.nodes[&NodeId::new("node-b")].cgroups.len(), 0);
+    assert!(state.cgroup_history.is_empty());
+
+    // BackTab wraps to Containers -> notifies true.
+    state.handle_key(KeyEvent::from(KeyCode::BackTab));
+    assert!(state.is_containers_tab());
+    assert!(*cg_rx.borrow());
+}
+
+#[test]
+fn containers_table_renders_sparklines_nesting_net_grouping_sort_and_filter() {
+    let mut state = sample_cgroups_state();
+    let screen = render_to_string(&state, 120, 30);
+
+    assert!(screen.contains("[Containers]"));
+    assert!(screen.contains("Containers (5) [grp:none] [cpu↓]"));
+    assert!(screen.contains("web-01"));
+    assert!(screen.contains("└─ api-proxy"));
+    assert!(screen.contains("deadbeef1234"));
+    assert!(screen.contains("ssh.service"));
+    assert!(screen.contains("4.0KiB/2.0KiB"));
+    assert!(screen.contains("host"));
+    assert!(screen.contains("n/a"));
+    // Sparkline block glyphs present.
+    assert!(screen
+        .chars()
+        .any(|c| ('\u{2581}'..='\u{2588}').contains(&c)));
+
+    // Cycle grouping `g`: None -> Container -> Unit -> User -> Node -> None.
+    state.handle_key(KeyEvent::from(KeyCode::Char('g')));
+    assert_eq!(state.cgroup_group, ct_tui::CgroupGroup::Container);
+    let s_container = render_to_string(&state, 120, 30);
+    assert!(s_container.contains("Containers (3) [grp:container]"));
+    assert!(s_container.contains("Incus / LXC"));
+    assert!(!s_container.contains("ssh.service"));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('g')));
+    assert_eq!(state.cgroup_group, ct_tui::CgroupGroup::Unit);
+    let s_unit = render_to_string(&state, 120, 30);
+    assert!(s_unit.contains("Containers (1) [grp:unit]"));
+    assert!(s_unit.contains("ssh.service"));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('g')));
+    assert_eq!(state.cgroup_group, ct_tui::CgroupGroup::User);
+    let s_user = render_to_string(&state, 120, 30);
+    assert!(s_user.contains("Containers (2) [grp:user]"));
+    assert!(s_user.contains("user@1000"));
+    assert!(s_user.contains("└─ deadbeef1234"));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('g')));
+    assert_eq!(state.cgroup_group, ct_tui::CgroupGroup::Node);
+    let s_node = render_to_string(&state, 120, 30);
+    assert!(s_node.contains("── node-a (3) ──"));
+    assert!(s_node.contains("── node-b (2) ──"));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('g')));
+    assert_eq!(state.cgroup_group, ct_tui::CgroupGroup::None);
+
+    // Cycle sort `s` to Mem and reverse `r` to ascending: ssh.service (8MiB) before web-01 (256MiB).
+    state.handle_key(KeyEvent::from(KeyCode::Char('s')));
+    assert_eq!(state.cgroup_sort, ct_tui::CgroupSort::Mem);
+    state.handle_key(KeyEvent::from(KeyCode::Char('r')));
+    assert!(!state.cgroup_sort_desc);
+    let s_mem_asc = render_to_string(&state, 120, 30);
+    assert!(s_mem_asc.find("ssh.service").unwrap() < s_mem_asc.find("web-01").unwrap());
+
+    // Filter `/` for "podman".
+    state.handle_key(KeyEvent::from(KeyCode::Char('/')));
+    assert!(state.cgroup_filter_active);
+    for ch in ['p', 'o', 'd', 'm', 'a', 'n'] {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(!state.cgroup_filter_active);
+    let s_filtered = render_to_string(&state, 120, 30);
+    assert!(s_filtered.contains("Containers (1)"));
+    assert!(s_filtered.contains("deadbeef1234"));
+    assert!(!s_filtered.contains("web-01"));
+}
+
+#[test]
+fn container_enter_drills_down_to_filtered_processes_and_esc_clears() {
+    let (proc_tx, proc_rx) = tokio::sync::watch::channel(false);
+    let (cg_tx, cg_rx) = tokio::sync::watch::channel(false);
+    let mut state = sample_cgroups_state();
+    state.set_proc_visible_tx(proc_tx);
+    state.set_cgroup_visible_tx(cg_tx);
+    assert!(!*proc_rx.borrow());
+    assert!(*cg_rx.borrow());
+
+    // Populate processes with cgroup paths on node-a (including child cgroups and sibling prefix).
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-a"),
+        processes: vec![
+            ct_proto::ProcessSample {
+                pid: 100,
+                ppid: 0,
+                uid: 0,
+                user: "root".to_owned(),
+                cpu_pct: 2.0,
+                mem_bytes: 16 * 1024 * 1024,
+                state: 'S',
+                command: "/sbin/init".to_owned(),
+                cgroup: Some(ct_proto::CgroupId::new("/lxc.payload.web-01/init.scope")),
+            },
+            ct_proto::ProcessSample {
+                pid: 101,
+                ppid: 100,
+                uid: 0,
+                user: "root".to_owned(),
+                cpu_pct: 10.0,
+                mem_bytes: 32 * 1024 * 1024,
+                state: 'S',
+                command: "nginx -g daemon off;".to_owned(),
+                cgroup: Some(ct_proto::CgroupId::new(
+                    "/lxc.payload.web-01/system.slice/nginx.service",
+                )),
+            },
+            ct_proto::ProcessSample {
+                pid: 150,
+                ppid: 1,
+                uid: 0,
+                user: "root".to_owned(),
+                cpu_pct: 5.0,
+                mem_bytes: 16 * 1024 * 1024,
+                state: 'S',
+                command: "sibling-web-010".to_owned(),
+                cgroup: Some(ct_proto::CgroupId::new("/lxc.payload.web-010/init.scope")),
+            },
+            ct_proto::ProcessSample {
+                pid: 202,
+                ppid: 1,
+                uid: 0,
+                user: "root".to_owned(),
+                cpu_pct: 1.0,
+                mem_bytes: 8 * 1024 * 1024,
+                state: 'S',
+                command: "/usr/sbin/sshd".to_owned(),
+                cgroup: Some(ct_proto::CgroupId::new("/system.slice/ssh.service")),
+            },
+        ],
+    });
+
+    // Top row by CPU desc is web-01 (45.0%). Press Enter to drill down.
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(state.active_tab, 0);
+    assert!(!state.is_containers_tab());
+    assert!(state.show_processes);
+    assert!(*proc_rx.borrow());
+    assert!(!*cg_rx.borrow());
+    assert_eq!(
+        state.proc_cgroup_filter,
+        Some((
+            NodeId::new("node-a"),
+            ct_proto::CgroupId::new("/lxc.payload.web-01")
+        ))
+    );
+
+    let s_procs = render_to_string(&state, 120, 30);
+    assert!(s_procs.contains("Processes (2)"));
+    assert!(s_procs.contains("[cg:node-a:/lxc.payload.web-01]"));
+    assert!(s_procs.contains("/sbin/init"));
+    assert!(s_procs.contains("nginx -g daemon off;"));
+    assert!(!s_procs.contains("sibling-web-010"));
+    assert!(!s_procs.contains("/usr/sbin/sshd"));
+
+    // Pressing Esc clears proc_cgroup_filter so all processes show again.
+    state.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(state.proc_cgroup_filter.is_none());
+    let s_all_procs = render_to_string(&state, 120, 30);
+    assert!(s_all_procs.contains("Processes (4)"));
+    assert!(s_all_procs.contains("sibling-web-010"));
+    assert!(s_all_procs.contains("/usr/sbin/sshd"));
+}
+
+#[test]
+fn containers_tab_renders_panic_free_at_20x5_and_tiny_sizes() {
+    let state = sample_cgroups_state();
+    for (w, h) in [(0, 0), (1, 1), (20, 5), (80, 24), (100, 30)] {
+        let _ = render_to_string(&state, w, h);
+    }
 }

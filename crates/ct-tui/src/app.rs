@@ -1,6 +1,6 @@
 //! Application state and terminal event loop for the multi-node TUI.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ct_proto::{NodeEvent, NodeId, NodeSample, NodeState, ProcessSample};
+use ct_proto::{CgroupId, CgroupSample, NodeEvent, NodeId, NodeSample, NodeState, ProcessSample};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::{mpsc, watch};
@@ -23,6 +23,9 @@ use crate::view::render;
 
 /// Default number of samples retained per node in the ring buffer.
 pub const DEFAULT_HISTORY_CAP: usize = 240;
+
+/// Number of CPU% samples retained per cgroup for the sparkline column.
+pub const CGROUP_SPARKLINE_CAP: usize = 24;
 
 /// Target UI refresh interval (~10 fps).
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
@@ -99,6 +102,98 @@ impl ProcSort {
     }
 }
 
+/// Grouping mode for the Containers tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CgroupGroup {
+    /// Flat list across all nodes and kinds.
+    #[default]
+    None,
+    /// Container runtimes grouped by runtime kind (`Incus`, `Docker`, `Podman`, `nspawn`, `k8s`).
+    Container,
+    /// Systemd service units (`*.service`).
+    Unit,
+    /// Systemd per-user slices (`user@<uid>.service`) and their rootless containers.
+    User,
+    /// All classified cgroups grouped under per-node headers.
+    Node,
+}
+
+impl CgroupGroup {
+    /// Cycles to the next cgroup grouping mode.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::None => Self::Container,
+            Self::Container => Self::Unit,
+            Self::Unit => Self::User,
+            Self::User => Self::Node,
+            Self::Node => Self::None,
+        }
+    }
+
+    /// Short human-readable label for the grouping mode.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Container => "container",
+            Self::Unit => "unit",
+            Self::User => "user",
+            Self::Node => "node",
+        }
+    }
+}
+
+/// Sort column for the Containers tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CgroupSort {
+    /// Sort by CPU utilization percentage.
+    #[default]
+    Cpu,
+    /// Sort by current memory usage in bytes.
+    Mem,
+    /// Sort by combined block I/O throughput (`read + write`).
+    Io,
+    /// Sort by combined network throughput (`rx + tx`).
+    Net,
+    /// Sort by current PID count.
+    Pids,
+    /// Sort by container/unit display name.
+    Name,
+    /// Sort by node identifier.
+    Node,
+}
+
+impl CgroupSort {
+    /// Cycles to the next container sort column.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Cpu => Self::Mem,
+            Self::Mem => Self::Io,
+            Self::Io => Self::Net,
+            Self::Net => Self::Pids,
+            Self::Pids => Self::Name,
+            Self::Name => Self::Node,
+            Self::Node => Self::Cpu,
+        }
+    }
+
+    /// Short human-readable label for the sort column.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Mem => "mem",
+            Self::Io => "io",
+            Self::Net => "net",
+            Self::Pids => "pids",
+            Self::Name => "name",
+            Self::Node => "node",
+        }
+    }
+}
+
 /// Per-node state, latest sample, and live ring buffer.
 #[derive(Debug, Clone)]
 pub struct NodeView {
@@ -110,6 +205,8 @@ pub struct NodeView {
     pub history: VecDeque<NodeSample>,
     /// Latest on-demand process snapshot for this node (empty when process table is hidden).
     pub processes: Vec<ProcessSample>,
+    /// Latest on-demand cgroup/container snapshot for this node (empty when Containers tab is hidden).
+    pub cgroups: Vec<CgroupSample>,
 }
 
 impl NodeView {
@@ -121,6 +218,7 @@ impl NodeView {
             latest: None,
             history: VecDeque::with_capacity(cap),
             processes: Vec::new(),
+            cgroups: Vec::new(),
         }
     }
 
@@ -167,7 +265,7 @@ pub struct TuiState {
     themes: Vec<Theme>,
     /// Whether the terminal supports 24-bit truecolor (`COLORTERM`).
     pub truecolor: bool,
-    /// Active tab index (`0` = `All`, `1..=node_order.len()` = per-node tab).
+    /// Active tab index (`0` = `All`, `1..=node_order.len()` = per-node tab, `node_order.len() + 1` = `Containers`).
     pub active_tab: usize,
     /// Whether the centered help overlay is currently visible.
     pub show_help: bool,
@@ -179,10 +277,26 @@ pub struct TuiState {
     pub proc_sort_desc: bool,
     /// Case-insensitive filter string for the process table.
     pub proc_filter: String,
-    /// Whether `/` filter input mode is currently active.
+    /// Whether `/` filter input mode is currently active for processes.
     pub proc_filter_active: bool,
     /// Whether per-node `ppid` tree indentation (`T`) is enabled.
     pub proc_tree: bool,
+    /// Optional drill-down cgroup filter `(node, cgroup_id)` for the process table.
+    pub proc_cgroup_filter: Option<(NodeId, CgroupId)>,
+    /// Bounded CPU% sparkline history per `(NodeId, CgroupId)` on the Containers tab.
+    pub cgroup_history: HashMap<(NodeId, CgroupId), VecDeque<f64>>,
+    /// Active grouping mode for the Containers tab.
+    pub cgroup_group: CgroupGroup,
+    /// Active sort column for the Containers tab.
+    pub cgroup_sort: CgroupSort,
+    /// Whether container sorting is descending (`true`) or ascending (`false`).
+    pub cgroup_sort_desc: bool,
+    /// Case-insensitive filter string for the Containers tab.
+    pub cgroup_filter: String,
+    /// Whether `/` filter input mode is currently active on the Containers tab.
+    pub cgroup_filter_active: bool,
+    /// Currently highlighted row index in the Containers table.
+    pub cgroup_selected: usize,
     /// Optional watch channel notifying the on-demand process scan manager.
     proc_visible_tx: Option<watch::Sender<bool>>,
     /// Optional watch channel notifying the on-demand cgroup scan manager.
@@ -226,6 +340,14 @@ impl TuiState {
             proc_filter: String::new(),
             proc_filter_active: false,
             proc_tree: false,
+            proc_cgroup_filter: None,
+            cgroup_history: HashMap::new(),
+            cgroup_group: CgroupGroup::default(),
+            cgroup_sort: CgroupSort::default(),
+            cgroup_sort_desc: true,
+            cgroup_filter: String::new(),
+            cgroup_filter_active: false,
+            cgroup_selected: 0,
             proc_visible_tx: None,
             cgroup_visible_tx: None,
             should_quit: false,
@@ -240,7 +362,7 @@ impl TuiState {
 
     /// Attaches a `watch::Sender<bool>` notified whenever the Containers tab visibility changes.
     pub fn set_cgroup_visible_tx(&mut self, tx: watch::Sender<bool>) {
-        let _ = tx.send(false);
+        let _ = tx.send(self.is_containers_tab());
         self.cgroup_visible_tx = Some(tx);
     }
 
@@ -274,13 +396,41 @@ impl TuiState {
         self.proc_tree = !self.proc_tree;
     }
 
-    /// Total number of tabs (`All` + one tab per node).
+    /// Cycles the Containers tab grouping mode (`g`).
+    pub fn cycle_cgroup_group(&mut self) {
+        self.cgroup_group = self.cgroup_group.cycle();
+        self.cgroup_selected = 0;
+    }
+
+    /// Cycles the Containers tab sort column (`s`).
+    pub fn cycle_cgroup_sort(&mut self) {
+        self.cgroup_sort = self.cgroup_sort.cycle();
+    }
+
+    /// Reverses the Containers tab sort direction (`r`).
+    pub fn reverse_cgroup_sort(&mut self) {
+        self.cgroup_sort_desc = !self.cgroup_sort_desc;
+    }
+
+    /// Tab index of the `Containers` tab (`node_order.len() + 1`).
     #[must_use]
-    pub fn tab_count(&self) -> usize {
+    pub fn containers_tab_index(&self) -> usize {
         1 + self.node_order.len()
     }
 
-    /// Returns the active node and its [`NodeView`] when a per-node tab (`active_tab >= 1`) is selected.
+    /// Returns `true` when the `Containers` tab is currently active.
+    #[must_use]
+    pub fn is_containers_tab(&self) -> bool {
+        self.active_tab == self.containers_tab_index()
+    }
+
+    /// Total number of tabs (`All` + one tab per node + `Containers`).
+    #[must_use]
+    pub fn tab_count(&self) -> usize {
+        2 + self.node_order.len()
+    }
+
+    /// Returns the active node and its [`NodeView`] when a per-node tab (`1..=node_order.len()`) is selected.
     #[must_use]
     pub fn active_node(&self) -> Option<(&NodeId, &NodeView)> {
         let idx = self.active_tab.checked_sub(1)?;
@@ -288,22 +438,57 @@ impl TuiState {
         self.nodes.get(id).map(|view| (id, view))
     }
 
+    fn set_active_tab(&mut self, new_tab: usize) {
+        let was_containers = self.is_containers_tab();
+        self.active_tab = new_tab;
+        let is_containers = self.is_containers_tab();
+        if was_containers != is_containers {
+            if !is_containers {
+                self.cgroup_filter_active = false;
+                for view in self.nodes.values_mut() {
+                    view.cgroups.clear();
+                }
+                self.cgroup_history.clear();
+            }
+            if let Some(tx) = &self.cgroup_visible_tx {
+                let _ = tx.send(is_containers);
+            }
+        }
+    }
+
     /// Advances to the next tab, wrapping around to `All`.
     pub fn next_tab(&mut self) {
         let count = self.tab_count();
-        self.active_tab = (self.active_tab + 1) % count;
+        self.set_active_tab((self.active_tab + 1) % count);
     }
 
-    /// Moves to the previous tab, wrapping around to the last node.
+    /// Moves to the previous tab, wrapping around to `Containers`.
     pub fn prev_tab(&mut self) {
         let count = self.tab_count();
-        self.active_tab = (self.active_tab + count - 1) % count;
+        self.set_active_tab((self.active_tab + count - 1) % count);
     }
 
-    /// Selects tab `index` (`0` = `All`, `1..` = node tabs) if it is within range.
+    /// Selects tab `index` (`0` = `All`, `1..=node_order.len()` = node tabs,
+    /// `node_order.len() + 1` = `Containers`) if it is within range.
     pub fn select_tab(&mut self, index: usize) {
         if index < self.tab_count() {
-            self.active_tab = index;
+            self.set_active_tab(index);
+        }
+    }
+
+    /// Drills down from the currently selected cgroup on the `Containers` tab into the
+    /// `Processes` panel on the `All` tab, filtered by `(NodeId, CgroupId)`.
+    pub fn drill_down_selected_cgroup(&mut self) {
+        let Some((node, cg_id)) = crate::view::selected_cgroup_target(self) else {
+            return;
+        };
+        self.proc_cgroup_filter = Some((node, cg_id));
+        self.set_active_tab(0);
+        if !self.show_processes {
+            self.show_processes = true;
+            if let Some(tx) = &self.proc_visible_tx {
+                let _ = tx.send(true);
+            }
         }
     }
 
@@ -337,7 +522,30 @@ impl TuiState {
                     view.processes = processes;
                 }
             }
-            NodeEvent::Cgroups { .. } => {}
+            NodeEvent::Cgroups { node, cgroups } => {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    let active_ids: HashSet<CgroupId> =
+                        cgroups.iter().map(|c| c.id.clone()).collect();
+                    for cg in &cgroups {
+                        let cpu = if cg.cpu_pct.is_finite() && cg.cpu_pct >= 0.0 {
+                            cg.cpu_pct
+                        } else {
+                            0.0
+                        };
+                        let hist = self
+                            .cgroup_history
+                            .entry((node.clone(), cg.id.clone()))
+                            .or_insert_with(|| VecDeque::with_capacity(CGROUP_SPARKLINE_CAP));
+                        while hist.len() >= CGROUP_SPARKLINE_CAP {
+                            hist.pop_front();
+                        }
+                        hist.push_back(cpu);
+                    }
+                    self.cgroup_history
+                        .retain(|(n, id), _| n != &node || active_ids.contains(id));
+                    view.cgroups = cgroups;
+                }
+            }
         }
     }
 
@@ -428,28 +636,35 @@ impl TuiState {
             return;
         }
         if self.proc_filter_active {
-            match key.code {
-                KeyCode::Esc => {
-                    self.proc_filter.clear();
-                    self.proc_filter_active = false;
-                }
-                KeyCode::Enter => {
-                    self.proc_filter_active = false;
-                }
-                KeyCode::Backspace => {
-                    self.proc_filter.pop();
-                }
-                KeyCode::Char(c) if !has_ctrl_or_alt => {
-                    self.proc_filter.push(c);
-                }
-                _ => {}
+            Self::handle_filter_key(
+                key.code,
+                has_ctrl_or_alt,
+                &mut self.proc_filter,
+                &mut self.proc_filter_active,
+            );
+            return;
+        }
+        if self.cgroup_filter_active {
+            if Self::handle_filter_key(
+                key.code,
+                has_ctrl_or_alt,
+                &mut self.cgroup_filter,
+                &mut self.cgroup_filter_active,
+            ) {
+                self.cgroup_selected = 0;
             }
+            return;
+        }
+        if !has_ctrl_or_alt && self.is_containers_tab() && self.handle_containers_key(key.code) {
             return;
         }
         match key.code {
             KeyCode::Char('q' | 'Q') if !has_ctrl_or_alt => self.should_quit = true,
             KeyCode::Esc if !has_ctrl_or_alt && self.show_help => {
                 self.show_help = false;
+            }
+            KeyCode::Esc if !has_ctrl_or_alt && self.proc_cgroup_filter.is_some() => {
+                self.proc_cgroup_filter = None;
             }
             KeyCode::Char('?' | 'h' | 'H') if !has_ctrl_or_alt => self.toggle_help(),
             KeyCode::Char('c' | 'C') if !has_ctrl_or_alt => self.toggle_cpu_mode(),
@@ -469,6 +684,59 @@ impl TuiState {
             }
             _ => {}
         }
+    }
+
+    fn handle_filter_key(
+        code: KeyCode,
+        has_ctrl_or_alt: bool,
+        filter: &mut String,
+        active: &mut bool,
+    ) -> bool {
+        match code {
+            KeyCode::Esc => {
+                filter.clear();
+                *active = false;
+                true
+            }
+            KeyCode::Enter => {
+                *active = false;
+                false
+            }
+            KeyCode::Backspace => {
+                filter.pop();
+                true
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt => {
+                filter.push(c);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_containers_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char('g' | 'G') => self.cycle_cgroup_group(),
+            KeyCode::Char('s' | 'S') => self.cycle_cgroup_sort(),
+            KeyCode::Char('r' | 'R') => self.reverse_cgroup_sort(),
+            KeyCode::Char('/') => self.cgroup_filter_active = true,
+            KeyCode::Up | KeyCode::Char('k') => {
+                let count = crate::view::cgroup_row_count(self);
+                self.cgroup_selected = self
+                    .cgroup_selected
+                    .min(count.saturating_sub(1))
+                    .saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let count = crate::view::cgroup_row_count(self);
+                if count > 0 {
+                    self.cgroup_selected = (self.cgroup_selected + 1).min(count - 1);
+                }
+            }
+            KeyCode::Enter => self.drill_down_selected_cgroup(),
+            _ => return false,
+        }
+        true
     }
 }
 

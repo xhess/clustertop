@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use ct_proto::{
-    DiskSample, DownReason, MemSample, NodeId, NodeSample, NodeState, ProcessSample, Tier,
+    CgroupId, CgroupKind, CgroupNet, CgroupSample, DiskSample, DownReason, MemSample, NodeId,
+    NodeSample, NodeState, ProcessSample, Tier,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{CpuViewMode, NodeView, ProcSort, TuiState};
+use crate::app::{CgroupGroup, CgroupSort, CpuViewMode, NodeView, ProcSort, TuiState};
 use crate::cpu_chart::{CpuChartWidget, CpuSeries};
 use crate::net_chart::{aggregate_net_stats, NetChartWidget};
 use crate::theme::{okabe_ito_color, Theme, ThemeColor};
@@ -176,6 +177,16 @@ fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState) {
             ));
         }
     }
+
+    spans.push(Span::raw(" "));
+    if state.is_containers_tab() {
+        spans.push(Span::styled("[Containers]", active_style));
+    } else {
+        spans.push(Span::styled(
+            " Containers ",
+            Style::default().fg(tc(theme.muted, truecolor)),
+        ));
+    }
 }
 
 fn append_node_status_spans(
@@ -219,6 +230,11 @@ fn append_node_status_spans(
 
 fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
     if area.width < 4 || area.height < 3 {
+        return;
+    }
+
+    if state.is_containers_tab() {
+        render_containers_panel(frame, area, state);
         return;
     }
 
@@ -1227,7 +1243,38 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         .add_modifier(Modifier::BOLD);
     let label_style = Style::default().fg(tc(theme.muted, truecolor));
 
-    let line = if state.proc_filter_active {
+    let line = if state.cgroup_filter_active {
+        Line::from(vec![
+            Span::styled(" /", key_style),
+            Span::styled(
+                format!("{}_  ", state.cgroup_filter),
+                Style::default().fg(tc(theme.fg, truecolor)),
+            ),
+            Span::styled("Enter", key_style),
+            Span::styled(" apply  ", label_style),
+            Span::styled("Esc", key_style),
+            Span::styled(" clear", label_style),
+        ])
+    } else if state.is_containers_tab() {
+        Line::from(vec![
+            Span::styled(" q", key_style),
+            Span::styled(" quit  ", label_style),
+            Span::styled("g", key_style),
+            Span::styled(" grp  ", label_style),
+            Span::styled("s", key_style),
+            Span::styled(" sort  ", label_style),
+            Span::styled("r", key_style),
+            Span::styled(" rev  ", label_style),
+            Span::styled("/", key_style),
+            Span::styled(" filter  ", label_style),
+            Span::styled("↑↓", key_style),
+            Span::styled(" sel  ", label_style),
+            Span::styled("Enter", key_style),
+            Span::styled(" procs  ", label_style),
+            Span::styled("?", key_style),
+            Span::styled(" help", label_style),
+        ])
+    } else if state.proc_filter_active {
         Line::from(vec![
             Span::styled(" /", key_style),
             Span::styled(
@@ -1240,7 +1287,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             Span::styled(" clear", label_style),
         ])
     } else if state.show_processes {
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled(" q", key_style),
             Span::styled(" quit  ", label_style),
             Span::styled("p", key_style),
@@ -1253,11 +1300,16 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             Span::styled(" filter  ", label_style),
             Span::styled("T", key_style),
             Span::styled(" tree  ", label_style),
-            Span::styled("t", key_style),
-            Span::styled(" theme  ", label_style),
-            Span::styled("?", key_style),
-            Span::styled(" help", label_style),
-        ])
+        ];
+        if state.proc_cgroup_filter.is_some() {
+            spans.push(Span::styled("Esc", key_style));
+            spans.push(Span::styled(" clear cg  ", label_style));
+        }
+        spans.push(Span::styled("t", key_style));
+        spans.push(Span::styled(" theme  ", label_style));
+        spans.push(Span::styled("?", key_style));
+        spans.push(Span::styled(" help", label_style));
+        Line::from(spans)
     } else {
         Line::from(vec![
             Span::styled(" q", key_style),
@@ -1285,8 +1337,8 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
 fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let popup_w = area.width.min(56);
-    let popup_h = area.height.min(18);
+    let popup_w = area.width.min(58);
+    let popup_h = area.height.min(20);
     if popup_w < 6 || popup_h < 4 {
         return;
     }
@@ -1344,6 +1396,10 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
         Line::from(vec![
             Span::styled("T            ", key_style),
             Span::styled("Toggle per-node process tree", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("g / ↑↓ / ⏎   ", key_style),
+            Span::styled("Containers: group / select / procs", desc_style),
         ]),
         Line::from(vec![
             Span::styled("t            ", key_style),
@@ -1495,6 +1551,9 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     if state.proc_tree {
         title.push_str(" [tree]");
     }
+    if let Some((ref cg_node, ref cg_id)) = state.proc_cgroup_filter {
+        let _ = write!(title, " [cg:{cg_node}:{cg_id}]");
+    }
     if state.proc_filter_active {
         let _ = write!(title, " [/{}_]", state.proc_filter);
     } else if !state.proc_filter.is_empty() {
@@ -1532,7 +1591,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let max_rows = usize::from(inner.height.saturating_sub(1));
     if rows.is_empty() && max_rows > 0 {
-        let msg = if state.proc_filter.is_empty() {
+        let msg = if state.proc_filter.is_empty() && state.proc_cgroup_filter.is_none() {
             " (waiting for process scan...)"
         } else {
             " (no matching processes)"
@@ -1594,17 +1653,40 @@ fn matches_proc_filter(node: &NodeId, proc: &ProcessSample, filter_lower: &str) 
         || proc.pid.to_string().contains(filter_lower)
 }
 
+fn matches_proc_cgroup(
+    node: &NodeId,
+    proc: &ProcessSample,
+    filter: Option<&(NodeId, CgroupId)>,
+) -> bool {
+    match filter {
+        None => true,
+        Some((target_node, target_cg)) => {
+            node == target_node
+                && proc.cgroup.as_ref().is_some_and(|cg| {
+                    let p = cg.as_str();
+                    let t = target_cg.as_str();
+                    t == "/"
+                        || p == t
+                        || p.strip_prefix(t).is_some_and(|rest| rest.starts_with('/'))
+                })
+        }
+    }
+}
+
 fn build_process_rows<'a>(
     visible: &[(usize, &'a NodeId, &'a NodeView)],
     state: &TuiState,
 ) -> Vec<ProcRow<'a>> {
     let filter_lower = state.proc_filter.trim().to_ascii_lowercase();
+    let cg_filter = state.proc_cgroup_filter.as_ref();
 
     if !state.proc_tree {
         let mut rows = Vec::new();
         for &(node_idx, node, view) in visible {
             for proc in &view.processes {
-                if matches_proc_filter(node, proc, &filter_lower) {
+                if matches_proc_cgroup(node, proc, cg_filter)
+                    && matches_proc_filter(node, proc, &filter_lower)
+                {
                     rows.push(ProcRow {
                         node_idx,
                         node,
@@ -1623,7 +1705,10 @@ fn build_process_rows<'a>(
         let filtered: Vec<&ProcessSample> = view
             .processes
             .iter()
-            .filter(|p| matches_proc_filter(node, p, &filter_lower))
+            .filter(|p| {
+                matches_proc_cgroup(node, p, cg_filter)
+                    && matches_proc_filter(node, p, &filter_lower)
+            })
             .collect();
         let pid_set: HashSet<u32> = filtered.iter().map(|p| p.pid).collect();
         let mut children: HashMap<u32, Vec<&ProcessSample>> = HashMap::new();
@@ -1764,4 +1849,573 @@ fn cmp_proc_sample(a: &ProcessSample, b: &ProcessSample, sort: ProcSort, desc: b
     } else {
         ord
     }
+}
+
+const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+#[derive(Clone)]
+struct CgroupRow<'a> {
+    node_idx: usize,
+    node: &'a NodeId,
+    cg: &'a CgroupSample,
+    indent: &'static str,
+}
+
+enum ContainerDisplayItem<'a> {
+    Header(String),
+    Row {
+        select_idx: usize,
+        row: CgroupRow<'a>,
+    },
+}
+
+const fn cgroup_kind_label(kind: CgroupKind) -> &'static str {
+    match kind {
+        CgroupKind::IncusLxc => "incus",
+        CgroupKind::Docker => "docker",
+        CgroupKind::Podman => "podman",
+        CgroupKind::Nspawn => "nspawn",
+        CgroupKind::Kubernetes => "k8s",
+        CgroupKind::SystemdUnit => "unit",
+        CgroupKind::SystemdUser => "user",
+    }
+}
+
+const fn cgroup_kind_header(kind: CgroupKind) -> &'static str {
+    match kind {
+        CgroupKind::IncusLxc => "Incus / LXC",
+        CgroupKind::Docker => "Docker",
+        CgroupKind::Podman => "Podman",
+        CgroupKind::Nspawn => "systemd-nspawn",
+        CgroupKind::Kubernetes => "Kubernetes",
+        CgroupKind::SystemdUnit => "Systemd Units",
+        CgroupKind::SystemdUser => "Systemd Users",
+    }
+}
+
+const fn is_container_kind(kind: CgroupKind) -> bool {
+    matches!(
+        kind,
+        CgroupKind::IncusLxc
+            | CgroupKind::Docker
+            | CgroupKind::Podman
+            | CgroupKind::Nspawn
+            | CgroupKind::Kubernetes
+    )
+}
+
+fn cgroup_net_total(net: &CgroupNet) -> f64 {
+    match net {
+        CgroupNet::Host | CgroupNet::Unreadable => -1.0,
+        CgroupNet::Isolated {
+            rx_bytes_per_sec,
+            tx_bytes_per_sec,
+            ..
+        } => {
+            let rx = if rx_bytes_per_sec.is_finite() {
+                *rx_bytes_per_sec
+            } else {
+                0.0
+            };
+            let tx = if tx_bytes_per_sec.is_finite() {
+                *tx_bytes_per_sec
+            } else {
+                0.0
+            };
+            rx + tx
+        }
+    }
+}
+
+fn cgroup_io_total(cg: &CgroupSample) -> f64 {
+    let r = if cg.io_read_bytes_per_sec.is_finite() {
+        cg.io_read_bytes_per_sec
+    } else {
+        0.0
+    };
+    let w = if cg.io_write_bytes_per_sec.is_finite() {
+        cg.io_write_bytes_per_sec
+    } else {
+        0.0
+    };
+    r + w
+}
+
+fn format_cgroup_net(net: &CgroupNet) -> String {
+    match net {
+        CgroupNet::Host => "host".to_owned(),
+        CgroupNet::Unreadable => "n/a".to_owned(),
+        CgroupNet::Isolated {
+            rx_bytes_per_sec,
+            tx_bytes_per_sec,
+            ..
+        } => format!(
+            "{}/{}",
+            format_bytes_rate(*rx_bytes_per_sec),
+            format_bytes_rate(*tx_bytes_per_sec)
+        ),
+    }
+}
+
+fn format_sparkline(hist: Option<&VecDeque<f64>>, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let Some(hist) = hist else {
+        return " ".repeat(width);
+    };
+    if hist.is_empty() {
+        return " ".repeat(width);
+    }
+    let max_val = hist
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let skip = hist.len().saturating_sub(width);
+    let pad = width.saturating_sub(hist.len());
+    let mut out = " ".repeat(pad);
+    for &v in hist.iter().skip(skip) {
+        let clean = if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+        let ratio = (clean / max_val).clamp(0.0, 1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let idx = ((ratio * 7.0).round() as usize).min(7);
+        out.push(SPARK_CHARS[idx]);
+    }
+    out
+}
+
+fn matches_cgroup_filter(node: &NodeId, cg: &CgroupSample, filter_lower: &str) -> bool {
+    if filter_lower.is_empty() {
+        return true;
+    }
+    cg.name.to_ascii_lowercase().contains(filter_lower)
+        || cg.id.as_str().to_ascii_lowercase().contains(filter_lower)
+        || node.as_str().to_ascii_lowercase().contains(filter_lower)
+        || cgroup_kind_label(cg.kind).contains(filter_lower)
+        || cg
+            .runtime_id
+            .as_ref()
+            .is_some_and(|rid| rid.to_ascii_lowercase().contains(filter_lower))
+}
+
+fn cmp_cgroup_entry(
+    a: &(usize, &NodeId, &CgroupSample),
+    b: &(usize, &NodeId, &CgroupSample),
+    sort: CgroupSort,
+    desc: bool,
+) -> Ordering {
+    let ord = match sort {
+        CgroupSort::Cpu => {
+            a.2.cpu_pct
+                .total_cmp(&b.2.cpu_pct)
+                .then_with(|| a.2.name.cmp(&b.2.name))
+        }
+        CgroupSort::Mem => {
+            a.2.mem_bytes
+                .cmp(&b.2.mem_bytes)
+                .then_with(|| a.2.name.cmp(&b.2.name))
+        }
+        CgroupSort::Io => cgroup_io_total(a.2)
+            .total_cmp(&cgroup_io_total(b.2))
+            .then_with(|| a.2.name.cmp(&b.2.name)),
+        CgroupSort::Net => cgroup_net_total(&a.2.net)
+            .total_cmp(&cgroup_net_total(&b.2.net))
+            .then_with(|| a.2.name.cmp(&b.2.name)),
+        CgroupSort::Pids => {
+            a.2.pids
+                .cmp(&b.2.pids)
+                .then_with(|| a.2.name.cmp(&b.2.name))
+        }
+        CgroupSort::Name => {
+            a.2.name
+                .to_ascii_lowercase()
+                .cmp(&b.2.name.to_ascii_lowercase())
+                .then_with(|| a.1.cmp(b.1))
+        }
+        CgroupSort::Node => {
+            a.1.cmp(b.1)
+                .then_with(|| b.2.cpu_pct.total_cmp(&a.2.cpu_pct))
+                .then_with(|| a.2.name.cmp(&b.2.name))
+        }
+    };
+    let ord = ord
+        .then_with(|| a.1.cmp(b.1))
+        .then_with(|| a.2.id.cmp(&b.2.id));
+    if desc && sort != CgroupSort::Node {
+        ord.reverse()
+    } else if desc && sort == CgroupSort::Node {
+        b.1.cmp(a.1)
+            .then_with(|| b.2.cpu_pct.total_cmp(&a.2.cpu_pct))
+            .then_with(|| a.2.name.cmp(&b.2.name))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    } else {
+        ord
+    }
+}
+
+type CgroupEntry<'a> = (usize, &'a NodeId, &'a CgroupSample);
+type CgroupChildMap<'a> = HashMap<(&'a NodeId, &'a CgroupId), Vec<CgroupEntry<'a>>>;
+
+fn append_nested_cgroup_rows<'a>(
+    entries: &[CgroupEntry<'a>],
+    sort: CgroupSort,
+    desc: bool,
+    items: &mut Vec<ContainerDisplayItem<'a>>,
+    selectable: &mut Vec<CgroupRow<'a>>,
+) {
+    let present: HashSet<(&NodeId, &CgroupId)> =
+        entries.iter().map(|&(_, n, cg)| (n, &cg.id)).collect();
+    let mut children: CgroupChildMap<'a> = HashMap::new();
+    let mut roots: Vec<CgroupEntry<'a>> = Vec::new();
+
+    for &(node_idx, node, cg) in entries {
+        if let Some(parent_id) = &cg.parent {
+            if present.contains(&(node, parent_id)) && parent_id != &cg.id {
+                children
+                    .entry((node, parent_id))
+                    .or_default()
+                    .push((node_idx, node, cg));
+                continue;
+            }
+        }
+        roots.push((node_idx, node, cg));
+    }
+
+    roots.sort_by(|a, b| cmp_cgroup_entry(a, b, sort, desc));
+    for list in children.values_mut() {
+        list.sort_by(|a, b| cmp_cgroup_entry(a, b, sort, desc));
+    }
+
+    let mut visited: HashSet<(&NodeId, &CgroupId)> = HashSet::with_capacity(entries.len());
+    for root in roots {
+        emit_cgroup_subtree(root, 0, &children, &mut visited, items, selectable);
+    }
+}
+
+fn emit_cgroup_subtree<'a>(
+    entry: CgroupEntry<'a>,
+    depth: usize,
+    children: &CgroupChildMap<'a>,
+    visited: &mut HashSet<(&'a NodeId, &'a CgroupId)>,
+    items: &mut Vec<ContainerDisplayItem<'a>>,
+    selectable: &mut Vec<CgroupRow<'a>>,
+) {
+    let (node_idx, node, cg) = entry;
+    if !visited.insert((node, &cg.id)) {
+        return;
+    }
+    let indent = match depth {
+        0 => "",
+        1 => "└─ ",
+        _ => "  └─ ",
+    };
+    let row = CgroupRow {
+        node_idx,
+        node,
+        cg,
+        indent,
+    };
+    let select_idx = selectable.len();
+    selectable.push(row.clone());
+    items.push(ContainerDisplayItem::Row { select_idx, row });
+
+    if let Some(kids) = children.get(&(node, &cg.id)) {
+        for &kid in kids {
+            emit_cgroup_subtree(kid, depth + 1, children, visited, items, selectable);
+        }
+    }
+}
+
+fn collect_filtered_cgroups(state: &TuiState) -> Vec<CgroupEntry<'_>> {
+    let filter_lower = state.cgroup_filter.trim().to_ascii_lowercase();
+    let mut user_cgroups: HashSet<(&NodeId, &CgroupId)> = HashSet::new();
+    for id in &state.node_order {
+        if let Some(view) = state.nodes.get(id) {
+            for cg in &view.cgroups {
+                if cg.kind == CgroupKind::SystemdUser {
+                    user_cgroups.insert((id, &cg.id));
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for (node_idx, node_id) in state.node_order.iter().enumerate() {
+        let Some(view) = state.nodes.get(node_id) else {
+            continue;
+        };
+        for cg in &view.cgroups {
+            let group_match = match state.cgroup_group {
+                CgroupGroup::None | CgroupGroup::Node => true,
+                CgroupGroup::Container => is_container_kind(cg.kind),
+                CgroupGroup::Unit => cg.kind == CgroupKind::SystemdUnit,
+                CgroupGroup::User => {
+                    cg.kind == CgroupKind::SystemdUser
+                        || cg
+                            .parent
+                            .as_ref()
+                            .is_some_and(|p| user_cgroups.contains(&(node_id, p)))
+                }
+            };
+            if group_match && matches_cgroup_filter(node_id, cg, &filter_lower) {
+                entries.push((node_idx, node_id, cg));
+            }
+        }
+    }
+    entries
+}
+
+fn build_cgroup_display_items(
+    state: &TuiState,
+) -> (Vec<ContainerDisplayItem<'_>>, Vec<CgroupRow<'_>>) {
+    let entries = collect_filtered_cgroups(state);
+    let mut items = Vec::new();
+    let mut selectable = Vec::new();
+
+    match state.cgroup_group {
+        CgroupGroup::None | CgroupGroup::Unit | CgroupGroup::User => {
+            append_nested_cgroup_rows(
+                &entries,
+                state.cgroup_sort,
+                state.cgroup_sort_desc,
+                &mut items,
+                &mut selectable,
+            );
+        }
+        CgroupGroup::Node => {
+            for (node_idx, node_id) in state.node_order.iter().enumerate() {
+                let node_entries: Vec<_> = entries
+                    .iter()
+                    .copied()
+                    .filter(|&(idx, _, _)| idx == node_idx)
+                    .collect();
+                if node_entries.is_empty() {
+                    continue;
+                }
+                items.push(ContainerDisplayItem::Header(format!(
+                    "── {node_id} ({}) ──",
+                    node_entries.len()
+                )));
+                append_nested_cgroup_rows(
+                    &node_entries,
+                    state.cgroup_sort,
+                    state.cgroup_sort_desc,
+                    &mut items,
+                    &mut selectable,
+                );
+            }
+        }
+        CgroupGroup::Container => {
+            for kind in [
+                CgroupKind::IncusLxc,
+                CgroupKind::Docker,
+                CgroupKind::Podman,
+                CgroupKind::Nspawn,
+                CgroupKind::Kubernetes,
+            ] {
+                let kind_entries: Vec<_> = entries
+                    .iter()
+                    .copied()
+                    .filter(|&(_, _, cg)| cg.kind == kind)
+                    .collect();
+                if kind_entries.is_empty() {
+                    continue;
+                }
+                items.push(ContainerDisplayItem::Header(format!(
+                    "── {} ({}) ──",
+                    cgroup_kind_header(kind),
+                    kind_entries.len()
+                )));
+                append_nested_cgroup_rows(
+                    &kind_entries,
+                    state.cgroup_sort,
+                    state.cgroup_sort_desc,
+                    &mut items,
+                    &mut selectable,
+                );
+            }
+        }
+    }
+
+    (items, selectable)
+}
+
+pub(crate) fn cgroup_row_count(state: &TuiState) -> usize {
+    let (_, selectable) = build_cgroup_display_items(state);
+    selectable.len()
+}
+
+pub(crate) fn selected_cgroup_target(state: &TuiState) -> Option<(NodeId, CgroupId)> {
+    let (_, selectable) = build_cgroup_display_items(state);
+    if selectable.is_empty() {
+        return None;
+    }
+    let idx = state.cgroup_selected.min(selectable.len() - 1);
+    let row = &selectable[idx];
+    Some((row.node.clone(), row.cg.id.clone()))
+}
+
+fn containers_panel_title(state: &TuiState, count: usize) -> String {
+    let dir_arrow = if state.cgroup_sort_desc { "↓" } else { "↑" };
+    let mut title = format!(
+        "Containers ({count}) [grp:{}] [{}{dir_arrow}]",
+        state.cgroup_group.label(),
+        state.cgroup_sort.label(),
+    );
+    if state.cgroup_filter_active {
+        let _ = write!(title, " [/{}_]", state.cgroup_filter);
+    } else if !state.cgroup_filter.is_empty() {
+        let _ = write!(title, " [/{}]", state.cgroup_filter);
+    }
+    title
+}
+
+fn render_container_row_line<'a>(
+    row: &CgroupRow<'a>,
+    is_selected: bool,
+    name_w: usize,
+    spark_w: usize,
+    state: &TuiState,
+) -> Line<'a> {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let sel_bg = tc(theme.border, truecolor);
+
+    let cg = row.cg;
+    let cpu_pct = if cg.cpu_pct.is_finite() {
+        cg.cpu_pct.clamp(0.0, 9999.9)
+    } else {
+        0.0
+    };
+    let cpu_s = format!("{cpu_pct:>5.1}%");
+    let spark_s = format_sparkline(
+        state.cgroup_history.get(&(row.node.clone(), cg.id.clone())),
+        spark_w,
+    );
+    let mem_s = format!("{:>7}", format_bytes(cg.mem_bytes));
+    let io_s = format!(
+        "{:>13}",
+        format!(
+            "{}/{}",
+            format_bytes_rate(cg.io_read_bytes_per_sec),
+            format_bytes_rate(cg.io_write_bytes_per_sec)
+        )
+    );
+    let net_s = format!("{:>13}", format_cgroup_net(&cg.net));
+    let pids_s = format!("{:>5}", cg.pids);
+    let display_name = format!("{}{}", row.indent, cg.name);
+    let name_s = truncate_pad(&display_name, name_w);
+    let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
+
+    let node_color = okabe_ito_color(row.node_idx, truecolor);
+    let cpu_color = theme.gradient_color(cpu_pct.min(100.0), truecolor);
+
+    let apply_sel = |style: Style| {
+        if is_selected {
+            style.bg(sel_bg).add_modifier(Modifier::BOLD)
+        } else {
+            style
+        }
+    };
+
+    Line::from(vec![
+        Span::styled(
+            format!("{} ", truncate_pad(row.node.as_str(), 8)),
+            apply_sel(Style::default().fg(node_color)),
+        ),
+        Span::styled(format!("{kind_s} "), apply_sel(muted_style)),
+        Span::styled(format!("{name_s} "), apply_sel(fg_style)),
+        Span::styled(
+            format!("{cpu_s} "),
+            apply_sel(Style::default().fg(cpu_color)),
+        ),
+        Span::styled(
+            format!("{spark_s} "),
+            apply_sel(Style::default().fg(tc(theme.cpu_line, truecolor))),
+        ),
+        Span::styled(
+            format!("{mem_s} {io_s} {net_s} {pids_s}"),
+            apply_sel(fg_style),
+        ),
+    ])
+}
+
+fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let (items, selectable) = build_cgroup_display_items(state);
+    let title = containers_panel_title(state, selectable.len());
+
+    let block = theme.block_for(&title, truecolor);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 12 || inner.height == 0 {
+        return;
+    }
+
+    let hdr_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+
+    let name_w = usize::from(inner.width).saturating_sub(73).clamp(12, 32);
+    let spark_w = 8usize;
+
+    let mut lines = Vec::with_capacity(usize::from(inner.height));
+    let header = format!(
+        "{:<8} {:<6} {:<name_w$} {:>6} {:<spark_w$} {:>7} {:>13} {:>13} {:>5}",
+        "NODE", "KIND", "NAME", "CPU%", "HIST", "MEM", "IO R/W", "NET", "PIDS"
+    );
+    lines.push(Line::from(Span::styled(header, hdr_style)));
+
+    let max_rows = usize::from(inner.height.saturating_sub(1));
+    if items.is_empty() && max_rows > 0 {
+        let msg = if state.cgroup_filter.is_empty() {
+            " (waiting for container scan...)"
+        } else {
+            " (no matching containers)"
+        };
+        lines.push(Line::from(Span::styled(msg, muted_style)));
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+
+    let selected = if selectable.is_empty() {
+        0
+    } else {
+        state.cgroup_selected.min(selectable.len() - 1)
+    };
+    let selected_item_pos = items
+        .iter()
+        .position(|item| matches!(item, ContainerDisplayItem::Row { select_idx, .. } if *select_idx == selected))
+        .unwrap_or(0);
+    let scroll = if max_rows > 0 && selected_item_pos >= max_rows {
+        selected_item_pos + 1 - max_rows
+    } else {
+        0
+    };
+
+    for item in items.into_iter().skip(scroll).take(max_rows) {
+        match item {
+            ContainerDisplayItem::Header(text) => {
+                lines.push(Line::from(Span::styled(text, hdr_style)));
+            }
+            ContainerDisplayItem::Row { select_idx, row } => {
+                lines.push(render_container_row_line(
+                    &row,
+                    select_idx == selected,
+                    name_w,
+                    spark_w,
+                    state,
+                ));
+            }
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
