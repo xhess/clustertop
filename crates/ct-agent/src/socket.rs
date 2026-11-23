@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ct_proto::{encode_frame, FrameDecoder, Msg, Reject, RejectReason};
 
-use crate::session::{serve_connection, AgentInfo, Input, Recv};
+use crate::session::{serve_connection, AgentInfo, Input, Recv, MAX_CLIENT_FRAME_BYTES};
 
 /// Where the Tier 2 daemon listens by default (created by `clustertop-agent.socket`).
 pub const DEFAULT_SOCKET: &str = "/run/clustertop/agent.sock";
@@ -76,7 +76,20 @@ pub fn listener_from_activation() -> io::Result<Option<UnixListener>> {
 /// Returns an `io::Error` if binding, chmod or rename fails, or `path` is not a socket.
 pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => {}
+        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("{} is already in use by a running daemon", path.display()),
+                ));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) => {}
+            Err(e) => return Err(e),
+        },
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -107,22 +120,40 @@ pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// [`Input`] over a unix stream using the socket read timeout.
-struct SocketInput {
+pub struct SocketInput {
     stream: UnixStream,
     decoder: FrameDecoder,
 }
 
+impl SocketInput {
+    /// Wraps `stream` with the client-side frame size limit.
+    #[must_use]
+    pub fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            decoder: FrameDecoder::with_max_frame(MAX_CLIENT_FRAME_BYTES),
+        }
+    }
+}
+
 impl Input for SocketInput {
     fn recv(&mut self, timeout: Duration) -> io::Result<Recv> {
-        let mut buf = [0u8; 8192];
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 4096];
         loop {
             match self.decoder.next_msg() {
                 Ok(Some(m)) => return Ok(Recv::Msg(m)),
                 Ok(None) => {}
                 Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
             }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(Recv::Timeout);
+            };
+            if remaining.is_zero() {
+                return Ok(Recv::Timeout);
+            }
             self.stream
-                .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
             match self.stream.read(&mut buf) {
                 Ok(0) => return Ok(Recv::Eof),
                 Ok(n) => self.decoder.push(&buf[..n]),
@@ -144,10 +175,7 @@ impl Input for SocketInput {
 fn handle_client(stream: UnixStream) -> io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let mut out = stream.try_clone()?;
-    let mut input = SocketInput {
-        stream,
-        decoder: FrameDecoder::new(),
-    };
+    let mut input = SocketInput::new(stream);
     serve_connection(&mut input, &mut out, &AgentInfo::current(true))
 }
 
@@ -164,7 +192,7 @@ fn refuse(mut stream: UnixStream) {
 ///
 /// # Errors
 ///
-/// Returns an `io::Error` if accepting fails for a reason other than "no client yet".
+/// Returns an `io::Error` if `listener` cannot be switched to non-blocking mode.
 pub fn serve(listener: &UnixListener, cfg: ServeConfig) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let active = Arc::new(AtomicUsize::new(0));
@@ -172,7 +200,10 @@ pub fn serve(listener: &UnixListener, cfg: ServeConfig) -> io::Result<()> {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
-                stream.set_nonblocking(false)?;
+                if let Err(e) = stream.set_nonblocking(false) {
+                    eprintln!("clustertop agent: client setup error: {e}");
+                    continue;
+                }
                 idle_since = Instant::now();
                 if active.fetch_add(1, Ordering::SeqCst) >= cfg.max_clients {
                     active.fetch_sub(1, Ordering::SeqCst);
@@ -199,7 +230,10 @@ pub fn serve(listener: &UnixListener, cfg: ServeConfig) -> io::Result<()> {
                 thread::sleep(ACCEPT_POLL);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                eprintln!("clustertop agent: accept error: {e}");
+                thread::sleep(ACCEPT_POLL);
+            }
         }
     }
 }
@@ -211,7 +245,7 @@ pub fn serve(listener: &UnixListener, cfg: ServeConfig) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an `io::Error` if writing to `stdout` fails.
+/// Returns an `io::Error` if cloning the stream, reading from `stream`, or writing to `stdout` fails.
 pub fn bridge<R, W>(stream: UnixStream, mut stdin: R, stdout: &mut W) -> io::Result<()>
 where
     R: Read + Send + 'static,

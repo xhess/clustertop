@@ -143,7 +143,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         area,
     );
 
-    let version_text = format!("clustertop v{} ", env!("CARGO_PKG_VERSION"));
+    let version_text = format!("clustertop v{} ", state.version);
     let ver_width = version_text.len();
     let total_width = usize::from(area.width);
     if total_width >= left_width + ver_width + 2 {
@@ -228,7 +228,7 @@ fn append_node_status_spans(
 ) {
     let skin = Skin::new(theme, truecolor);
     spans.push(Span::styled(
-        ui::state_label(&view.state),
+        ui::state_label_with_fallback(&view.state, view.tier_fallback.as_ref()),
         Style::default()
             .fg(ui::state_color(&skin, &view.state))
             .add_modifier(Modifier::BOLD),
@@ -377,10 +377,14 @@ fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .node_order
         .iter()
         .filter_map(|id| state.nodes.get(id))
-        .map(|v| ui::state_label(&v.state).chars().count())
+        .map(|v| {
+            ui::state_label_with_fallback(&v.state, v.tier_fallback.as_ref())
+                .chars()
+                .count()
+        })
         .max()
         .unwrap_or(0)
-        .clamp(5, 24);
+        .clamp(5, 28);
 
     let max_rows = usize::from(inner.height);
     let mut lines = Vec::with_capacity(max_rows);
@@ -400,7 +404,13 @@ fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
                 skin.bold(),
             ),
             Span::styled(
-                format!("{} ", ui::fit(&ui::state_label(&view.state), max_state_w)),
+                format!(
+                    "{} ",
+                    ui::fit(
+                        &ui::state_label_with_fallback(&view.state, view.tier_fallback.as_ref()),
+                        max_state_w
+                    )
+                ),
                 Style::default()
                     .fg(ui::state_color(&skin, &view.state))
                     .add_modifier(Modifier::BOLD),

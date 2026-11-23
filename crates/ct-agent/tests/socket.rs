@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ct_agent::{bind_socket, listener_from_activation, serve, ServeConfig, SOCKET_MODE};
+use ct_agent::{
+    bind_socket, listener_from_activation, serve, serve_connection_with_timeout, AgentInfo,
+    ServeConfig, SocketInput, MAX_CLIENT_FRAME_BYTES, SOCKET_MODE,
+};
 use ct_proto::{
     encode_frame, FrameDecoder, Hello, Msg, RejectReason, Scans, Subscribe, PROTOCOL_VERSION,
 };
@@ -254,4 +257,66 @@ fn a_protocol_violation_only_drops_that_client() {
     good.expect_sample();
     drop(good);
     server.join().expect("join").expect("serve");
+}
+
+#[test]
+fn bind_socket_refuses_live_daemon_socket() {
+    let path = sock_path("live.sock");
+    let _listener = bind_socket(&path).expect("first bind");
+    let err = bind_socket(&path).expect_err("must refuse live socket");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[test]
+fn oversized_client_frame_is_rejected() {
+    let (server_stream, mut client_stream) = std::os::unix::net::UnixStream::pair().expect("pair");
+    let too_big = u32::try_from(MAX_CLIENT_FRAME_BYTES + 1).expect("fits");
+    client_stream
+        .write_all(&too_big.to_le_bytes())
+        .expect("write header");
+    let mut input = SocketInput::new(server_stream);
+    let mut out = Vec::new();
+    let err = serve_connection_with_timeout(
+        &mut input,
+        &mut out,
+        &AgentInfo::current(true),
+        Duration::from_secs(2),
+    )
+    .expect_err("oversized client frame must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn slowloris_handshake_hits_fixed_deadline() {
+    let (server_stream, mut client_stream) = std::os::unix::net::UnixStream::pair().expect("pair");
+    let writer = thread::spawn(move || {
+        // Announce a 100-byte frame, then trickle 1 byte every 25ms so each individual
+        // read finishes before 120ms, verifying the handshake deadline does not reset.
+        if client_stream.write_all(&100_u32.to_le_bytes()).is_err() {
+            return;
+        }
+        for _ in 0..20 {
+            if client_stream.write_all(&[0u8]).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+    let mut input = SocketInput::new(server_stream);
+    let mut out = Vec::new();
+    let started = Instant::now();
+    let err = serve_connection_with_timeout(
+        &mut input,
+        &mut out,
+        &AgentInfo::current(true),
+        Duration::from_millis(120),
+    )
+    .expect_err("slowloris must hit fixed deadline");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "deadline took {:?}",
+        started.elapsed()
+    );
+    let _ = writer.join();
 }

@@ -2320,3 +2320,33 @@ fn small_overview_keeps_every_node_visible_in_cores_panel() {
         }
     }
 }
+
+#[test]
+fn tier_fallback_badge_renders_on_overview_and_node_tab() {
+    let mut state = two_node_state(true);
+    state.apply_event(NodeEvent::TierFallback {
+        node: NodeId::new("node-a"),
+        reason: Some(ct_proto::FallbackReason::AgentTooOld),
+    });
+    state.apply_event(NodeEvent::TierFallback {
+        node: NodeId::new("node-b"),
+        reason: Some(ct_proto::FallbackReason::AgentTooNew),
+    });
+
+    let overview = render_to_string(&state, 140, 30);
+    assert!(
+        overview.contains("UP (Tier0, agent too old)"),
+        "missing too-old badge on overview:\n{overview}"
+    );
+    assert!(
+        overview.contains("UP (Tier0, agent too new)"),
+        "missing too-new badge on overview:\n{overview}"
+    );
+
+    state.select_tab(1);
+    let node_a_tab = render_to_string(&state, 140, 30);
+    assert!(
+        node_a_tab.contains("UP (Tier0, agent too old)"),
+        "missing too-old badge on node tab:\n{node_a_tab}"
+    );
+}

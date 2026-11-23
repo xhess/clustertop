@@ -88,10 +88,30 @@ pub async fn run_node_session<T: Transport>(
         }
 
         let reason = match connect_node(&transport, &node, config).await {
-            Ok(Connection::Probe { probe, .. }) => {
+            Ok(Connection::Probe { probe, fallback }) => {
+                if tx
+                    .send(NodeEvent::TierFallback {
+                        node: node.clone(),
+                        reason: fallback,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 run_connected_probe(&node, probe, config, &tx, &mut attempt).await
             }
             Ok(Connection::Agent { agent, tier, .. }) => {
+                if tx
+                    .send(NodeEvent::TierFallback {
+                        node: node.clone(),
+                        reason: None,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 run_connected_agent(&node, agent, tier, config, &tx, &mut attempt).await
             }
             Err(reason) => Some(reason),
@@ -181,6 +201,20 @@ pub async fn connect_node<T: Transport>(
     node: &NodeId,
     config: SessionConfig,
 ) -> Result<Connection, DownReason> {
+    connect_node_with_timeout(transport, node, config, DISPATCH_TIMEOUT).await
+}
+
+/// Like [`connect_node`] with a configurable dispatch-marker timeout (for tests).
+///
+/// # Errors
+///
+/// Returns the [`DownReason`] when no connection could be established.
+pub async fn connect_node_with_timeout<T: Transport>(
+    transport: &T,
+    node: &NodeId,
+    config: SessionConfig,
+    dispatch_timeout: Duration,
+) -> Result<Connection, DownReason> {
     let force = match config.tier {
         NodeTier::Tier0 => return spawn_tier0(transport, node, config.interval_secs, None),
         NodeTier::Auto => None,
@@ -195,14 +229,38 @@ pub async fn connect_node<T: Transport>(
         Err(err) => return Err(DownReason::Other(err.to_string())),
     };
 
-    let line = match tokio::time::timeout(DISPATCH_TIMEOUT, read_dispatch_line(&mut agent)).await {
+    let line = match tokio::time::timeout(dispatch_timeout, read_dispatch_line(&mut agent)).await {
         Err(_) => {
+            if config.tier == NodeTier::Auto {
+                drop(agent);
+                return spawn_tier0(
+                    transport,
+                    node,
+                    config.interval_secs,
+                    Some(FallbackReason::Garbled(
+                        "timed out waiting for the agent dispatch line".to_owned(),
+                    )),
+                );
+            }
             return Err(DownReason::Other(
                 "timed out waiting for the agent dispatch line".to_owned(),
             ));
         }
         Ok(Err(err)) => return Err(DownReason::Other(err.to_string())),
-        Ok(Ok(None)) => return Err(classify_agent_exit(agent.finish().await)),
+        Ok(Ok(None)) => {
+            let reason = classify_agent_exit(agent.finish().await);
+            if config.tier == NodeTier::Auto
+                && !matches!(reason, DownReason::AuthFailed | DownReason::HostUnreachable)
+            {
+                return spawn_tier0(
+                    transport,
+                    node,
+                    config.interval_secs,
+                    Some(FallbackReason::AgentTooOld),
+                );
+            }
+            return Err(reason);
+        }
         Ok(Ok(Some(line))) => line,
     };
 
@@ -307,6 +365,7 @@ async fn run_connected_agent(
 
     loop {
         let stale_deadline = last_msg_at + stale_window;
+        let dead_deadline = last_msg_at + stale_window * 2;
         let next = tokio::select! {
             res = agent.read_msg() => res,
             () = tx.closed() => return None,
@@ -316,6 +375,12 @@ async fn run_connected_agent(
                     return None;
                 }
                 continue;
+            }
+            () = tokio::time::sleep_until(dead_deadline), if is_stale => {
+                let _ = agent.kill_and_finish().await;
+                return Some(DownReason::Other(
+                    "agent stalled (timed out waiting for sample)".to_owned(),
+                ));
             }
         };
         let msg = match next {

@@ -84,7 +84,8 @@ impl Drop for SpawnedProbe {
 pub fn agent_prelude(force_tier: Option<u8>) -> String {
     let tier = force_tier.map_or_else(String::new, |t| format!(" --tier {t}"));
     format!(
-        "if command -v clustertop >/dev/null 2>&1; then exec clustertop agent --auto{tier}; \
+        "PATH=\"$PATH${{HOME:+:$HOME/.cargo/bin}}\"; \
+         if command -v clustertop >/dev/null 2>&1; then exec clustertop agent --auto{tier}; \
          else echo CTNEEDPROBE; exec sh -s; fi"
     )
 }

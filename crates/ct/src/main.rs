@@ -184,24 +184,20 @@ fn parse_positive_interval(raw: &str) -> Result<f64, String> {
     Ok(val)
 }
 
-async fn run_agent(args: &AgentArgs) -> ExitCode {
+fn run_agent(args: &AgentArgs) -> ExitCode {
     let tier = args.tier;
     let socket = args.socket.clone();
     let result = if args.stdio {
-        tokio::task::spawn_blocking(ct_agent::run_stdio).await
+        ct_agent::run_stdio()
     } else if args.serve {
-        tokio::task::spawn_blocking(move || ct_agent::run_serve(socket.as_deref())).await
+        ct_agent::run_serve(socket.as_deref())
     } else if args.connect {
-        tokio::task::spawn_blocking(move || ct_agent::run_connect(socket.as_deref())).await
+        ct_agent::run_connect(socket.as_deref())
     } else {
-        tokio::task::spawn_blocking(move || ct_agent::run_auto(tier, socket.as_deref())).await
+        ct_agent::run_auto(tier, socket.as_deref())
     };
     match result {
-        Ok(Ok(())) => ExitCode::SUCCESS,
-        Ok(Err(err)) => {
-            eprintln!("clustertop agent: {err}");
-            ExitCode::FAILURE
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("clustertop agent: {err}");
             ExitCode::FAILURE
@@ -209,14 +205,26 @@ async fn run_agent(args: &AgentArgs) -> ExitCode {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    // Run agent subcommands before starting the multi-threaded Tokio runtime so
+    // `agent --serve` stays within its minimal thread budget (TasksMax).
     if let Some(Command::Agent(args)) = cli.command {
-        return run_agent(&args).await;
+        return run_agent(&args);
     }
 
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> ExitCode {
     let cfg = match load_config(cli.config.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {

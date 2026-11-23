@@ -11,7 +11,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ct_proto::{CgroupId, CgroupSample, NodeEvent, NodeId, NodeSample, NodeState, ProcessSample};
+use ct_proto::{
+    CgroupId, CgroupSample, FallbackReason, NodeEvent, NodeId, NodeSample, NodeState,
+    ProcessSample, Tier,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::Color;
 use ratatui::Terminal;
@@ -213,6 +216,8 @@ pub struct NodeView {
     pub processes: Vec<ProcessSample>,
     /// Latest on-demand cgroup/container snapshot for this node (empty when Containers tab is hidden).
     pub cgroups: Vec<CgroupSample>,
+    /// Reason an agent tier fell back to Tier 0 (e.g. protocol version mismatch).
+    pub tier_fallback: Option<FallbackReason>,
 }
 
 impl NodeView {
@@ -225,6 +230,7 @@ impl NodeView {
             history: VecDeque::with_capacity(cap),
             processes: Vec::new(),
             cgroups: Vec::new(),
+            tier_fallback: None,
         }
     }
 
@@ -324,6 +330,8 @@ pub struct TuiState {
     config_feedback_rx: Option<watch::Receiver<Option<ConfigFeedback>>>,
     /// Set to `true` when the user requests exit (`q` or `Ctrl-C`).
     pub should_quit: bool,
+    /// Displayed version string (defaults to `CARGO_PKG_VERSION`; overridable in tests).
+    pub version: String,
 }
 
 impl TuiState {
@@ -404,6 +412,7 @@ impl TuiState {
             config_action_tx: None,
             config_feedback_rx: None,
             should_quit: false,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }
 
@@ -647,6 +656,9 @@ impl TuiState {
         match event {
             NodeEvent::StateChanged { node, state } => {
                 if let Some(view) = self.nodes.get_mut(&node) {
+                    if matches!(state, NodeState::Up { tier } if tier != Tier::Tier0) {
+                        view.tier_fallback = None;
+                    }
                     view.state = state;
                 }
             }
@@ -682,6 +694,11 @@ impl TuiState {
                     self.cgroup_history
                         .retain(|(n, id), _| n != &node || active_ids.contains(id));
                     view.cgroups = cgroups;
+                }
+            }
+            NodeEvent::TierFallback { node, reason } => {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    view.tier_fallback = reason;
                 }
             }
         }

@@ -607,6 +607,13 @@ pub enum NodeEvent {
         /// Classified cgroups on the node.
         cgroups: Vec<CgroupSample>,
     },
+    /// Agent tier fallback occurred (e.g. protocol version mismatch); cleared on recovery.
+    TierFallback {
+        /// Target node identifier.
+        node: NodeId,
+        /// Reason for falling back to Tier 0, or `None` when an agent tier is active.
+        reason: Option<FallbackReason>,
+    },
 }
 
 #[cfg(test)]

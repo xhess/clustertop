@@ -115,7 +115,9 @@ sleep 2
         match ev {
             NodeEvent::StateChanged { state, .. } => states.push(state),
             NodeEvent::Sample { .. } => got_sample = true,
-            NodeEvent::Processes { .. } | NodeEvent::Cgroups { .. } => {}
+            NodeEvent::Processes { .. }
+            | NodeEvent::Cgroups { .. }
+            | NodeEvent::TierFallback { .. } => {}
         }
     }
 

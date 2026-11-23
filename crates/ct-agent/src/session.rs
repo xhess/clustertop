@@ -20,6 +20,9 @@ use crate::collector::LocalCollector;
 /// How long a client may take to send `Hello` and `Subscribe` before the agent exits.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum size of a client-to-agent frame (`Hello` and `Subscribe` are tiny).
+pub const MAX_CLIENT_FRAME_BYTES: usize = 4096;
+
 /// Result of waiting for the next client message.
 #[derive(Debug)]
 #[expect(
@@ -59,8 +62,8 @@ impl ChannelInput {
     pub fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let mut dec = FrameDecoder::new();
-            let mut buf = [0u8; 8192];
+            let mut dec = FrameDecoder::with_max_frame(MAX_CLIENT_FRAME_BYTES);
+            let mut buf = [0u8; 4096];
             loop {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => return,
@@ -147,8 +150,27 @@ pub fn serve_connection<I: Input, W: Write>(
     out: &mut W,
     info: &AgentInfo,
 ) -> io::Result<()> {
+    serve_connection_with_timeout(input, out, info, HANDSHAKE_TIMEOUT)
+}
+
+/// Like [`serve_connection`] with a configurable handshake deadline.
+///
+/// # Errors
+///
+/// Returns an `io::Error` for transport failures, undecodable input and
+/// handshake timeouts. A clean disconnect is `Ok(())`.
+pub fn serve_connection_with_timeout<I: Input, W: Write>(
+    input: &mut I,
+    out: &mut W,
+    info: &AgentInfo,
+    handshake_timeout: Duration,
+) -> io::Result<()> {
+    // Fixed deadline for the entire handshake (Hello + Subscribe), never reset on partial reads.
+    let handshake_deadline = Instant::now() + handshake_timeout;
+
     // Handshake: the first message must be Hello.
-    let hello = match input.recv(HANDSHAKE_TIMEOUT)? {
+    let hello_wait = handshake_deadline.saturating_duration_since(Instant::now());
+    let hello = match input.recv(hello_wait)? {
         Recv::Msg(Msg::Hello(h)) => h,
         Recv::Msg(_) => return reject(out, RejectReason::UnexpectedMessage),
         Recv::Timeout => {
@@ -175,12 +197,11 @@ pub fn serve_connection<I: Input, W: Write>(
     let mut collector = LocalCollector::new();
     let mut interval: Option<Duration> = None;
     let mut next_due = Instant::now();
-    let started = Instant::now();
 
     loop {
         let wait = match interval {
             Some(_) => next_due.saturating_duration_since(Instant::now()),
-            None => HANDSHAKE_TIMEOUT.saturating_sub(started.elapsed()),
+            None => handshake_deadline.saturating_duration_since(Instant::now()),
         };
         match input.recv(wait)? {
             Recv::Msg(Msg::Subscribe(sub)) => {

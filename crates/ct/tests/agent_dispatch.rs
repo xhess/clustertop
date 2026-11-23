@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clustertop::config::NodeTier;
-use clustertop::session::{connect_node, run_node_session, Connection, NodeEvent, SessionConfig};
+use clustertop::session::{
+    connect_node, connect_node_with_timeout, run_node_session, Connection, NodeEvent, SessionConfig,
+};
 use clustertop::transport::{
     agent_prelude, spawn_agent_command, LocalShTransport, SpawnedAgent, SpawnedProbe, Transport,
 };
@@ -121,6 +123,7 @@ fn fake(script: &str) -> FakeAgentTransport {
 #[tokio::test]
 async fn prelude_has_no_single_quotes_and_forces_tiers() {
     assert!(!agent_prelude(None).contains('\''));
+    assert!(agent_prelude(None).contains(".cargo/bin"));
     assert!(agent_prelude(Some(2)).contains("agent --auto --tier 2"));
     assert!(!agent_prelude(None).contains("--tier"));
 }
@@ -399,4 +402,73 @@ async fn forced_tier2_without_a_socket_is_down_not_silently_tier0() {
     };
     let res = connect_kind(&t, NodeTier::Tier2).await;
     assert!(res.is_err(), "{res:?}");
+}
+
+#[tokio::test]
+async fn old_binary_without_auto_falls_back_to_tier0_in_auto_mode() {
+    let t = fake("echo 'error: unexpected argument --auto' >&2; exit 2");
+    let kind = connect_kind(&t, NodeTier::Auto)
+        .await
+        .expect("should fall back to Tier 0");
+    assert!(
+        matches!(kind, Kind::Probe(Some(FallbackReason::AgentTooOld))),
+        "{kind:?}"
+    );
+}
+
+#[tokio::test]
+async fn missing_dispatch_marker_timeout_falls_back_to_tier0_in_auto_mode() {
+    let t = fake("exec sleep 30");
+    let conn =
+        connect_node_with_timeout(&t, &node(), cfg(NodeTier::Auto), Duration::from_millis(80))
+            .await
+            .expect("should fall back to Tier 0 on dispatch timeout");
+    assert!(
+        matches!(
+            conn,
+            Connection::Probe {
+                fallback: Some(FallbackReason::Garbled(_)),
+                ..
+            }
+        ),
+        "expected Tier 0 probe fallback"
+    );
+}
+
+#[tokio::test]
+async fn stalled_agent_triggers_reconnect() {
+    let welcome_ok = frames_file("stalled_welcome.bin", &[welcome(1)]);
+    let script = format!(
+        "printf 'CTAGENT 1 1\\n'; cat '{}'; exec sleep 30",
+        welcome_ok.display()
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    let mut conf = SessionConfig::new(0.05).with_tier(NodeTier::Auto);
+    conf.stale_multiplier = 1.0;
+    conf.max_backoff_secs = 1;
+    let handle = tokio::spawn(run_node_session(node(), fake(&script), conf, tx));
+    let mut states = Vec::new();
+    let reconnected = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_down = false;
+        while let Some(ev) = rx.recv().await {
+            if let NodeEvent::StateChanged { state, .. } = ev {
+                if matches!(state, NodeState::Down { .. }) {
+                    saw_down = true;
+                } else if saw_down && matches!(state, NodeState::Up { .. }) {
+                    states.push(state);
+                    return true;
+                }
+                states.push(state);
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    handle.abort();
+    assert!(
+        reconnected,
+        "expected stalled agent to go Down and reconnect; states: {states:?}"
+    );
+    assert!(states.contains(&NodeState::Stale), "{states:?}");
 }

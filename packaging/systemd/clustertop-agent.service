@@ -48,8 +48,8 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources
+SystemCallFilter=~@privileged @resources open_by_handle_at name_to_handle_at
 
-# One thread per client (32) plus the acceptor, with headroom.
+# One thread per client (32) plus the acceptor, with headroom (no Tokio runtime).
 MemoryMax=64M
-TasksMax=48
+TasksMax=40

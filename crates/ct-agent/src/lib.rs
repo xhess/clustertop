@@ -14,10 +14,13 @@ use std::path::Path;
 use ct_proto::{format_agent_line, Tier, PROTOCOL_VERSION};
 
 pub use collector::LocalCollector;
-pub use session::{serve_connection, AgentInfo, ChannelInput, Input, Recv, HANDSHAKE_TIMEOUT};
+pub use session::{
+    serve_connection, serve_connection_with_timeout, AgentInfo, ChannelInput, Input, Recv,
+    HANDSHAKE_TIMEOUT, MAX_CLIENT_FRAME_BYTES,
+};
 pub use socket::{
-    bind_socket, bridge, connect, listener_from_activation, serve, ServeConfig, DEFAULT_SOCKET,
-    IDLE_EXIT, MAX_CLIENTS, SOCKET_MODE,
+    bind_socket, bridge, connect, listener_from_activation, serve, ServeConfig, SocketInput,
+    DEFAULT_SOCKET, IDLE_EXIT, MAX_CLIENTS, SOCKET_MODE,
 };
 
 /// Tier 1: serves exactly one client on stdin/stdout until EOF.

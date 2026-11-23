@@ -183,16 +183,32 @@ pub fn encode_frame(msg: &Msg) -> Result<Vec<u8>, WireError> {
 }
 
 /// Incremental frame decoder: feed arbitrary byte chunks, pop whole messages.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    max_frame_bytes: usize,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FrameDecoder {
-    /// Creates an empty decoder.
+    /// Creates an empty decoder with the default [`MAX_FRAME_BYTES`] limit.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self::with_max_frame(MAX_FRAME_BYTES)
+    }
+
+    /// Creates an empty decoder rejecting frames larger than `max_frame_bytes`.
+    #[must_use]
+    pub const fn with_max_frame(max_frame_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_frame_bytes,
+        }
     }
 
     /// Appends received bytes.
@@ -217,7 +233,7 @@ impl FrameDecoder {
             return Ok(None);
         };
         let len = u32::from_le_bytes(*head) as usize;
-        if len > MAX_FRAME_BYTES {
+        if len > self.max_frame_bytes {
             return Err(WireError::FrameTooLarge(len));
         }
         if self.buf.len() < 4 + len {
@@ -271,7 +287,7 @@ pub fn answer_hello(
 }
 
 /// Why a client leaves the agent path and uses the Tier 0 probe instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FallbackReason {
     /// The agent only speaks versions below the client's range.
     AgentTooOld,
@@ -345,7 +361,11 @@ pub fn parse_dispatch_line(line: &str) -> Option<DispatchLine> {
     if line == NEED_PROBE_MARKER {
         return Some(DispatchLine::NeedProbe);
     }
-    let mut it = line.strip_prefix(AGENT_MARKER)?.split_whitespace();
+    let rest = line.strip_prefix(AGENT_MARKER)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut it = rest.split_whitespace();
     let tier = match it.next()? {
         "1" => Tier::Tier1,
         "2" => Tier::Tier2,
@@ -595,6 +615,7 @@ mod tests {
             "CTAGENT 1 x",
             "CTAGENT 1 1 extra",
             "CTAGENTX 1 1",
+            "CTAGENT2 1 1",
         ] {
             assert_eq!(parse_dispatch_line(bad), None, "{bad:?}");
         }

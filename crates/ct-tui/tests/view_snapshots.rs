@@ -223,6 +223,8 @@ fn node_cgroups(tick: u32) -> Vec<CgroupSample> {
     ]
 }
 
+const SNAPSHOT_VERSION: &str = "0000.00.0";
+
 fn state(node_count: usize, theme: Theme) -> TuiState {
     let ids: Vec<NodeId> = ["node-a", "node-b"]
         .iter()
@@ -230,6 +232,7 @@ fn state(node_count: usize, theme: Theme) -> TuiState {
         .map(|n| NodeId::new(*n))
         .collect();
     let mut st = TuiState::new(ids.clone(), theme);
+    SNAPSHOT_VERSION.clone_into(&mut st.version);
     st.truecolor = true;
     st.set_chart_width(180);
     for (i, id) in ids.iter().enumerate() {
@@ -271,7 +274,7 @@ fn render_text(st: &TuiState, w: u16, h: u16) -> String {
         out.push('\n');
     }
     // The release number would churn every snapshot.
-    out.replace(env!("CARGO_PKG_VERSION"), "X.Y.Z")
+    out.replace(SNAPSHOT_VERSION, "X.Y.Z")
 }
 
 fn snap(name: &str, st: &TuiState, w: u16, h: u16) {
@@ -339,6 +342,7 @@ fn snapshots_node_tab() {
 fn mode_phase_state(legacy: bool) -> TuiState {
     let id = NodeId::new("node-a");
     let mut st = TuiState::new(vec![id.clone()], Theme::btop_default());
+    SNAPSHOT_VERSION.clone_into(&mut st.version);
     st.truecolor = true;
     st.set_chart_width(180);
     st.apply_event(NodeEvent::StateChanged {

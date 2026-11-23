@@ -69,7 +69,10 @@ fn service_is_hardened_and_read_only() {
     }
     assert_eq!(
         values(&s, "SystemCallFilter"),
-        ["@system-service", "~@privileged @resources"]
+        [
+            "@system-service",
+            "~@privileged @resources open_by_handle_at name_to_handle_at"
+        ]
     );
     for forbidden in ["ReadWritePaths", "ReadWriteDirectories", "BindPaths"] {
         assert!(

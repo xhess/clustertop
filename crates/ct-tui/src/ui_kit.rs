@@ -10,7 +10,7 @@
 //! - truncated text always ends in `…`, see [`ellipsize`] and [`clip_line`];
 //! - node states have one label per state on every tab, see [`state_label`].
 
-use ct_proto::{DownReason, NodeState, Tier};
+use ct_proto::{DownReason, FallbackReason, NodeState, Tier};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -336,6 +336,21 @@ pub fn state_label(state: &NodeState) -> String {
         NodeState::Up { tier } => format!("UP ({})", tier_label(*tier)),
         NodeState::Stale => "STALE".to_owned(),
         NodeState::Down { reason, .. } => format!("DOWN: {}", down_reason(reason)),
+    }
+}
+
+/// Like [`state_label`], appending a short `agent too old` / `agent too new` badge when
+/// a Tier 0 connection resulted from a protocol version mismatch.
+#[must_use]
+pub fn state_label_with_fallback(state: &NodeState, fallback: Option<&FallbackReason>) -> String {
+    match (state, fallback) {
+        (NodeState::Up { tier: Tier::Tier0 }, Some(FallbackReason::AgentTooOld)) => {
+            "UP (Tier0, agent too old)".to_owned()
+        }
+        (NodeState::Up { tier: Tier::Tier0 }, Some(FallbackReason::AgentTooNew)) => {
+            "UP (Tier0, agent too new)".to_owned()
+        }
+        _ => state_label(state),
     }
 }
 
@@ -678,6 +693,31 @@ mod tests {
                 retry_at_ms: 0
             }),
             "DOWN: auth failed"
+        );
+        assert_eq!(
+            state_label_with_fallback(
+                &NodeState::Up { tier: Tier::Tier0 },
+                Some(&FallbackReason::AgentTooOld)
+            ),
+            "UP (Tier0, agent too old)"
+        );
+        assert_eq!(
+            state_label_with_fallback(
+                &NodeState::Up { tier: Tier::Tier0 },
+                Some(&FallbackReason::AgentTooNew)
+            ),
+            "UP (Tier0, agent too new)"
+        );
+        assert_eq!(
+            state_label_with_fallback(
+                &NodeState::Up { tier: Tier::Tier1 },
+                Some(&FallbackReason::AgentTooOld)
+            ),
+            "UP (Tier1)"
+        );
+        assert_eq!(
+            state_label_with_fallback(&NodeState::Stale, Some(&FallbackReason::AgentTooOld)),
+            "STALE"
         );
     }
 
