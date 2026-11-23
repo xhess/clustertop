@@ -2431,16 +2431,16 @@ fn render_container_row_line<'a>(
         state.cgroup_history.get(&(row.node.clone(), cg.id.clone())),
         spark_w,
     );
-    let mem_s = format!("{:>7}", format_bytes(cg.mem_bytes));
+    let mem_s = format!("{:>9}", format_bytes(cg.mem_bytes));
     let io_s = format!(
-        "{:>13}",
+        "{:>17}",
         format!(
             "{}/{}",
             format_bytes_rate(cg.io_read_bytes_per_sec),
             format_bytes_rate(cg.io_write_bytes_per_sec)
         )
     );
-    let net_s = format!("{:>13}", format_cgroup_net(&cg.net));
+    let net_s = format!("{:>17}", format_cgroup_net(&cg.net));
     let pids_s = format!("{:>5}", cg.pids);
     let display_name = format!("{}{}", row.indent, cg.name);
     let name_s = truncate_pad(&display_name, name_w);
@@ -2498,12 +2498,12 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .add_modifier(Modifier::BOLD);
     let muted_style = Style::default().fg(tc(theme.muted, truecolor));
 
-    let name_w = usize::from(inner.width).saturating_sub(73).clamp(12, 32);
     let spark_w = 8usize;
+    let name_w = usize::from(inner.width).saturating_sub(84).clamp(12, 64);
 
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = format!(
-        "{:<8} {:<6} {:<name_w$} {:>6} {:<spark_w$} {:>7} {:>13} {:>13} {:>5}",
+        "{:<8} {:<6} {:<name_w$} {:>6} {:<spark_w$} {:>9} {:>17} {:>17} {:>5}",
         "NODE", "KIND", "NAME", "CPU%", "HIST", "MEM", "IO R/W", "NET", "PIDS"
     );
     lines.push(Line::from(Span::styled(header, hdr_style)));
