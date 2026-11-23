@@ -1,0 +1,402 @@
+//! Tier dispatch (`CTAGENT` / `CTNEEDPROBE`), handshake/fallback matrix and a local
+//! `agent --auto` integration run through `LocalShTransport`.
+
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clustertop::config::NodeTier;
+use clustertop::session::{connect_node, run_node_session, Connection, NodeEvent, SessionConfig};
+use clustertop::transport::{
+    agent_prelude, spawn_agent_command, LocalShTransport, SpawnedAgent, SpawnedProbe, Transport,
+};
+use ct_proto::{
+    encode_frame, AgentCaps, DownReason, FallbackReason, Msg, NodeId, NodeState, Reject,
+    RejectReason, Tier, Welcome,
+};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+const BIN: &str = env!("CARGO_BIN_EXE_clustertop");
+
+/// Runs the real prelude locally with `clustertop` replaced by `bin`.
+#[derive(Clone)]
+struct PreludeTransport {
+    bin: String,
+}
+
+impl Transport for PreludeTransport {
+    fn spawn_script(
+        &self,
+        node: &NodeId,
+        script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe> {
+        LocalShTransport.spawn_script(node, script, interval_secs)
+    }
+
+    fn spawn_agent(&self, node: &NodeId, prelude: &str) -> io::Result<SpawnedAgent> {
+        LocalShTransport.spawn_agent(node, &prelude.replace("clustertop", &self.bin))
+    }
+}
+
+/// Runs an arbitrary shell script instead of the prelude (a scripted fake agent).
+#[derive(Clone)]
+struct FakeAgentTransport {
+    script: String,
+}
+
+impl Transport for FakeAgentTransport {
+    fn spawn_script(
+        &self,
+        node: &NodeId,
+        script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe> {
+        LocalShTransport.spawn_script(node, script, interval_secs)
+    }
+
+    fn spawn_agent(&self, _node: &NodeId, _prelude: &str) -> io::Result<SpawnedAgent> {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &self.script]);
+        spawn_agent_command(cmd)
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("agent_dispatch");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir.join(name)
+}
+
+fn frames_file(name: &str, msgs: &[Msg]) -> PathBuf {
+    let mut bytes = Vec::new();
+    for m in msgs {
+        bytes.extend_from_slice(&encode_frame(m).expect("encode"));
+    }
+    let path = scratch(name);
+    std::fs::write(&path, bytes).expect("write frames");
+    path
+}
+
+fn cfg(tier: NodeTier) -> SessionConfig {
+    SessionConfig::new(0.2).with_tier(tier)
+}
+
+fn node() -> NodeId {
+    NodeId::new("node-a")
+}
+
+/// Connects and returns `(probe_fallback, was_agent)`.
+async fn connect_kind<T: Transport>(t: &T, tier: NodeTier) -> Result<Kind, DownReason> {
+    match connect_node(t, &node(), cfg(tier)).await? {
+        Connection::Probe {
+            mut probe,
+            fallback,
+        } => {
+            let first = tokio::time::timeout(Duration::from_secs(5), probe.next_line())
+                .await
+                .expect("probe header in time")
+                .expect("read")
+                .unwrap_or_default();
+            assert_eq!(first, "CTPROBE 1", "probe must start with its own header");
+            Ok(Kind::Probe(fallback))
+        }
+        Connection::Agent { tier, caps, .. } => Ok(Kind::Agent(tier, caps)),
+    }
+}
+
+#[derive(Debug)]
+enum Kind {
+    Probe(Option<FallbackReason>),
+    Agent(Tier, AgentCaps),
+}
+
+fn fake(script: &str) -> FakeAgentTransport {
+    FakeAgentTransport {
+        script: script.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn prelude_has_no_single_quotes_and_forces_tiers() {
+    assert!(!agent_prelude(None).contains('\''));
+    assert!(agent_prelude(Some(2)).contains("agent --auto --tier 2"));
+    assert!(!agent_prelude(None).contains("--tier"));
+}
+
+#[tokio::test]
+async fn missing_binary_dispatches_to_the_tier0_probe_on_the_same_connection() {
+    let t = PreludeTransport {
+        bin: "ct-absent-binary".to_owned(),
+    };
+    let kind = connect_kind(&t, NodeTier::Auto).await.expect("connect");
+    assert!(matches!(kind, Kind::Probe(None)), "{kind:?}");
+}
+
+#[tokio::test]
+async fn installed_binary_is_a_tier1_agent() {
+    let t = PreludeTransport {
+        bin: BIN.to_owned(),
+    };
+    let kind = connect_kind(&t, NodeTier::Auto).await.expect("connect");
+    assert!(
+        matches!(kind, Kind::Agent(Tier::Tier1, caps) if !caps.privileged),
+        "{kind:?}"
+    );
+    let kind = connect_kind(&t, NodeTier::Tier1).await.expect("connect");
+    assert!(matches!(kind, Kind::Agent(Tier::Tier1, _)), "{kind:?}");
+}
+
+#[tokio::test]
+async fn tier0_preference_never_touches_the_agent() {
+    // The fake agent would fail the connection if it were started.
+    let kind = connect_kind(&fake("exit 9"), NodeTier::Tier0)
+        .await
+        .expect("connect");
+    assert!(matches!(kind, Kind::Probe(None)), "{kind:?}");
+}
+
+#[tokio::test]
+async fn transport_without_agent_support_uses_tier0() {
+    struct NoAgent;
+    impl Transport for NoAgent {
+        fn spawn_script(
+            &self,
+            node: &NodeId,
+            script: &str,
+            interval_secs: f64,
+        ) -> io::Result<SpawnedProbe> {
+            LocalShTransport.spawn_script(node, script, interval_secs)
+        }
+    }
+    let kind = connect_kind(&NoAgent, NodeTier::Auto)
+        .await
+        .expect("connect");
+    assert!(matches!(kind, Kind::Probe(None)), "{kind:?}");
+}
+
+#[tokio::test]
+async fn banner_lines_before_the_marker_are_skipped() {
+    let kind = connect_kind(
+        &fake("echo welcome; echo to node-a; echo CTNEEDPROBE; exec sh -s"),
+        NodeTier::Auto,
+    )
+    .await
+    .expect("connect");
+    assert!(matches!(kind, Kind::Probe(None)), "{kind:?}");
+}
+
+#[tokio::test]
+async fn endless_noise_is_an_error() {
+    let res = connect_kind(&fake("while :; do echo noise; done"), NodeTier::Auto).await;
+    assert!(matches!(res, Err(DownReason::Other(_))), "{res:?}");
+}
+
+#[tokio::test]
+async fn ssh_failure_before_dispatch_is_classified() {
+    let res = connect_kind(
+        &fake("echo 'node-a: Permission denied (publickey).' >&2; exit 255"),
+        NodeTier::Auto,
+    )
+    .await;
+    assert!(matches!(res, Err(DownReason::AuthFailed)), "{res:?}");
+}
+
+fn welcome(proto: u32) -> Msg {
+    Msg::Welcome(Welcome {
+        proto,
+        agent_version: "fake".to_owned(),
+        caps: AgentCaps {
+            processes: false,
+            cgroups: false,
+            privileged: true,
+        },
+    })
+}
+
+fn no_common(agent_min: u32, agent_max: u32) -> Msg {
+    Msg::Reject(Reject {
+        reason: RejectReason::NoCommonVersion {
+            agent_min,
+            agent_max,
+        },
+    })
+}
+
+/// Handshake/fallback matrix against scripted agents.
+#[tokio::test]
+async fn fallback_matrix() {
+    let welcome_ok = frames_file("welcome_ok.bin", &[welcome(1)]);
+    let welcome_future = frames_file("welcome_future.bin", &[welcome(9)]);
+    let reject_new = frames_file("reject_new.bin", &[no_common(5, 6)]);
+    let reject_old = frames_file("reject_old.bin", &[no_common(0, 0)]);
+    let reject_full = frames_file(
+        "reject_full.bin",
+        &[Msg::Reject(Reject {
+            reason: RejectReason::TooManyClients,
+        })],
+    );
+    let garbage = scratch("garbage.bin");
+    std::fs::write(&garbage, [0xff_u8; 64]).expect("garbage");
+
+    let serve = |line: &str, file: &PathBuf| {
+        format!(
+            "printf '{line}\\n'; cat '{}'; exec sleep 30",
+            file.display()
+        )
+    };
+
+    // (name, script, expected)
+    let cases: Vec<(&str, String, Option<FallbackReason>)> = vec![
+        // Agent is fine: handled separately below (asserts Kind::Agent).
+        (
+            "agent max below client min",
+            "printf 'CTAGENT 1 0\\n'; exec sleep 30".to_owned(),
+            Some(FallbackReason::AgentTooOld),
+        ),
+        (
+            "welcome above client max",
+            serve("CTAGENT 1 9", &welcome_future),
+            Some(FallbackReason::AgentTooNew),
+        ),
+        (
+            "agent min above client max",
+            serve("CTAGENT 2 6", &reject_new),
+            Some(FallbackReason::AgentTooNew),
+        ),
+        (
+            "agent max below client min after handshake",
+            serve("CTAGENT 1 1", &reject_old),
+            Some(FallbackReason::AgentTooOld),
+        ),
+        (
+            "other reject",
+            serve("CTAGENT 2 1", &reject_full),
+            Some(FallbackReason::Rejected("TooManyClients".to_owned())),
+        ),
+        (
+            "garbage frames",
+            serve("CTAGENT 1 1", &garbage),
+            Some(FallbackReason::Garbled(String::new())),
+        ),
+        (
+            "agent exits during handshake",
+            "printf 'CTAGENT 1 1\\n'".to_owned(),
+            Some(FallbackReason::Garbled(String::new())),
+        ),
+    ];
+    for (name, script, want) in cases {
+        let kind = connect_kind(&fake(&script), NodeTier::Auto)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let Kind::Probe(Some(got)) = kind else {
+            panic!("{name}: expected probe fallback, got {kind:?}");
+        };
+        let same = match (&got, &want.expect("fallback case")) {
+            (FallbackReason::Rejected(a), FallbackReason::Rejected(b)) => a == b,
+            (FallbackReason::Garbled(_), FallbackReason::Garbled(_)) => true,
+            (a, b) => a == b,
+        };
+        assert!(same, "{name}: got {got:?}");
+    }
+
+    // A good scripted agent is accepted and carries its tier and caps.
+    let kind = connect_kind(&fake(&serve("CTAGENT 2 1", &welcome_ok)), NodeTier::Auto)
+        .await
+        .expect("connect");
+    assert!(
+        matches!(kind, Kind::Agent(Tier::Tier2, caps) if caps.privileged),
+        "{kind:?}"
+    );
+}
+
+#[tokio::test]
+async fn probe_text_is_never_sent_to_an_agent() {
+    let reply = frames_file("reject_for_stdin.bin", &[no_common(5, 6)]);
+    let captured = scratch("agent_stdin.bin");
+    let _ = std::fs::remove_file(&captured);
+    let script = format!(
+        "printf 'CTAGENT 1 1\\n'; cat '{}'; exec cat > '{}'",
+        reply.display(),
+        captured.display()
+    );
+    let kind = connect_kind(&fake(&script), NodeTier::Auto)
+        .await
+        .expect("connect");
+    assert!(matches!(
+        kind,
+        Kind::Probe(Some(FallbackReason::AgentTooNew))
+    ));
+    let bytes = std::fs::read(&captured).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("CT_INTERVAL"), "probe preamble leaked");
+    assert!(!text.contains("CTPROBE"), "probe script leaked");
+    assert!(!text.contains("/proc"), "probe script leaked");
+}
+
+async fn first_sample(tier: NodeTier, t: impl Transport + 'static) -> (Vec<NodeState>, bool) {
+    let (tx, mut rx) = mpsc::channel(32);
+    let handle = tokio::spawn(run_node_session(node(), t, cfg(tier), tx));
+    let mut states = Vec::new();
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NodeEvent::StateChanged { state, .. } => states.push(state),
+                NodeEvent::Sample { sample, .. } => return sample.mem.is_some(),
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    handle.abort();
+    (states, got)
+}
+
+#[tokio::test]
+async fn session_streams_tier1_samples_from_the_local_agent() {
+    let (states, got) = first_sample(
+        NodeTier::Auto,
+        PreludeTransport {
+            bin: BIN.to_owned(),
+        },
+    )
+    .await;
+    assert!(got, "no sample; states: {states:?}");
+    assert!(
+        states.contains(&NodeState::Up { tier: Tier::Tier1 }),
+        "{states:?}"
+    );
+    assert!(
+        !states.contains(&NodeState::Up { tier: Tier::Tier0 }),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_falls_back_to_tier0_without_the_binary() {
+    let (states, got) = first_sample(
+        NodeTier::Auto,
+        PreludeTransport {
+            bin: "ct-absent-binary".to_owned(),
+        },
+    )
+    .await;
+    assert!(got, "no sample; states: {states:?}");
+    assert!(
+        states.contains(&NodeState::Up { tier: Tier::Tier0 }),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn forced_tier2_without_a_socket_is_down_not_silently_tier0() {
+    // `agent --auto --tier 2` exits non-zero before printing the marker.
+    let t = PreludeTransport {
+        bin: BIN.to_owned(),
+    };
+    let res = connect_kind(&t, NodeTier::Tier2).await;
+    assert!(res.is_err(), "{res:?}");
+}

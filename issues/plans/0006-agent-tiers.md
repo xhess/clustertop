@@ -26,7 +26,7 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 - [x] `ct-proto`: frames, `Msg`, handshake, round-trip tests, `PROTOCOL_VERSION = 1`.
 - [x] Local collector in `ct-agent` using `ct-collect` parsers.
 - [x] `agent --stdio`.
-- [ ] Client side: tier detection prelude + `CTAGENT` / `CTNEEDPROBE` dispatch.
+- [x] Client side: tier detection prelude + `CTAGENT` / `CTNEEDPROBE` dispatch.
 - [ ] `agent --serve` with socket activation, multi-client.
 - [ ] `agent --connect` / `--auto` bridge.
 - [ ] systemd units + sysusers in `packaging/systemd/`, documented in README.

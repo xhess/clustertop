@@ -7,6 +7,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::config::NodeTier;
 use crate::session::{run_node_session, NodeEvent, SessionConfig};
 use crate::transport::Transport;
 
@@ -28,6 +29,8 @@ pub struct OnceTarget {
     pub node: NodeId,
     /// Sampling interval in seconds for this node.
     pub interval_secs: f64,
+    /// Preferred backend tier.
+    pub tier: NodeTier,
 }
 
 /// Collects a single [`NodeSample`] (or terminal [`NodeState::Down`]) for each node
@@ -47,6 +50,7 @@ where
         .map(|node| OnceTarget {
             node: node.clone(),
             interval_secs,
+            tier: NodeTier::Tier0,
         })
         .collect();
     collect_once_with_intervals(&targets, timeout, transport_for).await
@@ -85,7 +89,7 @@ where
     for (idx, target) in targets.iter().enumerate() {
         let transport = transport_for(&target.node);
         let node_id = target.node.clone();
-        let config = SessionConfig::new(target.interval_secs);
+        let config = SessionConfig::new(target.interval_secs).with_tier(target.tier);
         let (node_tx, mut node_rx) = mpsc::channel(8);
         let agg_tx = agg_tx.clone();
 

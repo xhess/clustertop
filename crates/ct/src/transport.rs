@@ -4,9 +4,9 @@ use std::io;
 use std::process::Stdio;
 
 use ct_collect::PROBE_SCRIPT;
-use ct_proto::NodeId;
+use ct_proto::{encode_frame, FrameDecoder, Msg, NodeId};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 /// Maximum number of trailing stderr bytes retained per probe process.
@@ -72,8 +72,196 @@ impl Drop for SpawnedProbe {
     }
 }
 
+/// Remote dispatch prelude (plan 0006).
+///
+/// Run as `sh -c '<prelude>'` because ssh hands the command to the user's login shell,
+/// which may be non-POSIX. With the binary installed it execs `clustertop agent --auto`
+/// (first line `CTAGENT <tier> <proto>`); otherwise it prints `CTNEEDPROBE` and becomes
+/// `sh -s`, ready to receive the Tier 0 probe on stdin. Nothing is written to disk.
+///
+/// `force_tier` (1 or 2) maps to `agent --auto --tier N`.
+#[must_use]
+pub fn agent_prelude(force_tier: Option<u8>) -> String {
+    let tier = force_tier.map_or_else(String::new, |t| format!(" --tier {t}"));
+    format!(
+        "if command -v clustertop >/dev/null 2>&1; then exec clustertop agent --auto{tier}; \
+         else echo CTNEEDPROBE; exec sh -s; fi"
+    )
+}
+
+/// Process with a line-oriented dispatch prologue followed by either binary agent
+/// frames or (after `CTNEEDPROBE`) the Tier 0 probe text.
+pub struct SpawnedAgent {
+    stdout: BufReader<ChildStdout>,
+    stdin: ChildStdin,
+    child: Child,
+    stderr_task: JoinHandle<String>,
+    decoder: FrameDecoder,
+}
+
+/// Longest dispatch line accepted before the stream is considered garbage.
+const MAX_DISPATCH_LINE: u64 = 4096;
+
+impl SpawnedAgent {
+    /// Reads one text line (without the newline), or `None` on EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` on read failure or an over-long line.
+    pub async fn read_line(&mut self) -> io::Result<Option<String>> {
+        let mut raw = Vec::new();
+        let n = (&mut self.stdout)
+            .take(MAX_DISPATCH_LINE)
+            .read_until(b'\n', &mut raw)
+            .await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if raw.last() != Some(&b'\n') && n as u64 >= MAX_DISPATCH_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dispatch line too long",
+            ));
+        }
+        Ok(Some(
+            String::from_utf8_lossy(&raw)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned(),
+        ))
+    }
+
+    /// Reads the next protocol message, or `None` on EOF. Cancel-safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` on read failure or an undecodable frame.
+    pub async fn read_msg(&mut self) -> io::Result<Option<Msg>> {
+        let mut buf = [0u8; 8192];
+        loop {
+            match self.decoder.next_msg() {
+                Ok(Some(m)) => return Ok(Some(m)),
+                Ok(None) => {}
+                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
+            }
+            let n = self.stdout.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.decoder.push(&buf[..n]);
+        }
+    }
+
+    /// Sends one protocol message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if encoding or writing fails.
+    pub async fn write_msg(&mut self, msg: &Msg) -> io::Result<()> {
+        let bytes = encode_frame(msg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        self.stdin.write_all(&bytes).await?;
+        self.stdin.flush().await
+    }
+
+    /// Turns this connection into a Tier 0 probe session: writes
+    /// `CT_INTERVAL=<n>` + `script` to stdin and closes it. Only valid after `CTNEEDPROBE`.
+    #[must_use]
+    pub fn into_probe(self, script: &str, interval_secs: f64) -> SpawnedProbe {
+        let Self {
+            stdout,
+            mut stdin,
+            child,
+            stderr_task,
+            ..
+        } = self;
+        let preamble = format!("CT_INTERVAL={interval_secs}\n");
+        let script_bytes = script.as_bytes().to_vec();
+        let stdin_task = tokio::spawn(async move {
+            let _ = stdin.write_all(preamble.as_bytes()).await;
+            let _ = stdin.write_all(&script_bytes).await;
+            let _ = stdin.shutdown().await;
+        });
+        SpawnedProbe {
+            stdout: stdout.lines(),
+            child,
+            stdin_task,
+            stderr_task,
+        }
+    }
+
+    /// Waits for the process to exit and returns exit code and stderr tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if waiting fails.
+    pub async fn finish(mut self) -> io::Result<ProbeExit> {
+        drop(self.stdin);
+        let status = self.child.wait().await?;
+        let stderr_tail = (&mut self.stderr_task).await.unwrap_or_default();
+        Ok(ProbeExit {
+            code: status.code(),
+            stderr_tail,
+        })
+    }
+
+    /// Terminates the process and returns its exit code and stderr tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if waiting fails.
+    pub async fn kill_and_finish(mut self) -> io::Result<ProbeExit> {
+        let _ = self.child.start_kill();
+        self.finish().await
+    }
+}
+
+/// Spawns `cmd` with piped stdio for an agent dispatch (nothing is written yet).
+///
+/// # Errors
+///
+/// Returns an `io::Error` if spawning fails.
+pub fn spawn_agent_command(mut cmd: Command) -> io::Result<SpawnedAgent> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing child stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing child stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing child stderr"))?;
+    Ok(SpawnedAgent {
+        stdout: BufReader::new(stdout),
+        stdin,
+        child,
+        stderr_task: tokio::spawn(read_stderr_tail(stderr)),
+        decoder: FrameDecoder::new(),
+    })
+}
+
 /// Spawns a Tier 0 probe process for a target node.
 pub trait Transport: Send + Sync {
+    /// Starts the dispatch `prelude` (see [`agent_prelude`]) for `node` as a remote
+    /// `sh -c`. The default reports `Unsupported`, which makes the session use Tier 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if the child process cannot be spawned.
+    fn spawn_agent(&self, _node: &NodeId, _prelude: &str) -> io::Result<SpawnedAgent> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "transport has no agent dispatch",
+        ))
+    }
+
     /// Starts an arbitrary POSIX `sh` probe `script` for `node` with sampling interval `interval_secs`.
     ///
     /// # Errors
@@ -111,19 +299,20 @@ impl Transport for LocalShTransport {
         cmd.arg("-s");
         spawn_command_with_script(cmd, script, interval_secs)
     }
+
+    fn spawn_agent(&self, _node: &NodeId, prelude: &str) -> io::Result<SpawnedAgent> {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", prelude]);
+        spawn_agent_command(cmd)
+    }
 }
 
 /// OpenSSH `ssh -T` transport using the user's `~/.ssh/config`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SshTransport;
 
-impl Transport for SshTransport {
-    fn spawn_script(
-        &self,
-        node: &NodeId,
-        script: &str,
-        interval_secs: f64,
-    ) -> io::Result<SpawnedProbe> {
+impl SshTransport {
+    fn command(node: &NodeId, remote: &str) -> Command {
         let mut cmd = Command::new("ssh");
         cmd.args([
             "-T",
@@ -137,9 +326,25 @@ impl Transport for SshTransport {
             "ConnectTimeout=5",
             "--",
             node.as_str(),
-            "sh -s",
+            remote,
         ]);
-        spawn_command_with_script(cmd, script, interval_secs)
+        cmd
+    }
+}
+
+impl Transport for SshTransport {
+    fn spawn_script(
+        &self,
+        node: &NodeId,
+        script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe> {
+        spawn_command_with_script(Self::command(node, "sh -s"), script, interval_secs)
+    }
+
+    fn spawn_agent(&self, node: &NodeId, prelude: &str) -> io::Result<SpawnedAgent> {
+        debug_assert!(!prelude.contains('\''), "prelude is single-quoted");
+        spawn_agent_command(Self::command(node, &format!("sh -c '{prelude}'")))
     }
 }
 

@@ -18,7 +18,9 @@ use clustertop::session::{
     SessionManager,
 };
 use clustertop::ssh_discovery::{default_ssh_dir, discover_ssh_suggestions};
-use clustertop::transport::{LocalShTransport, SpawnedProbe, SshTransport, Transport};
+use clustertop::transport::{
+    LocalShTransport, SpawnedAgent, SpawnedProbe, SshTransport, Transport,
+};
 use ct_proto::{NodeEvent, NodeId, NodeState};
 use ct_tui::{
     run_tui, ConfigAction, ConfigFeedback, ConfigNodeEntry, ConfigSnapshot, ConfigTier,
@@ -68,11 +70,20 @@ enum Command {
 }
 
 #[derive(Debug, clap::Args)]
-#[group(required = true, multiple = false)]
+#[command(group(clap::ArgGroup::new("mode").required(true).multiple(false)))]
 struct AgentArgs {
     /// Tier 1: serve one client on stdin/stdout (use over `ssh -T`).
-    #[arg(long)]
+    #[arg(long, group = "mode")]
     stdio: bool,
+
+    /// Dispatch entry used by `clustertop` over ssh: print `CTAGENT <tier> <proto>`,
+    /// then serve this session.
+    #[arg(long, group = "mode")]
+    auto: bool,
+
+    /// With `--auto`: force tier 1 or 2 instead of detecting it.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=2), requires = "auto")]
+    tier: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +142,16 @@ impl Transport for NodeTransport {
             }
         }
     }
+
+    fn spawn_agent(&self, node: &NodeId, prelude: &str) -> io::Result<SpawnedAgent> {
+        match self {
+            Self::Local(t) => t.spawn_agent(node, prelude),
+            Self::Ssh { host } => {
+                let target = NodeId::from(host.as_str());
+                SshTransport.spawn_agent(&target, prelude)
+            }
+        }
+    }
 }
 
 fn parse_positive_interval(raw: &str) -> Result<f64, String> {
@@ -146,10 +167,11 @@ fn parse_positive_interval(raw: &str) -> Result<f64, String> {
 }
 
 async fn run_agent(args: &AgentArgs) -> ExitCode {
+    let tier = args.tier;
     let result = if args.stdio {
         tokio::task::spawn_blocking(ct_agent::run_stdio).await
     } else {
-        return ExitCode::from(2);
+        tokio::task::spawn_blocking(move || ct_agent::run_auto(tier)).await
     };
     match result {
         Ok(Ok(())) => ExitCode::SUCCESS,
@@ -213,6 +235,7 @@ async fn main() -> ExitCode {
         .map(|n| OnceTarget {
             node: n.id.clone(),
             interval_secs: n.interval_secs,
+            tier: n.tier,
         })
         .collect();
     let max_interval = targets

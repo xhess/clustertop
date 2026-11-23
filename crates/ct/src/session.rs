@@ -6,17 +6,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ct_collect::{
     delta, diff_cgroups, diff_processes, parse_cgroup_header, parse_cgroup_tick, parse_header,
     parse_proc_header, parse_proc_tick, parse_tick, RawCgroupTick, RawProcTick,
-    CGROUP_PROBE_SCRIPT, PROC_PROBE_SCRIPT,
+    CGROUP_PROBE_SCRIPT, PROBE_SCRIPT, PROC_PROBE_SCRIPT,
 };
 pub use ct_proto::NodeEvent;
-use ct_proto::{DownReason, NodeId, NodeState, RawTick, Tier};
+use ct_proto::{
+    check_handshake_reply, decide_dispatch, parse_dispatch_line, AgentCaps, Dispatch, DownReason,
+    FallbackReason, Hello, Msg, NodeId, NodeState, RawTick, Scans, Subscribe, Tier,
+    MAX_INTERVAL_MS, MIN_INTERVAL_MS, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::config::NodeTier;
 use crate::runtime_names::RuntimeNameCache;
-use crate::transport::{ProbeExit, SpawnedProbe, Transport};
+use crate::transport::{agent_prelude, ProbeExit, SpawnedAgent, SpawnedProbe, Transport};
 
 /// Maximum size of a single accumulated probe tick buffer (512 KiB, above 6 x 64 KiB `head` output).
 const MAX_TICK_BYTES: usize = 512 * 1024;
@@ -39,17 +43,28 @@ pub struct SessionConfig {
     pub stale_multiplier: f64,
     /// Maximum reconnect backoff in seconds.
     pub max_backoff_secs: u64,
+    /// Preferred backend tier ([`NodeTier::Tier0`] never tries the agent).
+    pub tier: NodeTier,
 }
 
 impl SessionConfig {
-    /// Creates a [`SessionConfig`] with default staleness (`3x`) and max backoff (`60s`).
+    /// Creates a [`SessionConfig`] with default staleness (`3x`), max backoff (`60s`)
+    /// and the Tier 0 probe only; use [`SessionConfig::with_tier`] to enable the agent.
     #[must_use]
     pub const fn new(interval_secs: f64) -> Self {
         Self {
             interval_secs,
             stale_multiplier: 3.0,
             max_backoff_secs: 60,
+            tier: NodeTier::Tier0,
         }
+    }
+
+    /// Returns the config with the given tier preference.
+    #[must_use]
+    pub const fn with_tier(mut self, tier: NodeTier) -> Self {
+        self.tier = tier;
+        self
     }
 
     fn stale_window(self) -> Duration {
@@ -72,9 +87,14 @@ pub async fn run_node_session<T: Transport>(
             break;
         }
 
-        let reason = match transport.spawn(&node, config.interval_secs) {
-            Ok(probe) => run_connected_probe(&node, probe, config, &tx, &mut attempt).await,
-            Err(err) => Some(DownReason::Other(err.to_string())),
+        let reason = match connect_node(&transport, &node, config).await {
+            Ok(Connection::Probe { probe, .. }) => {
+                run_connected_probe(&node, probe, config, &tx, &mut attempt).await
+            }
+            Ok(Connection::Agent { agent, tier, .. }) => {
+                run_connected_agent(&node, agent, tier, config, &tx, &mut attempt).await
+            }
+            Err(reason) => Some(reason),
         };
 
         let Some(reason) = reason else {
@@ -101,6 +121,244 @@ pub async fn run_node_session<T: Transport>(
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
             () = tx.closed() => break,
+        }
+    }
+}
+
+/// How long to wait for the dispatch line (covers ssh connect and login).
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the agent may take to answer `Hello`.
+const HANDSHAKE_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Non-marker lines tolerated before the dispatch line (e.g. banners).
+const MAX_DISPATCH_NOISE_LINES: usize = 8;
+
+/// An established backend connection, before any sample.
+pub enum Connection {
+    /// Tier 0 probe; `fallback` says why an available agent was not used.
+    Probe {
+        /// The running probe.
+        probe: SpawnedProbe,
+        /// Set when the agent path was tried and abandoned.
+        fallback: Option<FallbackReason>,
+    },
+    /// Handshaken agent, already subscribed.
+    Agent {
+        /// The running agent connection.
+        agent: SpawnedAgent,
+        /// Tier announced by the agent (1 or 2).
+        tier: Tier,
+        /// Capabilities from `Welcome`.
+        caps: AgentCaps,
+    },
+}
+
+fn spawn_tier0<T: Transport>(
+    transport: &T,
+    node: &NodeId,
+    interval_secs: f64,
+    fallback: Option<FallbackReason>,
+) -> Result<Connection, DownReason> {
+    transport
+        .spawn(node, interval_secs)
+        .map(|probe| Connection::Probe { probe, fallback })
+        .map_err(|err| DownReason::Other(err.to_string()))
+}
+
+/// Connects `node` using the configured tier, with automatic fallback (plan 0006).
+///
+/// `Auto`/`Tier1`/`Tier2` start the dispatch prelude: `CTAGENT <tier> <proto>` leads to the
+/// binary handshake, `CTNEEDPROBE` makes the same connection a Tier 0 probe. A refused or
+/// incompatible agent is dropped and the Tier 0 probe is started on a fresh connection.
+/// Probe text is never sent to an agent.
+///
+/// # Errors
+///
+/// Returns the [`DownReason`] when no connection could be established.
+pub async fn connect_node<T: Transport>(
+    transport: &T,
+    node: &NodeId,
+    config: SessionConfig,
+) -> Result<Connection, DownReason> {
+    let force = match config.tier {
+        NodeTier::Tier0 => return spawn_tier0(transport, node, config.interval_secs, None),
+        NodeTier::Auto => None,
+        NodeTier::Tier1 => Some(1),
+        NodeTier::Tier2 => Some(2),
+    };
+    let mut agent = match transport.spawn_agent(node, &agent_prelude(force)) {
+        Ok(agent) => agent,
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            return spawn_tier0(transport, node, config.interval_secs, None);
+        }
+        Err(err) => return Err(DownReason::Other(err.to_string())),
+    };
+
+    let line = match tokio::time::timeout(DISPATCH_TIMEOUT, read_dispatch_line(&mut agent)).await {
+        Err(_) => {
+            return Err(DownReason::Other(
+                "timed out waiting for the agent dispatch line".to_owned(),
+            ));
+        }
+        Ok(Err(err)) => return Err(DownReason::Other(err.to_string())),
+        Ok(Ok(None)) => return Err(classify_agent_exit(agent.finish().await)),
+        Ok(Ok(Some(line))) => line,
+    };
+
+    let fallback = match decide_dispatch(&line, PROTOCOL_MIN_VERSION) {
+        Dispatch::SendProbe => {
+            return Ok(Connection::Probe {
+                probe: agent.into_probe(PROBE_SCRIPT, config.interval_secs),
+                fallback: None,
+            });
+        }
+        Dispatch::Handshake { tier } => match handshake(&mut agent, config.interval_secs).await {
+            Ok(caps) => return Ok(Connection::Agent { agent, tier, caps }),
+            Err(reason) => reason,
+        },
+        Dispatch::FallBack(reason) => reason,
+    };
+    // Dropping the agent kills it (kill_on_drop); the probe gets a fresh connection.
+    drop(agent);
+    spawn_tier0(transport, node, config.interval_secs, Some(fallback))
+}
+
+/// Reads lines until a dispatch marker; `None` on EOF.
+async fn read_dispatch_line(agent: &mut SpawnedAgent) -> std::io::Result<Option<String>> {
+    let mut last = String::new();
+    for _ in 0..=MAX_DISPATCH_NOISE_LINES {
+        match agent.read_line().await? {
+            None => return Ok(None),
+            Some(line) if parse_dispatch_line(&line).is_some() => return Ok(Some(line)),
+            Some(line) => last = line,
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("unexpected output before dispatch line: {last}"),
+    ))
+}
+
+fn interval_ms(interval_secs: f64) -> u32 {
+    let ms = (interval_secs * 1000.0)
+        .round()
+        .clamp(f64::from(MIN_INTERVAL_MS), f64::from(MAX_INTERVAL_MS));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to the u32 interval range above"
+    )]
+    let ms = ms as u32;
+    ms
+}
+
+async fn handshake(
+    agent: &mut SpawnedAgent,
+    interval_secs: f64,
+) -> Result<AgentCaps, FallbackReason> {
+    let garbled = |what: String| FallbackReason::Garbled(what);
+    agent
+        .write_msg(&Msg::Hello(Hello {
+            proto_min: PROTOCOL_MIN_VERSION,
+            proto_max: PROTOCOL_VERSION,
+            client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        }))
+        .await
+        .map_err(|e| garbled(e.to_string()))?;
+    let reply = match tokio::time::timeout(HANDSHAKE_REPLY_TIMEOUT, agent.read_msg()).await {
+        Err(_) => return Err(garbled("no handshake reply".to_owned())),
+        Ok(Err(e)) => return Err(garbled(e.to_string())),
+        Ok(Ok(None)) => return Err(garbled("agent closed during handshake".to_owned())),
+        Ok(Ok(Some(msg))) => msg,
+    };
+    let welcome = check_handshake_reply(&reply, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION)?;
+    agent
+        .write_msg(&Msg::Subscribe(Subscribe {
+            interval_ms: interval_ms(interval_secs),
+            scans: Scans::default(),
+        }))
+        .await
+        .map_err(|e| garbled(e.to_string()))?;
+    Ok(welcome.caps)
+}
+
+fn classify_agent_exit(exit: std::io::Result<ProbeExit>) -> DownReason {
+    classify_probe_exit(exit)
+}
+
+/// Streams samples from a handshaken agent until the connection ends.
+///
+/// Returns `None` if `tx` was closed, otherwise the [`DownReason`].
+async fn run_connected_agent(
+    node: &NodeId,
+    mut agent: SpawnedAgent,
+    tier: Tier,
+    config: SessionConfig,
+    tx: &mpsc::Sender<NodeEvent>,
+    attempt: &mut u32,
+) -> Option<DownReason> {
+    if !send_state(tx, node, NodeState::Up { tier }).await {
+        return None;
+    }
+    let stale_window = config.stale_window();
+    let mut last_msg_at = Instant::now();
+    let mut is_stale = false;
+
+    loop {
+        let stale_deadline = last_msg_at + stale_window;
+        let next = tokio::select! {
+            res = agent.read_msg() => res,
+            () = tx.closed() => return None,
+            () = tokio::time::sleep_until(stale_deadline), if !is_stale => {
+                is_stale = true;
+                if !send_state(tx, node, NodeState::Stale).await {
+                    return None;
+                }
+                continue;
+            }
+        };
+        let msg = match next {
+            Ok(Some(msg)) => msg,
+            Ok(None) => return Some(classify_agent_exit(agent.finish().await)),
+            Err(err) => return Some(DownReason::Other(err.to_string())),
+        };
+        match msg {
+            Msg::Sample(mut sample) => {
+                *attempt = 0;
+                last_msg_at = Instant::now();
+                if is_stale {
+                    is_stale = false;
+                    if !send_state(tx, node, NodeState::Up { tier }).await {
+                        return None;
+                    }
+                }
+                sample.timestamp_ms = now_unix_ms();
+                if tx
+                    .send(NodeEvent::Sample {
+                        node: node.clone(),
+                        sample,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+            }
+            Msg::Reject(reject) => {
+                let _ = agent.kill_and_finish().await;
+                return Some(DownReason::ProbeError(format!(
+                    "agent ended the session: {:?}",
+                    reject.reason
+                )));
+            }
+            // Scans are not subscribed yet (they stay on the Tier 0 probes) and
+            // handshake messages are not valid mid-stream: ignore both.
+            Msg::Processes(_)
+            | Msg::Cgroups(_)
+            | Msg::Hello(_)
+            | Msg::Welcome(_)
+            | Msg::Subscribe(_) => {}
         }
     }
 }
@@ -421,7 +679,7 @@ impl SessionManager {
             }
             let node_id = spec.id.clone();
             let transport = transport_factory(&spec);
-            let session_config = SessionConfig::new(spec.interval_secs);
+            let session_config = SessionConfig::new(spec.interval_secs).with_tier(spec.tier);
             let tx_clone = tx.clone();
             let handle = tokio::spawn(async move {
                 run_node_session(node_id, transport, session_config, tx_clone).await;
