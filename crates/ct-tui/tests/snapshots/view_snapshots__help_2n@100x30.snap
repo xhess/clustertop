@@ -1,0 +1,33 @@
+---
+source: crates/ct-tui/tests/view_snapshots.rs
+---
+ [All] ■ node-a ■ node-b  Containers   Config  │ 2/2 up                       clustertop vX.Y.Z
+╭─┐Nodes┌──────────────────────────────────────────────────────────────────────────────────────────╮
+│■ node-a UP (Tier0) up 3d 4h 15m   load 1.25 0.90 0.50  6.12.0-fixture                            │
+│■ node-b UP (Tier0) up 3d 4h 17m   load 2.25 0.90 0.50  6.12.0-fixture                            │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─┐CPU [stacked]┌──╭─┐Help┌─────────────────────────────────────────────────────╮──────────────────╮
+│total 7.9/16c  ■ n│Tab / →      Next tab (All / node)                          │                  │
+│16c               │BackTab / ←  Previous tab                                   │                  │
+│                  │1..9         Jump to tab 1..9                               │                  │
+│      ⡀           │c            Toggle CPU stacked / normalized                │  ⡀⢀  ⢀ ⡀   ⢀    ⡀│
+│ 8c ⣾⣿⣿⣶⣷⣿⣿⣷⣾⣾⣿⣿⣶⣷│p            Toggle merged process table                    │⣾⣶⣿⣿⣷⣷⣾⣿⣿⣾⣶⣿⣿⣷⣿⣾⣿⣿│
+│    ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│s / r        Cycle / reverse process sort                   │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
+│ 0c ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│/            Filter processes (Enter/Esc)                   │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
+╰──────────────────│T            Toggle per-node process tree                   │──────────────────╯
+╭─┐Cores┌──────────│x            Show/hide kernel threads in tree (T)           │──────────────────╮
+│■ node-a  0 [■□□□□│g / ↑↓ / ⏎   Containers: group / select / procs             │ 23.3GiB / 64.0GiB│
+│          2 [■■■■□│PgUp / PgDn  Containers: page up / down (10 rows)           │ 14.0GiB / 16.0GiB│
+│          4 [■■■■□│Space / J/K  Config: toggle / reorder node                  │                  │
+│          6 [■□□□□│a/e/g/d/s    Config: add/edit/global/del/save               │                  │
+│+8 more           │t            Cycle color theme                              │                  │
+╰──────────────────│? / h        Toggle this help overlay                       │──────────────────╯
+╭─┐Net┌────────────│Esc          Close help overlay                             │──────────────────╮
+│▲ 726.6KiB/s ▼ 2.1│q / Ctrl-C   Quit clustertop                                │:3.9MiB/s 30.0%   │
+│                  │Press Esc or ? to close                                     │                  │
+│                  ╰────────────────────────────────────────────────────────────╯3.9MiB/s 13.2%    │
+│⣶⣾⣿⣿⣶⣶⣿⣿⣷⣶⣾⣿⣿⣶⣶⣿⣿⣷⣶⣾⣿⣿⣶⣶⣿⣿⣷⣶⣶⣿⣿⣶⣶⣾⣿⣷⣶⣶⣿⣿⣷⣶⣾⣿⣿⣶⣶⣿││[■■■□□□□□□□□□□□□□□□□□□□□□]                      │
+│⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││                                                │
+│⠃ ⠸⣿⡿  ⢿⣿⠇ ⠸⣿⡿  ⢻⣿⡇ ⠘⣿⣿  ⢻⣿⡏ ⠈⣿⣿⠁ ⢹⣿⡏ ⠈⣿⣿⠃ ⢸⣿⡟  ││                                                │
+╰────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
+ q quit  ? help  Tab/1-9 tabs  c cpu  p procs  t theme │ theme: btop-default

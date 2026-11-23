@@ -40,6 +40,9 @@ cargo build --release --target x86_64-unknown-linux-musl
 - The Tier 0 probe must be tested with `dash` and `busybox sh` when available (see skill `ct-probe-authoring`).
 - No test may require network or a real remote host; ssh paths are tested with a fake transport (spawn local `sh`).
 
+## UI changes
+All drawing goes through `crates/ct-tui/src/ui_kit.rs` (ADR 0010): no ad-hoc bars, number formatting or truncation in views. Visual changes are reviewed as `insta` snapshot diffs; workflow in `docs/testing.md` (`cargo insta review`).
+
 ## Hard rules (repeat of AGENTS.md)
 Generic (no hostnames/IPs), read-only (no kill/write APIs), Linux-only, no persistence, never upload files to remotes, agent = unix socket only.
 

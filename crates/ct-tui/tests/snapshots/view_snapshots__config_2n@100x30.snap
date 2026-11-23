@@ -1,0 +1,33 @@
+---
+source: crates/ct-tui/tests/view_snapshots.rs
+---
+  All  ■ node-a ■ node-b  Containers  [Config] │ 2/2 up                       clustertop vX.Y.Z
+╭─┐Config┌─────────────────────────────────────────────────────────────────────────────────────────╮
+│Global: interval=2s  theme=btop-default  palette=okabe-ito  (press g to edit)                     │
+│──────────────────────────────────────────────────────────────────────────────────────────────────│
+│  ON   NAME           HOST                 INT      TIER  COLOR                                   │
+│> [x]  node-a         node-a               default  auto  ■ auto                                  │
+│  [x]  node-b         node-b               default  auto  ■ auto                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ q quit  ? help  Tab/1-9 tabs  j/k sel  Space toggle  J/K move  a add  e edit  g glob  d del  s save
