@@ -336,7 +336,7 @@ fn snapshots_node_tab() {
 
 /// A node whose CPU time moves through user-heavy, system-heavy, iowait-heavy and
 /// steal/irq-heavy phases, so the mode stacking is visible in the text snapshot.
-fn mode_phase_state() -> TuiState {
+fn mode_phase_state(legacy: bool) -> TuiState {
     let id = NodeId::new("node-a");
     let mut st = TuiState::new(vec![id.clone()], Theme::btop_default());
     st.truecolor = true;
@@ -362,6 +362,13 @@ fn mode_phase_state() -> TuiState {
             irq,
             steal,
         };
+        if legacy {
+            // What an older agent sends: only the coarse fields.
+            cpu.user_pct = user + nice;
+            cpu.system_pct = system + irq;
+            cpu.iowait_pct = iowait;
+            cpu.modes = CpuModes::default();
+        }
         cpu.total_pct = user + nice + system + irq + steal;
         st.apply_event(NodeEvent::Sample {
             node: id.clone(),
@@ -375,7 +382,14 @@ fn mode_phase_state() -> TuiState {
 #[test]
 fn snapshots_cpu_mode_chart() {
     for (w, h) in SIZES {
-        snap("cpu_mode_chart", &mode_phase_state(), w, h);
+        snap("cpu_mode_chart", &mode_phase_state(false), w, h);
+    }
+}
+
+#[test]
+fn snapshots_cpu_mode_chart_legacy_agent() {
+    for (w, h) in SIZES {
+        snap("cpu_mode_chart_legacy", &mode_phase_state(true), w, h);
     }
 }
 

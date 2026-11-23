@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use ct_proto::{
-    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, DiskSample, MemSample, NodeId,
-    NodeSample, NodeState, ProcessSample,
+    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, CpuModes, DiskSample, MemSample,
+    NodeId, NodeSample, NodeState, ProcessSample,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -638,9 +638,6 @@ fn build_cpu_legend<'a>(
     Line::from(spans)
 }
 
-/// Short legend labels for the CPU mode chart, in [`ct_proto::CpuModes::values`] order.
-const CPU_MODE_LABELS: [&str; 6] = ["user", "nice", "sys", "iowait", "irq", "steal"];
-
 /// Legend of the single-node CPU mode chart: the total, then a colour marker, name and current
 /// percentage per mode.
 fn build_cpu_mode_legend<'a>(sample: Option<&NodeSample>, state: &'a TuiState) -> Line<'a> {
@@ -658,11 +655,25 @@ fn build_cpu_mode_legend<'a>(sample: Option<&NodeSample>, state: &'a TuiState) -
         ),
     ];
     let colors = skin.cpu_modes();
-    for ((label, color), value) in CPU_MODE_LABELS.iter().zip(colors).zip(cpu.modes.values()) {
+    // Older agents send no breakdown: `user`/`sys`/`iowait` come from the coarse fields and the
+    // modes folded into them (`nice`, `irq`, `steal`) are unknown.
+    let (modes, derived) = cpu.resolved_modes();
+    for (idx, ((label, color), value)) in CpuModes::LABELS
+        .iter()
+        .zip(colors)
+        .zip(modes.values())
+        .enumerate()
+    {
+        let known = !derived || matches!(idx, 0 | 2 | 3);
         spans.push(Span::raw("  "));
         spans.push(ui::marker(color));
         spans.push(Span::styled(format!("{label} "), skin.muted()));
-        spans.push(Span::styled(ui::pct_w(value, 5), skin.fg()));
+        let text = if known {
+            ui::pct_w(value, 5)
+        } else {
+            format!("{:>5}", "n/a")
+        };
+        spans.push(Span::styled(text, skin.fg()));
     }
     Line::from(spans)
 }

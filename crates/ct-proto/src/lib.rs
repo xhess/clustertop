@@ -288,9 +288,9 @@ pub struct CpuModes {
 impl CpuModes {
     /// Number of modes.
     pub const COUNT: usize = 6;
-    /// Mode labels in stacking order (bottom to top), matching [`CpuModes::values`].
+    /// Short mode labels in stacking order (bottom to top), matching [`CpuModes::values`].
     pub const LABELS: [&'static str; Self::COUNT] =
-        ["user", "nice", "system", "iowait", "irq", "steal"];
+        ["user", "nice", "sys", "iowait", "irq", "steal"];
 
     /// The mode percentages in stacking order (see [`CpuModes::LABELS`]).
     #[must_use]
@@ -303,6 +303,14 @@ impl CpuModes {
             self.irq,
             self.steal,
         ]
+    }
+}
+
+impl CpuModes {
+    /// `true` when every mode is zero (what an older agent that does not send modes decodes to).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values().iter().all(|v| v.is_nan() || *v <= 0.0)
     }
 }
 
@@ -322,6 +330,29 @@ pub struct CpuSample {
     pub modes: CpuModes,
     /// Per-core utilization percentages.
     pub cores: Vec<CoreSample>,
+}
+
+impl CpuSample {
+    /// The per-mode breakdown and whether it was derived.
+    ///
+    /// Samples from older agents carry no [`CpuSample::modes`] (all zero) although the CPU is
+    /// busy. Then `user`, `system` and `iowait` are taken from the coarse fields (`nice`, `irq`
+    /// and `steal` are folded into them and unknown, so they stay zero) and the flag is `true`.
+    #[must_use]
+    pub fn resolved_modes(&self) -> (CpuModes, bool) {
+        if self.modes.is_empty() && (self.total_pct > 0.0 || self.iowait_pct > 0.0) {
+            let modes = CpuModes {
+                user: self.user_pct,
+                system: self.system_pct,
+                iowait: self.iowait_pct,
+                ..CpuModes::default()
+            };
+            if !modes.is_empty() {
+                return (modes, true);
+            }
+        }
+        (self.modes, false)
+    }
 }
 
 /// Computed memory and swap usage in bytes.
@@ -539,9 +570,11 @@ pub struct CgroupSample {
 
 /// Events emitted by a per-node collection session task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-// One sample per node and interval goes through a channel; boxing it would touch every consumer
-// for no measurable gain.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one sample per node and interval goes through a channel; boxing it would touch \
+              every consumer for no measurable gain"
+)]
 pub enum NodeEvent {
     /// The node's connection or health state changed.
     StateChanged {
@@ -701,6 +734,33 @@ mod tests {
         assert_eq!(json, "\"/lxc.payload.app-01\"");
         let back: CgroupId = serde_json::from_str(&json).expect("deserialize CgroupId");
         assert_eq!(back, id);
+    }
+
+    #[test]
+    fn resolved_modes_derive_from_coarse_fields_for_older_agents() {
+        let mut cpu = CpuSample {
+            total_pct: 40.0,
+            user_pct: 25.0,
+            system_pct: 15.0,
+            iowait_pct: 5.0,
+            modes: CpuModes::default(),
+            cores: Vec::new(),
+        };
+        let (m, derived) = cpu.resolved_modes();
+        assert!(derived);
+        assert_eq!(m.values(), [25.0, 0.0, 15.0, 5.0, 0.0, 0.0]);
+        // A real breakdown is used as is; an idle CPU is a real all-zero breakdown.
+        cpu.modes.user = 1.0;
+        assert_eq!(cpu.resolved_modes(), (cpu.modes, false));
+        let idle = CpuSample {
+            total_pct: 0.0,
+            user_pct: 0.0,
+            system_pct: 0.0,
+            iowait_pct: 0.0,
+            modes: CpuModes::default(),
+            cores: Vec::new(),
+        };
+        assert!(!idle.resolved_modes().1);
     }
 
     #[test]

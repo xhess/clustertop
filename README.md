@@ -8,6 +8,7 @@ Combined CPU/memory/disk/network graphs, a merged process table and a per-contai
 ## Goals
 
 - Combined view of N nodes; stacked CPU chart (total cores, e.g. 4+4+8 = 16) or normalized per node; selectable.
+- Single-node tab: CPU chart stacked by mode (user, nice, sys, iowait, irq, steal); stack height = total + iowait, and agents without a mode breakdown show `n/a` for the modes they cannot split.
 - Tabs: *All nodes*, one tab per node, *Containers*, *Config*.
 - Container/cgroup grouping for Incus/LXC, Docker, Podman, systemd-nspawn, systemd units. CPU, RAM, IO, net per container.
 - Generic: works on any set of common Linux distros, no knowledge of any particular setup.

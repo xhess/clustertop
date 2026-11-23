@@ -355,7 +355,7 @@ type ModeColumn = Option<[f64; CpuModes::COUNT]>;
 fn mode_columns(history: &VecDeque<NodeSample>, num_cols: usize) -> Vec<ModeColumn> {
     let modes_of = |s: &NodeSample| {
         s.cpu.as_ref().map(|c| {
-            c.modes.values().map(|v| {
+            c.resolved_modes().0.values().map(|v| {
                 if v.is_finite() {
                     v.clamp(0.0, 100.0)
                 } else {
@@ -382,11 +382,32 @@ fn mode_columns(history: &VecDeque<NodeSample>, num_cols: usize) -> Vec<ModeColu
         .collect()
 }
 
-/// Smallest mode share (percent) that is drawn; below this the legend shows `0.0%`.
-const MIN_MODE_PCT: f64 = 0.05;
+/// Dots per mode for one column of `height` dots, in stacking order.
+///
+/// The cumulative boundaries (not the single modes) are rounded to whole dots, so the stack is
+/// exactly `round(sum / 100 * height)` dots tall and a tiny mode gets a dot only when it moves a
+/// boundary across a dot edge.
+fn stack_dots(modes: &[f64; CpuModes::COUNT], height: usize) -> [usize; CpuModes::COUNT] {
+    #[allow(clippy::cast_precision_loss)]
+    let height_f = height as f64;
+    let mut dots = [0usize; CpuModes::COUNT];
+    let (mut cum, mut prev) = (0.0f64, 0usize);
+    for (slot, pct) in dots.iter_mut().zip(modes) {
+        cum = (cum + pct).min(100.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let edge = ((cum / 100.0 * height_f).round() as usize).min(height);
+        *slot = edge.saturating_sub(prev);
+        prev = prev.max(edge);
+    }
+    dots
+}
 
 /// 2x4 braille chart of one node's CPU time, stacked by mode from the bottom up
 /// (`user`, `nice`, `system`, `iowait`, `irq`, `steal`) on a `0..=100%` axis.
+///
+/// Stack height = total + iowait: `total_pct` excludes `iowait`, so the stack covers everything
+/// that is not idle. Samples from older agents without a mode breakdown are derived from
+/// `user_pct`, `system_pct` and `iowait_pct` ([`ct_proto::CpuSample::resolved_modes`]).
 #[derive(Debug, Clone)]
 pub struct CpuModeChartWidget<'a> {
     /// Ring buffer of the node's samples, oldest first.
@@ -417,9 +438,6 @@ impl Widget for CpuModeChartWidget<'_> {
 
         let num_cols = usize::from(plot_area.width) * 2;
         let dot_height = usize::from(plot_area.height) * 4;
-        #[allow(clippy::cast_precision_loss)]
-        let dot_height_f = dot_height as f64;
-
         let mut column_owners: Vec<Vec<Option<usize>>> = vec![vec![None; dot_height]; num_cols];
         for (col_dots, modes) in column_owners
             .iter_mut()
@@ -427,20 +445,11 @@ impl Widget for CpuModeChartWidget<'_> {
         {
             let Some(modes) = modes else { continue };
             let mut cursor = 0usize;
-            for (mode_idx, pct) in modes.into_iter().enumerate() {
-                if cursor >= dot_height {
-                    break;
-                }
-                if pct < MIN_MODE_PCT {
-                    continue;
-                }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let dots = ((pct / 100.0) * dot_height_f).round().max(1.0) as usize;
-                let end = (cursor + dots).min(dot_height);
-                for dot in col_dots.iter_mut().take(end).skip(cursor) {
+            for (mode_idx, dots) in stack_dots(&modes, dot_height).into_iter().enumerate() {
+                for dot in col_dots.iter_mut().skip(cursor).take(dots) {
                     *dot = Some(mode_idx);
                 }
-                cursor = end;
+                cursor += dots;
             }
         }
         blit_braille_cells(plot_area, buf, &column_owners, &self.colors, self.bg_style);
@@ -637,6 +646,35 @@ mod tests {
         assert_eq!(fg(2), Color::Blue); // nice is 0 so system follows user
         assert_eq!(fg(1), Color::Yellow); // then iowait
         assert_eq!(buf[(3, 0)].symbol(), " "); // idle remainder stays empty
+    }
+
+    #[test]
+    fn stack_height_is_exact_and_tiny_modes_need_a_dot_boundary() {
+        use super::stack_dots;
+        // 16 dots: six 16.6% modes sum to 99.6% -> exactly 16 dots (naive per-mode rounding
+        // gives 3 each = 18).
+        let even = [16.6; CpuModes::COUNT];
+        assert_eq!(stack_dots(&even, 16).iter().sum::<usize>(), 16);
+        // A 0.1% mode on an empty stack does not reach a dot edge.
+        let tiny = [0.0, 0.1, 50.0, 0.0, 0.0, 0.0];
+        let d = stack_dots(&tiny, 16);
+        assert_eq!(d[1], 0);
+        assert_eq!(d.iter().sum::<usize>(), 8);
+        // 0.496 + 0.016 dots crosses the 0.5 rounding edge, so the tiny mode gets the dot.
+        let edge = [3.1, 0.1, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(stack_dots(&edge, 16), [0, 1, 0, 0, 0, 0]);
+        // Never taller than the plot.
+        let over = [60.0, 0.0, 60.0, 0.0, 0.0, 0.0];
+        assert_eq!(stack_dots(&over, 16).iter().sum::<usize>(), 16);
+    }
+
+    #[test]
+    fn legacy_samples_without_modes_still_fill_the_chart() {
+        // `sample()` has total_pct = user_pct = 40 and all-zero modes, like an older agent.
+        let h: VecDeque<_> = [sample(0, 40.0)].into();
+        let cols = mode_columns(&h, 1);
+        let user = cols[0].expect("column")[0];
+        assert!((user - 40.0).abs() < 1e-9, "{user}");
     }
 
     #[test]
