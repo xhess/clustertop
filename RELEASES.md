@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.11 (2026-11-23)
+
+### Fixes
+- fix(agent): harden Tier 2 agent, fix auto Tier 0 fallback, and add version badge
+
 ## v2026.11.0.10 (2026-11-23)
 
 ### Features
