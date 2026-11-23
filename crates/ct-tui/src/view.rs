@@ -15,9 +15,10 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{CgroupGroup, CgroupSort, CpuViewMode, NodeView, ProcSort, TuiState};
+use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditNodeField};
 use crate::cpu_chart::{CpuChartWidget, CpuSeries};
 use crate::net_chart::{aggregate_net_stats, NetChartWidget};
-use crate::theme::{okabe_ito_color, Theme, ThemeColor};
+use crate::theme::{Theme, ThemeColor};
 
 #[inline]
 fn tc(color: ThemeColor, truecolor: bool) -> Color {
@@ -97,43 +98,41 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     let truecolor = state.truecolor;
     let mut spans = Vec::new();
 
+    append_tab_bar(&mut spans, state);
+    spans.push(Span::styled(
+        " │ ",
+        Style::default().fg(tc(theme.border, truecolor)),
+    ));
     if state.node_order.is_empty() {
         spans.push(Span::styled(
-            " no nodes",
+            "no nodes",
             Style::default().fg(tc(theme.muted, truecolor)),
         ));
-    } else {
-        append_tab_bar(&mut spans, state);
-        spans.push(Span::styled(
-            " │ ",
-            Style::default().fg(tc(theme.border, truecolor)),
-        ));
-        if let Some((_, view)) = state.active_node() {
+    } else if let Some((_, view)) = state.active_node() {
+        append_node_status_spans(&mut spans, view, theme, truecolor);
+    } else if state.node_order.len() == 1 {
+        if let Some((_, view)) = state.primary_node() {
             append_node_status_spans(&mut spans, view, theme, truecolor);
-        } else if state.node_order.len() == 1 {
-            if let Some((_, view)) = state.primary_node() {
-                append_node_status_spans(&mut spans, view, theme, truecolor);
-            }
-        } else {
-            let up_count = state
-                .node_order
-                .iter()
-                .filter(|id| {
-                    state
-                        .nodes
-                        .get(*id)
-                        .is_some_and(|v| matches!(v.state, NodeState::Up { .. }))
-                })
-                .count();
-            spans.push(Span::styled(
-                format!("{up_count}/{} up", state.node_order.len()),
-                Style::default().fg(if up_count == state.node_order.len() {
-                    tc(theme.status_up, truecolor)
-                } else {
-                    tc(theme.status_stale, truecolor)
-                }),
-            ));
         }
+    } else {
+        let up_count = state
+            .node_order
+            .iter()
+            .filter(|id| {
+                state
+                    .nodes
+                    .get(*id)
+                    .is_some_and(|v| matches!(v.state, NodeState::Up { .. }))
+            })
+            .count();
+        spans.push(Span::styled(
+            format!("{up_count}/{} up", state.node_order.len()),
+            Style::default().fg(if up_count == state.node_order.len() {
+                tc(theme.status_up, truecolor)
+            } else {
+                tc(theme.status_stale, truecolor)
+            }),
+        ));
     }
 
     let line = Line::from(spans);
@@ -186,7 +185,7 @@ fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState) {
 
     for (idx, node_id) in state.node_order.iter().enumerate() {
         let is_active = state.active_tab == idx + 1;
-        let node_color = okabe_ito_color(idx, truecolor);
+        let node_color = state.node_color(node_id, idx);
         spans.push(Span::raw(" "));
         if is_active {
             spans.push(Span::styled(format!("[{node_id}]"), active_style));
@@ -205,6 +204,16 @@ fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState) {
     } else {
         spans.push(Span::styled(
             " Containers ",
+            Style::default().fg(tc(theme.muted, truecolor)),
+        ));
+    }
+
+    spans.push(Span::raw(" "));
+    if state.is_config_tab() {
+        spans.push(Span::styled("[Config]", active_style));
+    } else {
+        spans.push(Span::styled(
+            " Config ",
             Style::default().fg(tc(theme.muted, truecolor)),
         ));
     }
@@ -266,6 +275,11 @@ fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     if state.is_containers_tab() {
         render_containers_panel(frame, area, state);
+        return;
+    }
+
+    if state.is_config_tab() {
+        render_config_tab(frame, area, state);
         return;
     }
 
@@ -380,7 +394,7 @@ fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         let Some(view) = state.nodes.get(node_id) else {
             continue;
         };
-        let node_color = okabe_ito_color(idx, truecolor);
+        let node_color = state.node_color(node_id, idx);
         let (status_str, status_color) = format_node_short_status(&view.state, theme, truecolor);
 
         let mut spans = vec![
@@ -558,7 +572,7 @@ fn build_cpu_legend<'a>(
     let mut entries = Vec::with_capacity(visible.len());
 
     for &(idx, node_id, view) in visible {
-        let color = okabe_ito_color(idx, truecolor);
+        let color = state.node_color(node_id, idx);
         let cores = node_core_count(view);
         let pct = view
             .latest
@@ -689,9 +703,12 @@ fn render_cpu_chart(
         let cores = node_core_count(view);
         total_cores += cores;
         let color = if visible.len() == 1 && state.node_order.len() == 1 {
-            tc(theme.cpu_line, truecolor)
+            state
+                .node_colors
+                .get(node_id)
+                .map_or_else(|| tc(theme.cpu_line, truecolor), |c| tc(*c, truecolor))
         } else {
-            okabe_ito_color(idx, truecolor)
+            state.node_color(node_id, idx)
         };
         series.push(CpuSeries {
             id: node_id.as_str(),
@@ -755,7 +772,7 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         if lines.len() >= max_rows {
             break;
         }
-        let node_color = okabe_ito_color(idx, truecolor);
+        let node_color = state.node_color(node_id, idx);
         let label_text: String = node_id.as_str().chars().take(max_label_len).collect();
         let padded_label = format!("{label_text:<max_label_len$} ");
 
@@ -859,7 +876,7 @@ fn render_memory_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    render_multi_node_memory(frame, inner, &visible, theme, truecolor);
+    render_multi_node_memory(frame, inner, &visible, state);
 }
 
 fn render_single_node_memory(
@@ -926,9 +943,10 @@ fn render_multi_node_memory(
     frame: &mut Frame,
     inner: Rect,
     visible: &[(usize, &NodeId, &NodeView)],
-    theme: &Theme,
-    truecolor: bool,
+    state: &TuiState,
 ) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
     let max_rows = usize::from(inner.height);
     let w = usize::from(inner.width);
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(max_rows);
@@ -938,7 +956,7 @@ fn render_multi_node_memory(
         if lines.len() >= max_rows {
             break;
         }
-        let node_color = okabe_ito_color(idx, truecolor);
+        let node_color = state.node_color(node_id, idx);
         let Some(mem) = view.latest.as_ref().and_then(|s| s.mem.as_ref()) else {
             lines.push(Line::from(vec![
                 Span::styled("■ ", Style::default().fg(node_color)),
@@ -1163,7 +1181,7 @@ fn render_disk_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let visible = visible_nodes(state);
     let lines = if visible.len() > 1 {
-        build_multi_node_disk_lines(inner, &visible, theme, truecolor)
+        build_multi_node_disk_lines(inner, &visible, state)
     } else if let Some((_, _, view)) = visible.first() {
         build_single_node_disk_lines(inner, view, theme, truecolor)
     } else {
@@ -1187,9 +1205,10 @@ fn render_disk_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 fn build_multi_node_disk_lines<'a>(
     inner: Rect,
     visible: &[(usize, &'a NodeId, &'a NodeView)],
-    theme: &Theme,
-    truecolor: bool,
+    state: &TuiState,
 ) -> Vec<Line<'a>> {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
     let max_rows = usize::from(inner.height);
     let w = usize::from(inner.width);
     let show_bars = max_rows >= visible.len() * 2;
@@ -1205,7 +1224,7 @@ fn build_multi_node_disk_lines<'a>(
         if lines.len() >= max_rows {
             break;
         }
-        let node_color = okabe_ito_color(idx, truecolor);
+        let node_color = state.node_color(node_id, idx);
         let disks = view
             .latest
             .as_ref()
@@ -1363,6 +1382,35 @@ fn build_single_node_disk_lines(
     lines
 }
 
+fn footer_hints<'a>(
+    pairs: &[(&'a str, &'a str)],
+    key_style: Style,
+    label_style: Style,
+) -> Line<'a> {
+    let mut spans = Vec::with_capacity(pairs.len() * 2);
+    for &(key, label) in pairs {
+        spans.push(Span::styled(key, key_style));
+        spans.push(Span::styled(label, label_style));
+    }
+    Line::from(spans)
+}
+
+fn footer_filter_line<'a>(
+    filter: &str,
+    key_style: Style,
+    label_style: Style,
+    fg_style: Style,
+) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(" /", key_style),
+        Span::styled(format!("{filter}_  "), fg_style),
+        Span::styled("Enter", key_style),
+        Span::styled(" apply  ", label_style),
+        Span::styled("Esc", key_style),
+        Span::styled(" clear", label_style),
+    ])
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -1373,91 +1421,85 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         .fg(tc(theme.title_accent, truecolor))
         .add_modifier(Modifier::BOLD);
     let label_style = Style::default().fg(tc(theme.muted, truecolor));
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
 
     let line = if state.cgroup_filter_active {
-        Line::from(vec![
-            Span::styled(" /", key_style),
-            Span::styled(
-                format!("{}_  ", state.cgroup_filter),
-                Style::default().fg(tc(theme.fg, truecolor)),
-            ),
-            Span::styled("Enter", key_style),
-            Span::styled(" apply  ", label_style),
-            Span::styled("Esc", key_style),
-            Span::styled(" clear", label_style),
-        ])
+        footer_filter_line(&state.cgroup_filter, key_style, label_style, fg_style)
+    } else if state.is_config_tab() {
+        footer_hints(
+            &[
+                (" q", " quit  "),
+                ("j/k", " sel  "),
+                ("Space", " toggle  "),
+                ("J/K", " move  "),
+                ("a", " add  "),
+                ("e", " edit  "),
+                ("g", " global  "),
+                ("d", " del  "),
+                ("s", " save"),
+            ],
+            key_style,
+            label_style,
+        )
     } else if state.is_containers_tab() {
-        Line::from(vec![
-            Span::styled(" q", key_style),
-            Span::styled(" quit  ", label_style),
-            Span::styled("g", key_style),
-            Span::styled(" grp  ", label_style),
-            Span::styled("s", key_style),
-            Span::styled(" sort  ", label_style),
-            Span::styled("r", key_style),
-            Span::styled(" rev  ", label_style),
-            Span::styled("/", key_style),
-            Span::styled(" filter  ", label_style),
-            Span::styled("↑↓/PgUpDn", key_style),
-            Span::styled(" sel  ", label_style),
-            Span::styled("Enter", key_style),
-            Span::styled(" procs  ", label_style),
-            Span::styled("?", key_style),
-            Span::styled(" help", label_style),
-        ])
+        footer_hints(
+            &[
+                (" q", " quit  "),
+                ("g", " grp  "),
+                ("s", " sort  "),
+                ("r", " rev  "),
+                ("/", " filter  "),
+                ("↑↓/PgUpDn", " sel  "),
+                ("Enter", " procs  "),
+                ("?", " help"),
+            ],
+            key_style,
+            label_style,
+        )
     } else if state.proc_filter_active {
-        Line::from(vec![
-            Span::styled(" /", key_style),
-            Span::styled(
-                format!("{}_  ", state.proc_filter),
-                Style::default().fg(tc(theme.fg, truecolor)),
-            ),
-            Span::styled("Enter", key_style),
-            Span::styled(" apply  ", label_style),
-            Span::styled("Esc", key_style),
-            Span::styled(" clear", label_style),
-        ])
+        footer_filter_line(&state.proc_filter, key_style, label_style, fg_style)
     } else if state.show_processes {
-        let mut spans = vec![
-            Span::styled(" q", key_style),
-            Span::styled(" quit  ", label_style),
-            Span::styled("p", key_style),
-            Span::styled(" procs  ", label_style),
-            Span::styled("s", key_style),
-            Span::styled(" sort  ", label_style),
-            Span::styled("r", key_style),
-            Span::styled(" rev  ", label_style),
-            Span::styled("/", key_style),
-            Span::styled(" filter  ", label_style),
-            Span::styled("T", key_style),
-            Span::styled(" tree  ", label_style),
-        ];
+        let mut line = footer_hints(
+            &[
+                (" q", " quit  "),
+                ("p", " procs  "),
+                ("s", " sort  "),
+                ("r", " rev  "),
+                ("/", " filter  "),
+                ("T", " tree  "),
+            ],
+            key_style,
+            label_style,
+        );
         if state.proc_cgroup_filter.is_some() {
-            spans.push(Span::styled("Esc", key_style));
-            spans.push(Span::styled(" clear cg  ", label_style));
+            line.spans.push(Span::styled("Esc", key_style));
+            line.spans.push(Span::styled(" clear cg  ", label_style));
         }
-        spans.push(Span::styled("t", key_style));
-        spans.push(Span::styled(" theme  ", label_style));
-        spans.push(Span::styled("?", key_style));
-        spans.push(Span::styled(" help", label_style));
-        Line::from(spans)
+        line.spans.push(Span::styled("t", key_style));
+        line.spans.push(Span::styled(" theme  ", label_style));
+        line.spans.push(Span::styled("?", key_style));
+        line.spans.push(Span::styled(" help", label_style));
+        line
     } else {
-        Line::from(vec![
-            Span::styled(" q", key_style),
-            Span::styled(" quit  ", label_style),
-            Span::styled("Tab/1-9", key_style),
-            Span::styled(" tabs  ", label_style),
-            Span::styled("c", key_style),
-            Span::styled(" cpu  ", label_style),
-            Span::styled("p", key_style),
-            Span::styled(" procs  ", label_style),
-            Span::styled("t", key_style),
-            Span::styled(" theme  ", label_style),
-            Span::styled("?", key_style),
-            Span::styled(" help", label_style),
-            Span::styled(" │ ", Style::default().fg(tc(theme.border, truecolor))),
-            Span::styled(format!("theme: {}", theme.name), label_style),
-        ])
+        let mut line = footer_hints(
+            &[
+                (" q", " quit  "),
+                ("Tab/1-9", " tabs  "),
+                ("c", " cpu  "),
+                ("p", " procs  "),
+                ("t", " theme  "),
+                ("?", " help"),
+            ],
+            key_style,
+            label_style,
+        );
+        line.spans.push(Span::styled(
+            " │ ",
+            Style::default().fg(tc(theme.border, truecolor)),
+        ));
+        line.spans
+            .push(Span::styled(format!("theme: {}", theme.name), label_style));
+        line
     };
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(tc(theme.bg, truecolor))),
@@ -1468,8 +1510,8 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
 fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let popup_w = area.width.min(58);
-    let popup_h = area.height.min(20);
+    let popup_w = area.width.min(62);
+    let popup_h = area.height.min(22);
     if popup_w < 6 || popup_h < 4 {
         return;
     }
@@ -1535,6 +1577,14 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
         Line::from(vec![
             Span::styled("PgUp / PgDn  ", key_style),
             Span::styled("Containers: page up / down (10 rows)", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("Space / J/K  ", key_style),
+            Span::styled("Config: toggle / reorder node", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("a/e/g/d/s    ", key_style),
+            Span::styled("Config: add/edit/global/del/save", desc_style),
         ]),
         Line::from(vec![
             Span::styled("t            ", key_style),
@@ -1747,7 +1797,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
             let mut spans = Vec::with_capacity(6);
             if show_node_col {
-                let node_color = okabe_ito_color(row.node_idx, truecolor);
+                let node_color = state.node_color(row.node, row.node_idx);
                 spans.push(Span::styled(
                     format!("{} ", truncate_pad(row.node.as_str(), 8)),
                     Style::default().fg(node_color),
@@ -2446,7 +2496,7 @@ fn render_container_row_line<'a>(
     let name_s = truncate_pad(&display_name, name_w);
     let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
 
-    let node_color = okabe_ito_color(row.node_idx, truecolor);
+    let node_color = state.node_color(row.node, row.node_idx);
     let cpu_color = theme.gradient_color(cpu_pct.min(100.0), truecolor);
 
     let apply_sel = |style: Style| {
@@ -2552,5 +2602,518 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
 
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_config_tab(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let block = theme.block_for("Config", truecolor);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 6 || inner.height < 2 {
+        return;
+    }
+
+    let cfg = &state.config_ui;
+    let has_status = cfg.status_message.is_some() && inner.height >= 5;
+    let header_h: u16 = if inner.height >= 6 { 3 } else { 1 };
+    let status_h: u16 = u16::from(has_status);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_h),
+            Constraint::Min(1),
+            Constraint::Length(status_h),
+        ])
+        .split(inner);
+
+    render_config_header(frame, chunks[0], state);
+    render_config_node_list(frame, chunks[1], state);
+
+    if has_status {
+        if let Some((msg, is_err)) = &cfg.status_message {
+            let style = Style::default().fg(if *is_err {
+                tc(theme.status_down, truecolor)
+            } else {
+                tc(theme.status_up, truecolor)
+            });
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(msg.as_str(), style))),
+                chunks[2],
+            );
+        }
+    }
+
+    match &cfg.modal {
+        ConfigModal::None => {}
+        ConfigModal::AddNode(modal) => render_add_node_modal(frame, area, state, modal),
+        ConfigModal::EditNode(form) => render_edit_node_modal(frame, area, state, form),
+        ConfigModal::EditGlobal(form) => render_edit_global_modal(frame, area, state, form),
+        ConfigModal::ConfirmDelete { name, host, .. } => {
+            render_confirm_delete_modal(frame, area, state, name, host);
+        }
+    }
+}
+
+fn render_config_header(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let snap = &state.config_ui.snapshot;
+    let key_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+
+    let theme_label = snap.theme.as_deref().unwrap_or("(default)");
+    let mut lines = vec![Line::from(vec![
+        Span::styled("Global: ", key_style),
+        Span::styled("interval=", muted_style),
+        Span::styled(format_duration_secs(snap.interval_secs), fg_style),
+        Span::styled("  theme=", muted_style),
+        Span::styled(theme_label, fg_style),
+        Span::styled("  palette=", muted_style),
+        Span::styled(snap.palette.as_str(), fg_style),
+        Span::styled("  (press ", muted_style),
+        Span::styled("g", key_style),
+        Span::styled(" to edit)", muted_style),
+    ])];
+    if area.height >= 3 {
+        lines.push(Line::from(Span::styled(
+            "─".repeat(usize::from(area.width)),
+            Style::default().fg(tc(theme.border, truecolor)),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("  ON   ", muted_style),
+            Span::styled(format!("{:<14} ", "NAME"), muted_style),
+            Span::styled(format!("{:<20} ", "HOST"), muted_style),
+            Span::styled(format!("{:<8} ", "INT"), muted_style),
+            Span::styled(format!("{:<5} ", "TIER"), muted_style),
+            Span::styled("COLOR", muted_style),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_config_node_list(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let max_rows = usize::from(area.height);
+    if max_rows == 0 {
+        return;
+    }
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let cfg = &state.config_ui;
+    let snap = &cfg.snapshot;
+    let key_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+
+    let mut lines = Vec::with_capacity(max_rows);
+    if snap.nodes.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("No nodes configured. Press ", muted_style),
+            Span::styled("a", key_style),
+            Span::styled(" to add a node.", muted_style),
+        ]));
+    } else {
+        let selected = cfg.selected.min(snap.nodes.len() - 1);
+        let scroll = if selected >= max_rows {
+            selected + 1 - max_rows
+        } else {
+            0
+        };
+        let sel_bg = tc(theme.border, truecolor);
+        for (idx, node) in snap.nodes.iter().enumerate().skip(scroll).take(max_rows) {
+            let is_sel = idx == selected;
+            let apply_sel = |s: Style| {
+                if is_sel {
+                    s.bg(sel_bg).add_modifier(Modifier::BOLD)
+                } else {
+                    s
+                }
+            };
+            let enabled_s = if node.enabled { "[x]" } else { "[ ]" };
+            let enabled_style = if node.enabled {
+                apply_sel(Style::default().fg(tc(theme.status_up, truecolor)))
+            } else {
+                apply_sel(muted_style)
+            };
+            let int_s = node
+                .interval_secs
+                .map_or_else(|| "default".to_owned(), format_duration_secs);
+            let swatch_color = node
+                .color
+                .map_or_else(|| tc(theme.muted, truecolor), |c| tc(c, truecolor));
+            let color_label = node
+                .color
+                .map_or_else(|| "auto".to_owned(), |c| c.to_string());
+
+            lines.push(Line::from(vec![
+                Span::styled(if is_sel { "> " } else { "  " }, apply_sel(key_style)),
+                Span::styled(format!("{enabled_s}  "), enabled_style),
+                Span::styled(
+                    format!("{} ", truncate_pad(&node.name, 14)),
+                    apply_sel(fg_style),
+                ),
+                Span::styled(
+                    format!("{} ", truncate_pad(&node.host, 20)),
+                    apply_sel(fg_style),
+                ),
+                Span::styled(format!("{int_s:<8} "), apply_sel(muted_style)),
+                Span::styled(
+                    format!("{:<5} ", node.tier.as_str()),
+                    apply_sel(muted_style),
+                ),
+                Span::styled("■ ", apply_sel(Style::default().fg(swatch_color))),
+                Span::styled(color_label, apply_sel(fg_style)),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn centered_popup(area: Rect, max_w: u16, max_h: u16) -> Option<Rect> {
+    let w = area.width.min(max_w);
+    let h = area.height.min(max_h);
+    if w < 10 || h < 4 {
+        return None;
+    }
+    Some(Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    ))
+}
+
+fn render_add_node_modal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    modal: &crate::config_ui::AddNodeModalState,
+) {
+    let Some(popup) = centered_popup(area, 64, 18) else {
+        return;
+    };
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    frame.render_widget(Clear, popup);
+    let block = theme.block_for("Add Node (SSH Suggestions)", truecolor);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+
+    let key_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let sel_bg = tc(theme.border, truecolor);
+
+    let filtered = state.config_ui.filtered_suggestions(&modal.filter);
+    let total_rows = filtered.len() + 1;
+    let selected = modal.selected.min(total_rows.saturating_sub(1));
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled("Filter: ", key_style),
+        Span::styled(format!("{}_", modal.filter), fg_style),
+    ]));
+
+    let list_budget = usize::from(inner.height).saturating_sub(3);
+    if list_budget > 0 {
+        let scroll = if selected >= list_budget {
+            selected + 1 - list_budget
+        } else {
+            0
+        };
+        for row_idx in scroll..(scroll + list_budget).min(total_rows) {
+            let is_sel = row_idx == selected;
+            let apply_sel = |s: Style| {
+                if is_sel {
+                    s.bg(sel_bg).add_modifier(Modifier::BOLD)
+                } else {
+                    s
+                }
+            };
+            if let Some(item) = filtered.get(row_idx) {
+                lines.push(Line::from(vec![
+                    Span::styled(if is_sel { "> " } else { "  " }, apply_sel(key_style)),
+                    Span::styled(
+                        format!("{} ", truncate_pad(&item.host, 28)),
+                        apply_sel(fg_style),
+                    ),
+                    Span::styled(format!("({})", item.source_label), apply_sel(muted_style)),
+                ]));
+            } else {
+                let custom_label = if modal.filter.trim().is_empty() {
+                    "[+ Custom host...]".to_owned()
+                } else {
+                    format!("[+ Custom host: '{}'...]", modal.filter.trim())
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(if is_sel { "> " } else { "  " }, apply_sel(key_style)),
+                    Span::styled(custom_label, apply_sel(key_style)),
+                ]));
+            }
+        }
+    }
+
+    if let Some(err) = &modal.error {
+        let err_style = Style::default().fg(tc(theme.status_down, truecolor));
+        lines.push(Line::from(Span::styled(err.as_str(), err_style)));
+    }
+    if inner.height >= 3 && state.config_ui.hashed_known_hosts_count > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} hashed entries not listable",
+                state.config_ui.hashed_known_hosts_count
+            ),
+            muted_style,
+        )));
+    }
+    if inner.height >= 4 {
+        lines.push(Line::from(vec![
+            Span::styled("Enter", key_style),
+            Span::styled(" add  ", muted_style),
+            Span::styled("Tab", key_style),
+            Span::styled(" custom  ", muted_style),
+            Span::styled("Esc", key_style),
+            Span::styled(" cancel", muted_style),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_edit_node_modal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    form: &crate::config_ui::EditNodeFormState,
+) {
+    let Some(popup) = centered_popup(area, 56, 13) else {
+        return;
+    };
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    frame.render_widget(Clear, popup);
+    let title = if form.edit_index.is_some() {
+        "Edit Node"
+    } else {
+        "Add Custom Node"
+    };
+    let block = theme.block_for(title, truecolor);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+
+    let key_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let err_style = Style::default().fg(tc(theme.status_down, truecolor));
+
+    let fields = [
+        (EditNodeField::Name, "Name    ", form.name.as_str(), true),
+        (EditNodeField::Host, "Host    ", form.host.as_str(), true),
+        (
+            EditNodeField::Interval,
+            "Interval",
+            if form.interval.is_empty() && form.field != EditNodeField::Interval {
+                "(default)"
+            } else {
+                form.interval.as_str()
+            },
+            true,
+        ),
+        (EditNodeField::Tier, "Tier    ", form.tier.as_str(), false),
+        (
+            EditNodeField::Color,
+            "Color   ",
+            if form.color.is_empty() && form.field != EditNodeField::Color {
+                "(auto)"
+            } else {
+                form.color.as_str()
+            },
+            true,
+        ),
+        (
+            EditNodeField::Enabled,
+            "Enabled ",
+            if form.enabled { "[x] yes" } else { "[ ] no" },
+            false,
+        ),
+    ];
+
+    let mut lines = Vec::new();
+    for (field, label, val, is_text) in fields {
+        let active = form.field == field;
+        let marker = if active { "> " } else { "  " };
+        let display_val = if active && is_text {
+            format!("{val}_")
+        } else {
+            val.to_owned()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, if active { key_style } else { muted_style }),
+            Span::styled(
+                format!("{label}: "),
+                if active { key_style } else { muted_style },
+            ),
+            Span::styled(
+                display_val,
+                if active {
+                    fg_style.add_modifier(Modifier::BOLD)
+                } else {
+                    fg_style
+                },
+            ),
+        ]));
+    }
+
+    if let Some(err) = &form.error {
+        lines.push(Line::from(Span::styled(err.as_str(), err_style)));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("↑↓/Tab", key_style),
+        Span::styled(" field  ", muted_style),
+        Span::styled("Space", key_style),
+        Span::styled(" toggle  ", muted_style),
+        Span::styled("Enter", key_style),
+        Span::styled(" apply  ", muted_style),
+        Span::styled("Esc", key_style),
+        Span::styled(" cancel", muted_style),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_edit_global_modal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    form: &crate::config_ui::EditGlobalFormState,
+) {
+    let Some(popup) = centered_popup(area, 54, 9) else {
+        return;
+    };
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    frame.render_widget(Clear, popup);
+    let block = theme.block_for("Global Settings", truecolor);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+
+    let key_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let err_style = Style::default().fg(tc(theme.status_down, truecolor));
+
+    let int_active = form.field == EditGlobalField::Interval;
+    let theme_active = form.field == EditGlobalField::Theme;
+    let theme_name = form
+        .selected_theme_name(state.available_themes())
+        .unwrap_or_else(|| "(default)".to_owned());
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                if int_active { "> " } else { "  " },
+                if int_active { key_style } else { muted_style },
+            ),
+            Span::styled(
+                "Interval: ",
+                if int_active { key_style } else { muted_style },
+            ),
+            Span::styled(
+                if int_active {
+                    format!("{}_", form.interval)
+                } else {
+                    form.interval.clone()
+                },
+                fg_style,
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if theme_active { "> " } else { "  " },
+                if theme_active { key_style } else { muted_style },
+            ),
+            Span::styled(
+                "Theme   : ",
+                if theme_active { key_style } else { muted_style },
+            ),
+            Span::styled(format!("< {theme_name} >"), fg_style),
+        ]),
+    ];
+    if let Some(err) = &form.error {
+        lines.push(Line::from(Span::styled(err.as_str(), err_style)));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("←→/Space", key_style),
+        Span::styled(" cycle theme  ", muted_style),
+        Span::styled("Enter", key_style),
+        Span::styled(" apply  ", muted_style),
+        Span::styled("Esc", key_style),
+        Span::styled(" cancel", muted_style),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_confirm_delete_modal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    name: &str,
+    host: &str,
+) {
+    let Some(popup) = centered_popup(area, 52, 6) else {
+        return;
+    };
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    frame.render_widget(Clear, popup);
+    let block = theme.block_for("Delete Node", truecolor);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+
+    let key_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("Delete node '{name}' ({host})?"),
+            fg_style,
+        )),
+        Line::from(vec![
+            Span::styled("y/Enter", key_style),
+            Span::styled(" confirm  ", muted_style),
+            Span::styled("n/Esc", key_style),
+            Span::styled(" cancel", muted_style),
+        ]),
+    ];
     frame.render_widget(Paragraph::new(lines), inner);
 }

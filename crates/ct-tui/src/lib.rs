@@ -1,6 +1,7 @@
 //! Terminal UI widgets, theming engine, and state for `clustertop`.
 
 pub mod app;
+pub mod config_ui;
 pub mod cpu_chart;
 pub mod net_chart;
 pub mod theme;
@@ -9,6 +10,11 @@ pub mod view;
 pub use app::{
     run_tui, CgroupGroup, CgroupSort, CpuViewMode, NodeView, ProcSort, TuiState,
     CGROUP_SPARKLINE_CAP, DEFAULT_HISTORY_CAP,
+};
+pub use config_ui::{
+    AddNodeModalState, ConfigAction, ConfigFeedback, ConfigModal, ConfigNodeEntry, ConfigSnapshot,
+    ConfigTier, ConfigUiState, EditGlobalField, EditGlobalFormState, EditNodeField,
+    EditNodeFormState, SshSuggestionItem,
 };
 pub use cpu_chart::{estimate_chart_width, CpuChartWidget, CpuSeries};
 pub use net_chart::{aggregate_net_stats, NetAggregate, NetChartWidget};

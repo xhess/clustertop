@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ct_proto::NodeId;
 use ct_tui::{Theme, ThemeColor};
@@ -17,11 +18,9 @@ pub const CONFIG_VERSION: u32 = 1;
 /// Default global sampling interval in seconds (`2s`).
 pub const DEFAULT_INTERVAL_SECS: f64 = 2.0;
 
-/// Minimum allowed config sampling interval in seconds (`1s`).
-pub const MIN_INTERVAL_SECS: f64 = 1.0;
-
-/// Maximum allowed sampling interval in seconds (`24h`).
-pub const MAX_INTERVAL_SECS: f64 = 86_400.0;
+pub use ct_tui::config_ui::{
+    format_duration_secs, parse_duration_secs, MAX_INTERVAL_SECS, MIN_INTERVAL_SECS,
+};
 
 /// Default node color palette name.
 pub const DEFAULT_PALETTE: &str = "okabe-ito";
@@ -41,6 +40,19 @@ pub enum NodeTier {
     Tier1,
     /// Tier 2 `ct-agent` over persistent unix socket.
     Tier2,
+}
+
+impl NodeTier {
+    /// Returns the canonical TOML string representation (`"auto"`, `"0"`, `"1"`, or `"2"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tier0 => "0",
+            Self::Tier1 => "1",
+            Self::Tier2 => "2",
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for NodeTier {
@@ -391,6 +403,129 @@ impl Config {
 
         out
     }
+
+    /// Atomically saves this configuration to `path` using `toml_edit`.
+    ///
+    /// When `path` already exists, its TOML document is loaded first so unknown
+    /// keys and comments are preserved. Writes go to a temporary file in the same
+    /// parent directory, are flushed with `sync_all()`, and are atomically renamed
+    /// into place.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] if reading or parsing an existing file fails, if
+    /// parent directories or the temporary file cannot be created, or if writing,
+    /// syncing, or renaming fails.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        let mut doc = match fs::read_to_string(path) {
+            Ok(existing) => existing.parse::<toml_edit::DocumentMut>().map_err(|err| {
+                ConfigError::new(format!(
+                    "failed to parse existing config file '{}': {err}",
+                    path.display()
+                ))
+            })?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut fresh = toml_edit::DocumentMut::new();
+                fresh["version"] = toml_edit::value(i64::from(CONFIG_VERSION));
+                fresh
+            }
+            Err(err) => {
+                return Err(ConfigError::new(format!(
+                    "failed to read existing config file '{}': {err}",
+                    path.display()
+                )));
+            }
+        };
+
+        self.apply_to_document(&mut doc);
+        write_atomic(path, doc.to_string().as_bytes())
+    }
+
+    fn apply_to_document(&self, doc: &mut toml_edit::DocumentMut) {
+        doc["version"] = toml_edit::value(i64::from(self.version));
+        doc["interval"] = toml_edit::value(format_duration_secs(self.interval_secs));
+
+        match self
+            .theme
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(theme_name) => doc["theme"] = toml_edit::value(theme_name),
+            None => {
+                doc.remove("theme");
+            }
+        }
+
+        doc["palette"] = toml_edit::value(self.palette.as_str());
+
+        let mut existing_nodes: Vec<Option<toml_edit::Table>> = doc
+            .get("node")
+            .and_then(toml_edit::Item::as_array_of_tables)
+            .map(|aot| aot.iter().cloned().map(Some).collect())
+            .unwrap_or_default();
+
+        if self.nodes.is_empty() {
+            doc.remove("node");
+        } else {
+            let mut aot = toml_edit::ArrayOfTables::new();
+            for node in &self.nodes {
+                let mut table =
+                    take_matching_node_table(&mut existing_nodes, &node.host).unwrap_or_default();
+                table["name"] = toml_edit::value(node.name.as_str());
+                table["host"] = toml_edit::value(node.host.as_str());
+                table["enabled"] = toml_edit::value(node.enabled);
+                if let Some(interval) = node.interval_secs {
+                    table["interval"] = toml_edit::value(format_duration_secs(interval));
+                } else {
+                    table.remove("interval");
+                }
+                table["tier"] = toml_edit::value(node.tier.as_str());
+                if let Some(color) = node.color {
+                    table["color"] = toml_edit::value(color.to_string());
+                } else {
+                    table.remove("color");
+                }
+                aot.push(table);
+            }
+            doc["node"] = toml_edit::Item::ArrayOfTables(aot);
+        }
+
+        if self.themes.is_empty() {
+            doc.remove("themes");
+        } else {
+            if !doc.get("themes").is_some_and(toml_edit::Item::is_table) {
+                let mut tbl = toml_edit::Table::new();
+                tbl.set_implicit(true);
+                doc["themes"] = toml_edit::Item::Table(tbl);
+            }
+            if let Some(themes_tbl) = doc["themes"].as_table_mut() {
+                themes_tbl.set_implicit(true);
+                let active_names: HashSet<&str> =
+                    self.themes.iter().map(|t| t.name.as_str()).collect();
+                let stale_keys: Vec<String> = themes_tbl
+                    .iter()
+                    .map(|(k, _)| k.to_owned())
+                    .filter(|k| !active_names.contains(k.as_str()))
+                    .collect();
+                for key in stale_keys {
+                    themes_tbl.remove(&key);
+                }
+
+                for theme in &self.themes {
+                    if !themes_tbl
+                        .get(&theme.name)
+                        .is_some_and(toml_edit::Item::is_table)
+                    {
+                        themes_tbl[&theme.name] = toml_edit::Item::Table(toml_edit::Table::new());
+                    }
+                    if let Some(tbl) = themes_tbl[&theme.name].as_table_mut() {
+                        write_theme_table(tbl, theme);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Resolves the configuration file path from an optional `--config` flag or environment variables.
@@ -412,6 +547,148 @@ pub fn resolve_config_path_from(
         );
     }
     ConfigLocation::None
+}
+
+/// Returns the default configuration file path (`$XDG_CONFIG_HOME/clustertop/config.toml`
+/// or `~/.config/clustertop/config.toml`), or `None` if neither `XDG_CONFIG_HOME` nor
+/// `HOME` is set.
+#[must_use]
+pub fn default_config_path() -> Option<PathBuf> {
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    match resolve_config_path_from(None, xdg.as_deref(), home.as_deref()) {
+        ConfigLocation::Explicit(path) | ConfigLocation::Default(path) => Some(path),
+        ConfigLocation::None => None,
+    }
+}
+
+/// Resolves a writable configuration file path from `--config <PATH>` or the default
+/// XDG/home location.
+///
+/// # Errors
+///
+/// Returns a [`ConfigError`] if `explicit` is `None` and neither `XDG_CONFIG_HOME`
+/// nor `HOME` is set.
+pub fn resolve_writable_config_path(explicit: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    match resolve_config_path_from(explicit, xdg.as_deref(), home.as_deref()) {
+        ConfigLocation::Explicit(path) | ConfigLocation::Default(path) => Ok(path),
+        ConfigLocation::None => Err(ConfigError::new(
+            "cannot determine config path: neither XDG_CONFIG_HOME nor HOME is set",
+        )),
+    }
+}
+
+fn take_matching_node_table(
+    existing: &mut [Option<toml_edit::Table>],
+    host: &str,
+) -> Option<toml_edit::Table> {
+    for slot in existing {
+        let matches = slot
+            .as_ref()
+            .and_then(|tbl| tbl.get("host"))
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(|existing_host| existing_host.trim() == host);
+        if matches {
+            return slot.take();
+        }
+    }
+    None
+}
+
+fn write_theme_table(tbl: &mut toml_edit::Table, theme: &Theme) {
+    tbl["bg"] = toml_edit::value(theme.bg.to_string());
+    tbl["fg"] = toml_edit::value(theme.fg.to_string());
+    tbl["border"] = toml_edit::value(theme.border.to_string());
+    tbl["title"] = toml_edit::value(theme.title.to_string());
+    tbl["title_accent"] = toml_edit::value(theme.title_accent.to_string());
+    tbl["muted"] = toml_edit::value(theme.muted.to_string());
+    tbl["status_up"] = toml_edit::value(theme.status_up.to_string());
+    tbl["status_stale"] = toml_edit::value(theme.status_stale.to_string());
+    tbl["status_down"] = toml_edit::value(theme.status_down.to_string());
+    tbl["cpu_line"] = toml_edit::value(theme.cpu_line.to_string());
+    tbl["mem_bar"] = toml_edit::value(theme.mem_bar.to_string());
+    tbl["swap_bar"] = toml_edit::value(theme.swap_bar.to_string());
+    tbl["grad_low"] = toml_edit::value(theme.grad_low.to_string());
+    tbl["grad_mid"] = toml_edit::value(theme.grad_mid.to_string());
+    tbl["grad_high"] = toml_edit::value(theme.grad_high.to_string());
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    fs::create_dir_all(parent).map_err(|err| {
+        ConfigError::new(format!(
+            "failed to create config directory '{}': {err}",
+            parent.display()
+        ))
+    })?;
+
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut file = None;
+    for _ in 0..32 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".config.toml.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(ConfigError::new(format!(
+                    "failed to create temporary config file '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    let tmp_path = tmp_path.ok_or_else(|| {
+        ConfigError::new(format!(
+            "failed to allocate unique temporary config file in '{}'",
+            parent.display()
+        ))
+    })?;
+    let mut file = file.expect("temporary file handle present when tmp_path is Some");
+
+    let write_result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::new(format!(
+            "failed to write temporary config file '{}': {err}",
+            tmp_path.display()
+        )));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::new(format!(
+            "failed to replace config file '{}': {err}",
+            path.display()
+        )));
+    }
+
+    Ok(())
 }
 
 /// Loads configuration from `--config <PATH>` or the default XDG/home location.
@@ -453,51 +730,6 @@ pub fn load_config(explicit: Option<&Path>) -> Result<Config, ConfigError> {
             path.display()
         ))
     })
-}
-
-/// Parses a config duration string (`"2s"`, `"1500ms"`, `"2m"`, or `"5"`) into seconds,
-/// enforcing `1.0 <= secs <= 86_400.0`.
-///
-/// # Errors
-///
-/// Returns an error message if the duration syntax is invalid or out of bounds.
-pub fn parse_duration_secs(raw: &str) -> Result<f64, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("invalid duration '': expected e.g. '2s', '1500ms', '2m', or '2'".to_owned());
-    }
-
-    let (num_str, scale) = if let Some(prefix) = trimmed.strip_suffix("ms") {
-        (prefix.trim(), 0.001)
-    } else if let Some(prefix) = trimmed.strip_suffix('s') {
-        (prefix.trim(), 1.0)
-    } else if let Some(prefix) = trimmed.strip_suffix('m') {
-        (prefix.trim(), 60.0)
-    } else {
-        (trimmed, 1.0)
-    };
-
-    let value: f64 = num_str.parse().map_err(|_| {
-        format!("invalid duration '{raw}': expected a number with optional 'ms', 's', or 'm' unit")
-    })?;
-
-    if !value.is_finite() {
-        return Err(format!("invalid duration '{raw}': must be finite"));
-    }
-
-    let secs = value * scale;
-    if secs < MIN_INTERVAL_SECS {
-        return Err(format!(
-            "invalid duration '{raw}': must be >= {MIN_INTERVAL_SECS}s"
-        ));
-    }
-    if secs > MAX_INTERVAL_SECS {
-        return Err(format!(
-            "invalid duration '{raw}': must be <= {MAX_INTERVAL_SECS}s"
-        ));
-    }
-
-    Ok(secs)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -927,5 +1159,141 @@ theme = "nord"
         let resolved = cfg.resolve_theme(None).expect("resolves custom nord");
         assert_eq!(resolved.name, "nord");
         assert_eq!(resolved.bg, ThemeColor::new(0x10, 0x12, 0x18));
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "clustertop-config-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_round_trip_load_save_load_yields_identical_config() {
+        let dir = TempTestDir::new("roundtrip");
+        let path = dir.path().join("nested/clustertop/config.toml");
+
+        let original_toml = format!(
+            r##"
+version = 1
+interval = "3s"
+theme = "my-custom"
+palette = "okabe-ito"
+
+[[node]]
+name = "alpha"
+host = "node-a"
+enabled = true
+interval = "1500ms"
+tier = "0"
+color = "#E69F00"
+
+[[node]]
+host = "node-b"
+enabled = false
+tier = "2"
+
+[themes.my-custom]
+{SAMPLE_THEME_COLORS}
+"##
+        );
+
+        let loaded = Config::from_toml_str(&original_toml).expect("parse original");
+        loaded.save_to_path(&path).expect("save to new nested path");
+        assert!(path.exists());
+
+        let reloaded = load_config(Some(&path)).expect("reload saved config");
+        assert_eq!(loaded, reloaded);
+
+        // Save again and verify idempotency.
+        reloaded.save_to_path(&path).expect("re-save config");
+        let reloaded_twice = load_config(Some(&path)).expect("reload twice");
+        assert_eq!(loaded, reloaded_twice);
+    }
+
+    #[test]
+    fn save_over_existing_preserves_comments_and_unknown_keys() {
+        let dir = TempTestDir::new("preserve");
+        let path = dir.path().join("config.toml");
+
+        let initial = r#"# User header comment
+version = 1
+interval = "2s"
+palette = "okabe-ito"
+custom_top_level = "keep-me"
+
+[[node]]
+# Node comment
+name = "alpha"
+host = "node-a"
+enabled = true
+custom_node_note = "preserve-per-node"
+"#;
+        fs::write(&path, initial).expect("write initial config");
+
+        let mut cfg = load_config(Some(&path)).expect("load initial");
+        cfg.interval_secs = 5.0;
+        cfg.nodes[0].enabled = false;
+        cfg.nodes.push(NodeConfig {
+            name: "beta".to_owned(),
+            host: "node-b".to_owned(),
+            enabled: true,
+            interval_secs: Some(1.5),
+            tier: NodeTier::Tier1,
+            color: Some(ThemeColor::new(0x56, 0xB4, 0xE9)),
+        });
+
+        cfg.save_to_path(&path).expect("save updated config");
+
+        let saved_text = fs::read_to_string(&path).expect("read saved text");
+        assert!(saved_text.contains("# User header comment"));
+        assert!(saved_text.contains("custom_top_level = \"keep-me\""));
+        assert!(saved_text.contains("custom_node_note = \"preserve-per-node\""));
+        assert!(saved_text.contains("interval = \"5s\""));
+        assert!(saved_text.contains("interval = \"1500ms\""));
+
+        let reloaded = load_config(Some(&path)).expect("reload updated config");
+        assert_eq!(cfg, reloaded);
+    }
+
+    #[test]
+    fn save_to_invalid_target_returns_config_error() {
+        let dir = TempTestDir::new("invalid-target");
+        // Target path points to an existing directory, so rename/read must fail with ConfigError.
+        let subdir = dir.path().join("is_a_directory");
+        fs::create_dir_all(&subdir).expect("create subdir");
+
+        let cfg = Config::default();
+        let err = cfg
+            .save_to_path(&subdir)
+            .expect_err("saving onto a directory must fail");
+        assert_ne!(err.to_string(), "");
+
+        // Parent path is a regular file, so create_dir_all must fail with ConfigError.
+        let file_as_parent = dir.path().join("regular_file");
+        fs::write(&file_as_parent, "not a dir").expect("write regular file");
+        let nested_under_file = file_as_parent.join("config.toml");
+        let err = cfg
+            .save_to_path(&nested_under_file)
+            .expect_err("saving under a regular file must fail");
+        assert_ne!(err.to_string(), "");
     }
 }

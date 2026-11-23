@@ -286,3 +286,137 @@ async fn cgroup_scan_manager_spawns_only_while_visible() {
         .expect("cgroup scan manager did not exit cleanly")
         .expect("cgroup scan manager task panicked");
 }
+
+#[tokio::test]
+async fn session_manager_reconciles_add_remove_and_modified_specs() {
+    use clustertop::config::NodeTier;
+    use clustertop::session::{ManagedNodeSpec, SessionManager};
+
+    let (tx, _rx) = mpsc::channel(32);
+    let mut manager = SessionManager::new();
+
+    let spec_a = ManagedNodeSpec {
+        id: NodeId::new("node-a"),
+        host: "node-a".to_owned(),
+        interval_secs: 2.0,
+        tier: NodeTier::Auto,
+    };
+    let spec_b = ManagedNodeSpec {
+        id: NodeId::new("node-b"),
+        host: "node-b".to_owned(),
+        interval_secs: 2.0,
+        tier: NodeTier::Auto,
+    };
+
+    manager.reconcile(&[spec_a.clone(), spec_b.clone()], |_| LocalShTransport, &tx);
+    assert_eq!(manager.active_count(), 2);
+    assert!(manager.contains(&NodeId::new("node-a")));
+    assert!(manager.contains(&NodeId::new("node-b")));
+
+    // Update node-a interval and tier, remove node-b, add node-c.
+    let spec_a_updated = ManagedNodeSpec {
+        id: NodeId::new("node-a"),
+        host: "node-a".to_owned(),
+        interval_secs: 5.0,
+        tier: NodeTier::Tier0,
+    };
+    let spec_c = ManagedNodeSpec {
+        id: NodeId::new("node-c"),
+        host: "node-c".to_owned(),
+        interval_secs: 2.0,
+        tier: NodeTier::Auto,
+    };
+    manager.reconcile(&[spec_a_updated.clone(), spec_c], |_| LocalShTransport, &tx);
+    assert_eq!(manager.active_count(), 2);
+    assert!(!manager.contains(&NodeId::new("node-b")));
+    assert!(manager.contains(&NodeId::new("node-c")));
+    assert_eq!(
+        manager.spec_for(&NodeId::new("node-a")),
+        Some(&spec_a_updated)
+    );
+
+    manager.abort_all();
+    assert_eq!(manager.active_count(), 0);
+}
+
+#[tokio::test]
+async fn dynamic_proc_and_cgroup_scan_managers_track_node_list_updates() {
+    use clustertop::session::{
+        run_cgroup_scan_manager_dynamic, run_proc_scan_manager_dynamic, ScanTarget,
+    };
+    use tokio::sync::watch;
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let (vis_tx, vis_rx) = watch::channel(true);
+    let (targets_tx, targets_rx) = watch::channel(vec![ScanTarget {
+        id: NodeId::new("node-a"),
+        host: "localhost".to_owned(),
+        interval_secs: 0.5,
+    }]);
+
+    let proc_mgr = tokio::spawn(run_proc_scan_manager_dynamic(
+        targets_rx.clone(),
+        |_| LocalShTransport,
+        tx.clone(),
+        vis_rx.clone(),
+    ));
+    let cgroup_mgr = tokio::spawn(run_cgroup_scan_manager_dynamic(
+        targets_rx,
+        |_| LocalShTransport,
+        tx,
+        vis_rx,
+    ));
+
+    // Wait for initial node-a event.
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for initial node-a scan event")
+        .expect("channel closed");
+    match &ev {
+        NodeEvent::Processes { node, .. } | NodeEvent::Cgroups { node, .. } => {
+            assert_eq!(node, &NodeId::new("node-a"));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Dynamically switch target list to node-b.
+    targets_tx
+        .send(vec![ScanTarget {
+            id: NodeId::new("node-b"),
+            host: "localhost".to_owned(),
+            interval_secs: 0.5,
+        }])
+        .unwrap();
+
+    // Expect an event from node-b within 5s.
+    let mut saw_node_b = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                NodeEvent::Processes { node, .. } | NodeEvent::Cgroups { node, .. }
+                    if node == NodeId::new("node-b") =>
+                {
+                    saw_node_b = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_node_b,
+        "expected scan manager to emit events for newly added node-b"
+    );
+
+    drop(vis_tx);
+    drop(targets_tx);
+    tokio::time::timeout(Duration::from_secs(2), proc_mgr)
+        .await
+        .expect("proc scan manager did not exit cleanly")
+        .expect("proc scan manager panicked");
+    tokio::time::timeout(Duration::from_secs(2), cgroup_mgr)
+        .await
+        .expect("cgroup scan manager did not exit cleanly")
+        .expect("cgroup scan manager panicked");
+}

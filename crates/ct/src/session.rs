@@ -1,5 +1,6 @@
 //! Per-node probe session task, framing state machine, and reconnect backoff.
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ct_collect::{
@@ -13,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::config::NodeTier;
 use crate::runtime_names::RuntimeNameCache;
 use crate::transport::{ProbeExit, SpawnedProbe, Transport};
 
@@ -332,65 +334,225 @@ pub fn backoff_duration(attempt: u32, node: &NodeId, max_backoff_secs: u64) -> D
     Duration::from_millis(total_ms)
 }
 
-struct AbortOnDrop(Vec<JoinHandle<()>>);
+/// Target node specification for on-demand `proc` and `cgroup` scan managers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanTarget {
+    /// Display identifier for emitted events.
+    pub id: NodeId,
+    /// SSH destination or `localhost`.
+    pub host: String,
+    /// Sampling interval in seconds.
+    pub interval_secs: f64,
+}
 
-impl AbortOnDrop {
-    fn abort_all(&mut self) {
-        for task in self.0.drain(..) {
-            task.abort();
+/// Desired specification for a live [`run_node_session`] task.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManagedNodeSpec {
+    /// Display identifier used for events and UI tabs.
+    pub id: NodeId,
+    /// SSH destination or `localhost`.
+    pub host: String,
+    /// Sampling interval in seconds.
+    pub interval_secs: f64,
+    /// Preferred probe tier.
+    pub tier: NodeTier,
+}
+
+struct ActiveNodeSession {
+    spec: ManagedNodeSpec,
+    handle: JoinHandle<()>,
+}
+
+/// Reconciles live per-node [`run_node_session`] tasks against configuration changes.
+///
+/// Aborts removed, disabled, or modified (`host`, `interval_secs`, `tier`) sessions,
+/// spawns newly added/enabled/modified sessions, and leaves unchanged sessions running.
+#[derive(Default)]
+pub struct SessionManager {
+    active: HashMap<NodeId, ActiveNodeSession>,
+}
+
+impl SessionManager {
+    /// Creates an empty [`SessionManager`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reconciles running node sessions against `specs`.
+    pub fn reconcile<T, F>(
+        &mut self,
+        specs: &[ManagedNodeSpec],
+        transport_factory: F,
+        tx: &mpsc::Sender<NodeEvent>,
+    ) where
+        T: Transport + 'static,
+        F: Fn(&ManagedNodeSpec) -> T,
+    {
+        let mut seen = HashSet::with_capacity(specs.len());
+        let mut desired: Vec<ManagedNodeSpec> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if seen.insert(spec.id.clone()) {
+                desired.push(spec.clone());
+            }
+        }
+        let desired_map: HashMap<&NodeId, &ManagedNodeSpec> =
+            desired.iter().map(|s| (&s.id, s)).collect();
+
+        // Abort sessions that were removed, disabled, or had host/interval/tier changed.
+        let to_remove: Vec<NodeId> = self
+            .active
+            .iter()
+            .filter_map(|(id, current)| match desired_map.get(id) {
+                Some(next) if *next == &current.spec => None,
+                _ => Some(id.clone()),
+            })
+            .collect();
+        for id in to_remove {
+            if let Some(removed) = self.active.remove(&id) {
+                removed.handle.abort();
+            }
+        }
+
+        // Spawn newly added/enabled/changed sessions.
+        for spec in desired {
+            if self.active.contains_key(&spec.id) {
+                continue;
+            }
+            let node_id = spec.id.clone();
+            let transport = transport_factory(&spec);
+            let session_config = SessionConfig::new(spec.interval_secs);
+            let tx_clone = tx.clone();
+            let handle = tokio::spawn(async move {
+                run_node_session(node_id, transport, session_config, tx_clone).await;
+            });
+            self.active
+                .insert(spec.id.clone(), ActiveNodeSession { spec, handle });
+        }
+    }
+
+    /// Returns the number of currently active node session tasks.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Returns `true` if a session task is currently active for `id`.
+    #[must_use]
+    pub fn contains(&self, id: &NodeId) -> bool {
+        self.active.contains_key(id)
+    }
+
+    /// Returns the active [`ManagedNodeSpec`] for `id`, if any.
+    #[must_use]
+    pub fn spec_for(&self, id: &NodeId) -> Option<&ManagedNodeSpec> {
+        self.active.get(id).map(|s| &s.spec)
+    }
+
+    /// Aborts all active node session tasks.
+    pub fn abort_all(&mut self) {
+        for (_, session) in self.active.drain() {
+            session.handle.abort();
         }
     }
 }
 
-impl Drop for AbortOnDrop {
+impl Drop for SessionManager {
     fn drop(&mut self) {
         self.abort_all();
     }
 }
 
-fn dedup_nodes(nodes: Vec<NodeId>) -> Vec<NodeId> {
-    let mut dedup = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        if !dedup.contains(&n) {
-            dedup.push(n);
+struct ActiveScanTasks(HashMap<NodeId, (ScanTarget, JoinHandle<()>)>);
+
+impl ActiveScanTasks {
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    fn abort_all(&mut self) {
+        for (_, (_, task)) in self.0.drain() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ActiveScanTasks {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+fn dedup_scan_targets(targets: Vec<ScanTarget>) -> Vec<ScanTarget> {
+    let mut seen = HashSet::with_capacity(targets.len());
+    let mut dedup = Vec::with_capacity(targets.len());
+    for t in targets {
+        if seen.insert(t.id.clone()) {
+            dedup.push(t);
         }
     }
     dedup
 }
 
-async fn run_visibility_manager<T, F, S, Fut>(
-    nodes: Vec<NodeId>,
+async fn run_visibility_manager_dynamic<T, F, S, Fut>(
+    mut targets_rx: watch::Receiver<Vec<ScanTarget>>,
     transport_factory: F,
-    config: SessionConfig,
     tx: mpsc::Sender<NodeEvent>,
     mut visible_rx: watch::Receiver<bool>,
     spawn_session: S,
 ) where
     T: Transport + 'static,
-    F: Fn(&NodeId) -> T + Send + Sync,
+    F: Fn(&ScanTarget) -> T + Send + Sync,
     S: Fn(NodeId, T, SessionConfig, mpsc::Sender<NodeEvent>) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let dedup = dedup_nodes(nodes);
-    let mut active_tasks = AbortOnDrop(Vec::new());
+    let mut active_tasks = ActiveScanTasks::new();
 
     loop {
         let visible = *visible_rx.borrow_and_update();
-        if visible && active_tasks.0.is_empty() && !tx.is_closed() {
-            for node in &dedup {
-                let node_clone = node.clone();
-                let transport = transport_factory(&node_clone);
-                let tx_clone = tx.clone();
-                active_tasks.0.push(tokio::spawn(spawn_session(
-                    node_clone, transport, config, tx_clone,
-                )));
+        let targets = dedup_scan_targets(targets_rx.borrow_and_update().clone());
+
+        if !visible || tx.is_closed() {
+            if !active_tasks.0.is_empty() {
+                active_tasks.abort_all();
             }
-        } else if !visible && !active_tasks.0.is_empty() {
-            active_tasks.abort_all();
+        } else {
+            let desired_map: HashMap<&NodeId, &ScanTarget> =
+                targets.iter().map(|t| (&t.id, t)).collect();
+            let to_remove: Vec<NodeId> = active_tasks
+                .0
+                .iter()
+                .filter_map(|(id, (cur_target, _))| match desired_map.get(id) {
+                    Some(next) if *next == cur_target => None,
+                    _ => Some(id.clone()),
+                })
+                .collect();
+            for id in to_remove {
+                if let Some((_, handle)) = active_tasks.0.remove(&id) {
+                    handle.abort();
+                }
+            }
+            for target in targets {
+                if active_tasks.0.contains_key(&target.id) {
+                    continue;
+                }
+                let node_clone = target.id.clone();
+                let transport = transport_factory(&target);
+                let config = SessionConfig::new(target.interval_secs);
+                let tx_clone = tx.clone();
+                let handle = tokio::spawn(spawn_session(node_clone, transport, config, tx_clone));
+                active_tasks.0.insert(target.id.clone(), (target, handle));
+            }
         }
 
         tokio::select! {
             res = visible_rx.changed() => {
+                if res.is_err() {
+                    active_tasks.abort_all();
+                    break;
+                }
+            }
+            res = targets_rx.changed() => {
                 if res.is_err() {
                     active_tasks.abort_all();
                     break;
@@ -402,6 +564,46 @@ async fn run_visibility_manager<T, F, S, Fut>(
             }
         }
     }
+}
+
+/// Manages on-demand `PROC_PROBE_SCRIPT` sessions across a dynamically updated target list.
+pub async fn run_proc_scan_manager_dynamic<T, F>(
+    targets_rx: watch::Receiver<Vec<ScanTarget>>,
+    transport_factory: F,
+    tx: mpsc::Sender<NodeEvent>,
+    visible_rx: watch::Receiver<bool>,
+) where
+    T: Transport + 'static,
+    F: Fn(&ScanTarget) -> T + Send + Sync,
+{
+    run_visibility_manager_dynamic(
+        targets_rx,
+        transport_factory,
+        tx,
+        visible_rx,
+        run_node_proc_session,
+    )
+    .await;
+}
+
+/// Manages on-demand `CGROUP_PROBE_SCRIPT` sessions across a dynamically updated target list.
+pub async fn run_cgroup_scan_manager_dynamic<T, F>(
+    targets_rx: watch::Receiver<Vec<ScanTarget>>,
+    transport_factory: F,
+    tx: mpsc::Sender<NodeEvent>,
+    visible_rx: watch::Receiver<bool>,
+) where
+    T: Transport + 'static,
+    F: Fn(&ScanTarget) -> T + Send + Sync,
+{
+    run_visibility_manager_dynamic(
+        targets_rx,
+        transport_factory,
+        tx,
+        visible_rx,
+        run_node_cgroup_session,
+    )
+    .await;
 }
 
 /// Manages on-demand `PROC_PROBE_SCRIPT` sessions across deduplicated `nodes`.
@@ -419,13 +621,20 @@ pub async fn run_proc_scan_manager<T, F>(
     T: Transport + 'static,
     F: Fn(&NodeId) -> T + Send + Sync,
 {
-    run_visibility_manager(
-        nodes,
-        transport_factory,
-        config,
+    let targets: Vec<ScanTarget> = nodes
+        .into_iter()
+        .map(|id| ScanTarget {
+            host: id.as_str().to_owned(),
+            id,
+            interval_secs: config.interval_secs,
+        })
+        .collect();
+    let (_targets_tx, targets_rx) = watch::channel(targets);
+    run_proc_scan_manager_dynamic(
+        targets_rx,
+        move |target| transport_factory(&target.id),
         tx,
         visible_rx,
-        run_node_proc_session,
     )
     .await;
 }
@@ -445,13 +654,20 @@ pub async fn run_cgroup_scan_manager<T, F>(
     T: Transport + 'static,
     F: Fn(&NodeId) -> T + Send + Sync,
 {
-    run_visibility_manager(
-        nodes,
-        transport_factory,
-        config,
+    let targets: Vec<ScanTarget> = nodes
+        .into_iter()
+        .map(|id| ScanTarget {
+            host: id.as_str().to_owned(),
+            id,
+            interval_secs: config.interval_secs,
+        })
+        .collect();
+    let (_targets_tx, targets_rx) = watch::channel(targets);
+    run_cgroup_scan_manager_dynamic(
+        targets_rx,
+        move |target| transport_factory(&target.id),
         tx,
         visible_rx,
-        run_node_cgroup_session,
     )
     .await;
 }

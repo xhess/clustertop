@@ -8,14 +8,22 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use clustertop::config::{load_config, EffectiveNode, MAX_INTERVAL_SECS};
+use clustertop::config::{
+    load_config, resolve_writable_config_path, Config, EffectiveNode, NodeConfig, NodeTier,
+    MAX_INTERVAL_SECS,
+};
 use clustertop::headless::{all_succeeded, collect_once_with_intervals, OnceTarget};
 use clustertop::session::{
-    run_cgroup_scan_manager, run_node_session, run_proc_scan_manager, SessionConfig,
+    run_cgroup_scan_manager_dynamic, run_proc_scan_manager_dynamic, ManagedNodeSpec, ScanTarget,
+    SessionManager,
 };
+use clustertop::ssh_discovery::{default_ssh_dir, discover_ssh_suggestions};
 use clustertop::transport::{LocalShTransport, SpawnedProbe, SshTransport, Transport};
-use ct_proto::{NodeId, NodeState};
-use ct_tui::{run_tui, Theme, TuiState};
+use ct_proto::{NodeEvent, NodeId, NodeState};
+use ct_tui::{
+    run_tui, ConfigAction, ConfigFeedback, ConfigNodeEntry, ConfigSnapshot, ConfigTier,
+    ConfigUiState, SshSuggestionItem, Theme, ThemeColor, TuiState,
+};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Parser)]
@@ -144,7 +152,16 @@ async fn main() -> ExitCode {
     let effective_nodes = cfg.resolve_nodes(&cli.nodes, cli.interval);
 
     if !cli.once {
-        return run_tui_mode(effective_nodes, global_interval, theme, cfg.themes).await;
+        return run_tui_mode(
+            cfg,
+            cli.config,
+            !cli.nodes.is_empty(),
+            cli.interval,
+            cli.theme,
+            effective_nodes,
+            theme,
+        )
+        .await;
     }
 
     let host_map: HashMap<NodeId, String> = effective_nodes
@@ -206,85 +223,264 @@ async fn main() -> ExitCode {
     }
 }
 
+const fn to_config_tier(tier: NodeTier) -> ConfigTier {
+    match tier {
+        NodeTier::Auto => ConfigTier::Auto,
+        NodeTier::Tier0 => ConfigTier::Tier0,
+        NodeTier::Tier1 => ConfigTier::Tier1,
+        NodeTier::Tier2 => ConfigTier::Tier2,
+    }
+}
+
+const fn from_config_tier(tier: ConfigTier) -> NodeTier {
+    match tier {
+        ConfigTier::Auto => NodeTier::Auto,
+        ConfigTier::Tier0 => NodeTier::Tier0,
+        ConfigTier::Tier1 => NodeTier::Tier1,
+        ConfigTier::Tier2 => NodeTier::Tier2,
+    }
+}
+
+fn snapshot_to_managed_specs(snapshot: &ConfigSnapshot) -> Vec<ManagedNodeSpec> {
+    snapshot
+        .nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| ManagedNodeSpec {
+            id: NodeId::from(n.name.as_str()),
+            host: n.host.clone(),
+            interval_secs: n.interval_secs.unwrap_or(snapshot.interval_secs),
+            tier: from_config_tier(n.tier),
+        })
+        .collect()
+}
+
+fn snapshot_to_scan_targets(snapshot: &ConfigSnapshot) -> Vec<ScanTarget> {
+    snapshot
+        .nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| ScanTarget {
+            id: NodeId::from(n.name.as_str()),
+            host: n.host.clone(),
+            interval_secs: n.interval_secs.unwrap_or(snapshot.interval_secs),
+        })
+        .collect()
+}
+
+fn snapshot_to_config(snapshot: &ConfigSnapshot, custom_themes: Vec<Theme>) -> Config {
+    Config {
+        version: clustertop::config::CONFIG_VERSION,
+        interval_secs: snapshot.interval_secs,
+        theme: snapshot.theme.clone(),
+        palette: snapshot.palette.clone(),
+        nodes: snapshot
+            .nodes
+            .iter()
+            .map(|n| NodeConfig {
+                name: n.name.clone(),
+                host: n.host.clone(),
+                enabled: n.enabled,
+                interval_secs: n.interval_secs,
+                tier: from_config_tier(n.tier),
+                color: n.color,
+            })
+            .collect(),
+        themes: custom_themes,
+    }
+}
+
+fn build_initial_config_ui(
+    cfg: &Config,
+    cli_nodes_override: bool,
+    cli_interval: Option<f64>,
+    cli_theme: Option<&str>,
+    nodes: &[EffectiveNode],
+) -> ConfigUiState {
+    let initial_snapshot_nodes: Vec<ConfigNodeEntry> = if cli_nodes_override {
+        nodes
+            .iter()
+            .map(|n| ConfigNodeEntry {
+                name: n.id.as_str().to_owned(),
+                host: n.host.clone(),
+                enabled: true,
+                interval_secs: None,
+                tier: to_config_tier(n.tier),
+                color: n.color,
+            })
+            .collect()
+    } else {
+        cfg.nodes
+            .iter()
+            .map(|n| ConfigNodeEntry {
+                name: n.name.clone(),
+                host: n.host.clone(),
+                enabled: n.enabled,
+                interval_secs: n.interval_secs,
+                tier: to_config_tier(n.tier),
+                color: n.color,
+            })
+            .collect()
+    };
+
+    let initial_snapshot = ConfigSnapshot {
+        interval_secs: cli_interval.unwrap_or(cfg.interval_secs),
+        theme: cli_theme.map(str::to_owned).or_else(|| cfg.theme.clone()),
+        palette: cfg.palette.clone(),
+        nodes: initial_snapshot_nodes,
+    };
+
+    let discovery = default_ssh_dir()
+        .map(|dir| discover_ssh_suggestions(&dir, &[]))
+        .unwrap_or_default();
+    let suggestions: Vec<SshSuggestionItem> = discovery
+        .suggestions
+        .into_iter()
+        .map(|s| SshSuggestionItem {
+            host: s.host,
+            source_label: s.detail,
+        })
+        .collect();
+    ConfigUiState::new(initial_snapshot, suggestions, discovery.hashed_count)
+}
+
+async fn run_config_manager(
+    mut session_manager: SessionManager,
+    mut config_action_rx: mpsc::UnboundedReceiver<ConfigAction>,
+    tx: mpsc::Sender<NodeEvent>,
+    scan_targets_tx: watch::Sender<Vec<ScanTarget>>,
+    config_feedback_tx: watch::Sender<Option<ConfigFeedback>>,
+    explicit_config: Option<PathBuf>,
+    saved_themes: Vec<Theme>,
+) {
+    while let Some(action) = config_action_rx.recv().await {
+        match action {
+            ConfigAction::Apply(snapshot) => {
+                let specs = snapshot_to_managed_specs(&snapshot);
+                session_manager.reconcile(&specs, |spec| NodeTransport::for_host(&spec.host), &tx);
+                let targets = snapshot_to_scan_targets(&snapshot);
+                let _ = scan_targets_tx.send(targets);
+            }
+            ConfigAction::Save(snapshot) => {
+                let updated_cfg = snapshot_to_config(&snapshot, saved_themes.clone());
+                let feedback = match resolve_writable_config_path(explicit_config.as_deref())
+                    .and_then(|path| updated_cfg.save_to_path(&path).map(|()| path))
+                {
+                    Ok(path) => ConfigFeedback {
+                        message: format!("Saved to {}", path.display()),
+                        is_error: false,
+                    },
+                    Err(err) => ConfigFeedback {
+                        message: format!("Save failed: {err}"),
+                        is_error: true,
+                    },
+                };
+                let _ = config_feedback_tx.send(Some(feedback));
+            }
+        }
+    }
+}
+
 async fn run_tui_mode(
+    cfg: Config,
+    explicit_config: Option<PathBuf>,
+    cli_nodes_override: bool,
+    cli_interval: Option<f64>,
+    cli_theme: Option<String>,
     nodes: Vec<EffectiveNode>,
-    global_interval_secs: f64,
     theme: Theme,
-    custom_themes: Vec<Theme>,
 ) -> ExitCode {
     let tui_nodes: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
-    let host_map: HashMap<NodeId, String> = nodes
+    let node_colors: HashMap<NodeId, ThemeColor> = nodes
         .iter()
-        .map(|n| (n.id.clone(), n.host.clone()))
+        .filter_map(|n| n.color.map(|c| (n.id.clone(), c)))
         .collect();
+    let config_ui = build_initial_config_ui(
+        &cfg,
+        cli_nodes_override,
+        cli_interval,
+        cli_theme.as_deref(),
+        &nodes,
+    );
 
-    let (tx, rx) = mpsc::channel(64 * tui_nodes.len().max(1));
-    let mut session_tasks = Vec::with_capacity(nodes.len());
-    for node in &nodes {
-        let node_id = node.id.clone();
-        let host = node.host.clone();
-        let session_config = SessionConfig::new(node.interval_secs);
-        let tx_clone = tx.clone();
-        session_tasks.push(tokio::spawn(async move {
-            run_node_session(
-                node_id,
-                NodeTransport::for_host(&host),
-                session_config,
-                tx_clone,
-            )
-            .await;
-        }));
-    }
+    let (tx, rx) = mpsc::channel::<NodeEvent>(64 * tui_nodes.len().max(1));
+    let initial_specs: Vec<ManagedNodeSpec> = nodes
+        .iter()
+        .map(|n| ManagedNodeSpec {
+            id: n.id.clone(),
+            host: n.host.clone(),
+            interval_secs: n.interval_secs,
+            tier: n.tier,
+        })
+        .collect();
+    let mut session_manager = SessionManager::new();
+    session_manager.reconcile(
+        &initial_specs,
+        |spec| NodeTransport::for_host(&spec.host),
+        &tx,
+    );
+
+    let initial_scan_targets: Vec<ScanTarget> = nodes
+        .iter()
+        .map(|n| ScanTarget {
+            id: n.id.clone(),
+            host: n.host.clone(),
+            interval_secs: n.interval_secs,
+        })
+        .collect();
+    let (scan_targets_tx, scan_targets_rx) = watch::channel(initial_scan_targets);
+
     let (proc_visible_tx, proc_visible_rx) = watch::channel(false);
     let proc_tx = tx.clone();
-    let proc_nodes = tui_nodes.clone();
-    let proc_config = SessionConfig::new(global_interval_secs);
-    let proc_host_map = host_map.clone();
+    let proc_targets_rx = scan_targets_rx.clone();
     let proc_manager_task = tokio::spawn(async move {
-        run_proc_scan_manager(
-            proc_nodes,
-            move |id| {
-                proc_host_map.get(id).map_or_else(
-                    || NodeTransport::for_host(id.as_str()),
-                    |host| NodeTransport::for_host(host),
-                )
-            },
-            proc_config,
+        run_proc_scan_manager_dynamic(
+            proc_targets_rx,
+            |target| NodeTransport::for_host(&target.host),
             proc_tx,
             proc_visible_rx,
         )
         .await;
     });
+
     let (cgroup_visible_tx, cgroup_visible_rx) = watch::channel(false);
     let cgroup_tx = tx.clone();
-    let cgroup_nodes = tui_nodes.clone();
-    let cgroup_config = SessionConfig::new(global_interval_secs);
     let cgroup_manager_task = tokio::spawn(async move {
-        run_cgroup_scan_manager(
-            cgroup_nodes,
-            move |id| {
-                host_map.get(id).map_or_else(
-                    || NodeTransport::for_host(id.as_str()),
-                    |host| NodeTransport::for_host(host),
-                )
-            },
-            cgroup_config,
+        run_cgroup_scan_manager_dynamic(
+            scan_targets_rx,
+            |target| NodeTransport::for_host(&target.host),
             cgroup_tx,
             cgroup_visible_rx,
         )
         .await;
     });
-    drop(tx);
 
-    let mut tui_state = TuiState::new(tui_nodes, theme).with_custom_themes(custom_themes);
+    let (config_action_tx, config_action_rx) = mpsc::unbounded_channel::<ConfigAction>();
+    let (config_feedback_tx, config_feedback_rx) = watch::channel::<Option<ConfigFeedback>>(None);
+    let custom_themes = cfg.themes;
+    let config_manager_task = tokio::spawn(run_config_manager(
+        session_manager,
+        config_action_rx,
+        tx,
+        scan_targets_tx,
+        config_feedback_tx,
+        explicit_config,
+        custom_themes.clone(),
+    ));
+
+    let mut tui_state = TuiState::new(tui_nodes, theme)
+        .with_custom_themes(custom_themes)
+        .with_node_colors(node_colors)
+        .with_config_ui(config_ui);
     tui_state.set_proc_visible_tx(proc_visible_tx);
     tui_state.set_cgroup_visible_tx(cgroup_visible_tx);
+    tui_state.set_config_action_tx(config_action_tx);
+    tui_state.set_config_feedback_rx(config_feedback_rx);
+
     let res = run_tui(&mut tui_state, rx).await;
+    config_manager_task.abort();
     cgroup_manager_task.abort();
     proc_manager_task.abort();
-    for task in session_tasks {
-        task.abort();
-    }
 
     match res {
         Ok(()) => ExitCode::SUCCESS,

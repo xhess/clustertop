@@ -13,12 +13,18 @@ use crossterm::terminal::{
 };
 use ct_proto::{CgroupId, CgroupSample, NodeEvent, NodeId, NodeSample, NodeState, ProcessSample};
 use ratatui::backend::CrosstermBackend;
+use ratatui::style::Color;
 use ratatui::Terminal;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, MissedTickBehavior};
 
+use crate::config_ui::{
+    parse_duration_secs, AddNodeModalState, ConfigAction, ConfigFeedback, ConfigModal,
+    ConfigNodeEntry, ConfigSnapshot, ConfigTier, ConfigUiState, EditGlobalField,
+    EditGlobalFormState, EditNodeField, EditNodeFormState,
+};
 use crate::cpu_chart::estimate_chart_width;
-use crate::theme::{supports_truecolor, Theme};
+use crate::theme::{okabe_ito_color, supports_truecolor, Theme, ThemeColor};
 use crate::view::render;
 
 /// Default number of samples retained per node in the ring buffer.
@@ -255,6 +261,10 @@ pub struct TuiState {
     pub node_order: Vec<NodeId>,
     /// Per-node view state keyed by [`NodeId`].
     pub nodes: HashMap<NodeId, NodeView>,
+    /// Last applied SSH host/target per [`NodeId`] to detect host edits.
+    node_hosts: HashMap<NodeId, String>,
+    /// Optional per-node `#rrggbb` color overrides keyed by [`NodeId`].
+    pub node_colors: HashMap<NodeId, ThemeColor>,
     /// Active CPU chart display mode.
     pub cpu_mode: CpuViewMode,
     /// Maximum number of samples stored in each node's ring buffer (`chart_width * 2`).
@@ -301,6 +311,12 @@ pub struct TuiState {
     proc_visible_tx: Option<watch::Sender<bool>>,
     /// Optional watch channel notifying the on-demand cgroup scan manager.
     cgroup_visible_tx: Option<watch::Sender<bool>>,
+    /// State for the Config tab (node list, suggestions, modals, status).
+    pub config_ui: ConfigUiState,
+    /// Optional channel emitting live `Apply` / `Save` config actions.
+    config_action_tx: Option<mpsc::UnboundedSender<ConfigAction>>,
+    /// Optional watch channel receiving `Save` status feedback.
+    config_feedback_rx: Option<watch::Receiver<Option<ConfigFeedback>>>,
     /// Set to `true` when the user requests exit (`q` or `Ctrl-C`).
     pub should_quit: bool,
 }
@@ -324,9 +340,36 @@ impl TuiState {
         {
             themes.push(theme.clone());
         }
+        let mut node_hosts = HashMap::new();
+        for id in &node_order {
+            node_hosts.insert(id.clone(), id.as_str().to_owned());
+        }
+        let initial_nodes: Vec<ConfigNodeEntry> = node_order
+            .iter()
+            .map(|id| ConfigNodeEntry {
+                name: id.as_str().to_owned(),
+                host: id.as_str().to_owned(),
+                enabled: true,
+                interval_secs: None,
+                tier: ConfigTier::Auto,
+                color: None,
+            })
+            .collect();
+        let config_ui = ConfigUiState::new(
+            ConfigSnapshot {
+                interval_secs: 2.0,
+                theme: Some(theme.name.clone()),
+                palette: "okabe-ito".to_owned(),
+                nodes: initial_nodes,
+            },
+            Vec::new(),
+            0,
+        );
         Self {
             node_order,
             nodes: node_map,
+            node_hosts,
+            node_colors: HashMap::new(),
             cpu_mode: CpuViewMode::default(),
             history_cap: DEFAULT_HISTORY_CAP,
             theme,
@@ -350,8 +393,71 @@ impl TuiState {
             cgroup_selected: 0,
             proc_visible_tx: None,
             cgroup_visible_tx: None,
+            config_ui,
+            config_action_tx: None,
+            config_feedback_rx: None,
             should_quit: false,
         }
+    }
+
+    /// Sets per-node [`ThemeColor`] overrides (builder style).
+    #[must_use]
+    pub fn with_node_colors(mut self, colors: HashMap<NodeId, ThemeColor>) -> Self {
+        self.set_node_colors(colors);
+        self
+    }
+
+    /// Replaces per-node [`ThemeColor`] overrides.
+    pub fn set_node_colors(&mut self, colors: HashMap<NodeId, ThemeColor>) {
+        self.node_colors = colors;
+    }
+
+    /// Sets initial [`ConfigUiState`] for the Config tab (builder style).
+    #[must_use]
+    pub fn with_config_ui(mut self, config_ui: ConfigUiState) -> Self {
+        self.node_hosts = config_ui
+            .snapshot
+            .nodes
+            .iter()
+            .filter(|n| n.enabled)
+            .map(|n| (NodeId::from(n.name.as_str()), n.host.clone()))
+            .collect();
+        self.config_ui = config_ui;
+        self
+    }
+
+    /// Attaches an unbounded channel receiving [`ConfigAction`] events from the Config tab.
+    pub fn set_config_action_tx(&mut self, tx: mpsc::UnboundedSender<ConfigAction>) {
+        self.config_action_tx = Some(tx);
+    }
+
+    /// Attaches a watch receiver delivering save/error feedback to the Config tab.
+    pub fn set_config_feedback_rx(&mut self, rx: watch::Receiver<Option<ConfigFeedback>>) {
+        self.config_feedback_rx = Some(rx);
+    }
+
+    /// Returns the terminal [`Color`] for `node` at `idx` in `node_order`,
+    /// using the configured per-node [`ThemeColor`] override if set or falling
+    /// back to [`okabe_ito_color`].
+    #[must_use]
+    pub fn node_color(&self, node: &NodeId, idx: usize) -> Color {
+        self.node_colors.get(node).copied().map_or_else(
+            || okabe_ito_color(idx, self.truecolor),
+            |c| c.to_terminal_color(self.truecolor),
+        )
+    }
+
+    /// Returns the terminal [`Color`] for the node at `idx` in `node_order`,
+    /// falling back to [`okabe_ito_color`].
+    #[must_use]
+    pub fn node_color_by_index(&self, idx: usize) -> Color {
+        self.node_order
+            .get(idx)
+            .and_then(|id| self.node_colors.get(id).copied())
+            .map_or_else(
+                || okabe_ito_color(idx, self.truecolor),
+                |c| c.to_terminal_color(self.truecolor),
+            )
     }
 
     /// Attaches a `watch::Sender<bool>` notified whenever `show_processes` changes.
@@ -424,10 +530,22 @@ impl TuiState {
         self.active_tab == self.containers_tab_index()
     }
 
-    /// Total number of tabs (`All` + one tab per node + `Containers`).
+    /// Tab index of the `Config` tab (`node_order.len() + 2`).
+    #[must_use]
+    pub fn config_tab_index(&self) -> usize {
+        2 + self.node_order.len()
+    }
+
+    /// Returns `true` when the `Config` tab is currently active.
+    #[must_use]
+    pub fn is_config_tab(&self) -> bool {
+        self.active_tab == self.config_tab_index()
+    }
+
+    /// Total number of tabs (`All` + one tab per node + `Containers` + `Config`).
     #[must_use]
     pub fn tab_count(&self) -> usize {
-        2 + self.node_order.len()
+        3 + self.node_order.len()
     }
 
     /// Returns the active node and its [`NodeView`] when a per-node tab (`1..=node_order.len()`) is selected.
@@ -635,6 +753,16 @@ impl TuiState {
             self.should_quit = true;
             return;
         }
+        if self.show_help {
+            if !has_ctrl_or_alt {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('?' | 'h' | 'H') => self.show_help = false,
+                    KeyCode::Char('q' | 'Q') => self.should_quit = true,
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.proc_filter_active {
             Self::handle_filter_key(
                 key.code,
@@ -658,11 +786,31 @@ impl TuiState {
         if !has_ctrl_or_alt && self.is_containers_tab() && self.handle_containers_key(key.code) {
             return;
         }
+        if self.is_config_tab() {
+            if self.handle_config_key(key.code, has_ctrl_or_alt) {
+                return;
+            }
+            if !has_ctrl_or_alt {
+                match key.code {
+                    KeyCode::Char('q' | 'Q') => self.should_quit = true,
+                    KeyCode::Esc if self.proc_cgroup_filter.is_some() => {
+                        self.proc_cgroup_filter = None;
+                    }
+                    KeyCode::Char('?' | 'h' | 'H') => self.toggle_help(),
+                    KeyCode::Char('T') => self.toggle_proc_tree(),
+                    KeyCode::Tab | KeyCode::Right => self.next_tab(),
+                    KeyCode::BackTab | KeyCode::Left => self.prev_tab(),
+                    KeyCode::Char(d @ '1'..='9') => {
+                        let idx = (d as usize) - ('1' as usize);
+                        self.select_tab(idx);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         match key.code {
             KeyCode::Char('q' | 'Q') if !has_ctrl_or_alt => self.should_quit = true,
-            KeyCode::Esc if !has_ctrl_or_alt && self.show_help => {
-                self.show_help = false;
-            }
             KeyCode::Esc if !has_ctrl_or_alt && self.proc_cgroup_filter.is_some() => {
                 self.proc_cgroup_filter = None;
             }
@@ -748,6 +896,437 @@ impl TuiState {
             }
             KeyCode::Enter => self.drill_down_selected_cgroup(),
             _ => return false,
+        }
+        true
+    }
+
+    fn apply_config_snapshot(&mut self) {
+        let was_config = self.is_config_tab();
+        let mut new_order = Vec::new();
+        let mut new_colors = HashMap::new();
+        let mut new_hosts = HashMap::new();
+        let mut seen = HashSet::new();
+
+        for entry in &self.config_ui.snapshot.nodes {
+            if !entry.enabled {
+                continue;
+            }
+            let id = NodeId::from(entry.name.as_str());
+            if seen.insert(id.clone()) {
+                new_order.push(id.clone());
+                new_hosts.insert(id.clone(), entry.host.clone());
+                if let Some(color) = entry.color {
+                    new_colors.insert(id, color);
+                }
+            }
+        }
+
+        let mut new_nodes = HashMap::with_capacity(new_order.len());
+        for id in &new_order {
+            let same_host = self.node_hosts.get(id) == new_hosts.get(id);
+            let existing = if same_host {
+                self.nodes.remove(id)
+            } else {
+                None
+            };
+            new_nodes.insert(
+                id.clone(),
+                existing.unwrap_or_else(|| NodeView::with_capacity(self.history_cap)),
+            );
+        }
+
+        self.node_order = new_order;
+        self.nodes = new_nodes;
+        self.node_hosts = new_hosts;
+        self.node_colors = new_colors;
+        if self
+            .proc_cgroup_filter
+            .as_ref()
+            .is_some_and(|(filter_node, _)| !self.node_order.contains(filter_node))
+        {
+            self.proc_cgroup_filter = None;
+        }
+
+        if let Some(theme_name) = self.config_ui.snapshot.theme.as_deref() {
+            if let Some(found) = self
+                .themes
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(theme_name))
+                .cloned()
+            {
+                self.theme = found;
+            }
+        } else if let Some(default_theme) = self
+            .themes
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case("btop-default"))
+            .cloned()
+        {
+            self.theme = default_theme;
+        }
+
+        if was_config {
+            self.active_tab = self.config_tab_index();
+        } else if self.active_tab >= self.tab_count() {
+            self.active_tab = 0;
+        }
+        self.config_ui.clamp_selected();
+
+        if let Some(tx) = &self.config_action_tx {
+            let _ = tx.send(ConfigAction::Apply(self.config_ui.snapshot.clone()));
+        }
+    }
+
+    fn emit_config_save(&mut self) {
+        if let Some(tx) = &self.config_action_tx {
+            self.config_ui.status_message = Some(("Saving config...".to_owned(), false));
+            let _ = tx.send(ConfigAction::Save(self.config_ui.snapshot.clone()));
+        } else {
+            self.config_ui.status_message =
+                Some(("Config save channel not attached".to_owned(), true));
+        }
+    }
+
+    fn handle_config_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
+        if !matches!(self.config_ui.modal, ConfigModal::None) {
+            return self.handle_config_modal_key(code, has_ctrl_or_alt);
+        }
+        if has_ctrl_or_alt {
+            return false;
+        }
+        let len = self.config_ui.snapshot.nodes.len();
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.config_ui.selected = self.config_ui.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if len > 0 {
+                    self.config_ui.selected = (self.config_ui.selected + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(node) = self
+                    .config_ui
+                    .snapshot
+                    .nodes
+                    .get_mut(self.config_ui.selected)
+                {
+                    node.enabled = !node.enabled;
+                    self.apply_config_snapshot();
+                }
+            }
+            KeyCode::Char('J') => {
+                let idx = self.config_ui.selected;
+                if idx + 1 < len {
+                    self.config_ui.snapshot.nodes.swap(idx, idx + 1);
+                    self.config_ui.selected = idx + 1;
+                    self.apply_config_snapshot();
+                }
+            }
+            KeyCode::Char('K') => {
+                let idx = self.config_ui.selected;
+                if idx > 0 && idx < len {
+                    self.config_ui.snapshot.nodes.swap(idx, idx - 1);
+                    self.config_ui.selected = idx - 1;
+                    self.apply_config_snapshot();
+                }
+            }
+            KeyCode::Char('a' | 'A') => {
+                self.config_ui.modal = ConfigModal::AddNode(AddNodeModalState::default());
+            }
+            KeyCode::Char('e' | 'E') | KeyCode::Enter => {
+                if let Some(entry) = self.config_ui.snapshot.nodes.get(self.config_ui.selected) {
+                    self.config_ui.modal = ConfigModal::EditNode(EditNodeFormState::from_entry(
+                        self.config_ui.selected,
+                        entry,
+                    ));
+                }
+            }
+            KeyCode::Char('g' | 'G') => {
+                self.config_ui.modal = ConfigModal::EditGlobal(EditGlobalFormState::from_snapshot(
+                    &self.config_ui.snapshot,
+                    &self.themes,
+                ));
+            }
+            KeyCode::Char('d' | 'D') => {
+                if let Some(entry) = self.config_ui.snapshot.nodes.get(self.config_ui.selected) {
+                    self.config_ui.modal = ConfigModal::ConfirmDelete {
+                        index: self.config_ui.selected,
+                        name: entry.name.clone(),
+                        host: entry.host.clone(),
+                    };
+                }
+            }
+            KeyCode::Char('s' | 'S') => {
+                self.emit_config_save();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle_config_modal_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
+        match &mut self.config_ui.modal {
+            ConfigModal::None => false,
+            ConfigModal::AddNode(_) => self.handle_add_node_modal_key(code, has_ctrl_or_alt),
+            ConfigModal::EditNode(_) => self.handle_edit_node_modal_key(code, has_ctrl_or_alt),
+            ConfigModal::EditGlobal(_) => self.handle_edit_global_modal_key(code, has_ctrl_or_alt),
+            ConfigModal::ConfirmDelete { .. } => {
+                self.handle_confirm_delete_key(code, has_ctrl_or_alt)
+            }
+        }
+    }
+
+    fn handle_add_node_modal_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
+        let ConfigModal::AddNode(mut modal) = std::mem::take(&mut self.config_ui.modal) else {
+            return true;
+        };
+        let filtered_hosts: Vec<String> = self
+            .config_ui
+            .filtered_suggestions(&modal.filter)
+            .into_iter()
+            .map(|s| s.host.clone())
+            .collect();
+        // Total rows = filtered suggestions + 1 custom row at the end.
+        let total_rows = filtered_hosts.len() + 1;
+        modal.selected = modal.selected.min(total_rows.saturating_sub(1));
+
+        match code {
+            KeyCode::Esc => {
+                self.config_ui.modal = ConfigModal::None;
+            }
+            KeyCode::Up => {
+                modal.selected = modal.selected.saturating_sub(1);
+                modal.error = None;
+                self.config_ui.modal = ConfigModal::AddNode(modal);
+            }
+            KeyCode::Down => {
+                if modal.selected + 1 < total_rows {
+                    modal.selected += 1;
+                }
+                modal.error = None;
+                self.config_ui.modal = ConfigModal::AddNode(modal);
+            }
+            KeyCode::Tab => {
+                self.config_ui.modal =
+                    ConfigModal::EditNode(EditNodeFormState::new_custom(&modal.filter));
+            }
+            KeyCode::Backspace if !has_ctrl_or_alt => {
+                modal.filter.pop();
+                modal.selected = 0;
+                modal.error = None;
+                self.config_ui.modal = ConfigModal::AddNode(modal);
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt => {
+                modal.filter.push(c);
+                modal.selected = 0;
+                modal.error = None;
+                self.config_ui.modal = ConfigModal::AddNode(modal);
+            }
+            KeyCode::Enter => {
+                if let Some(host) = filtered_hosts.get(modal.selected) {
+                    if self
+                        .config_ui
+                        .snapshot
+                        .nodes
+                        .iter()
+                        .any(|n| n.name == *host)
+                    {
+                        modal.error = Some(format!("Node name '{host}' already exists"));
+                        self.config_ui.modal = ConfigModal::AddNode(modal);
+                    } else {
+                        self.config_ui.snapshot.nodes.push(ConfigNodeEntry {
+                            name: host.clone(),
+                            host: host.clone(),
+                            enabled: true,
+                            interval_secs: None,
+                            tier: ConfigTier::Auto,
+                            color: None,
+                        });
+                        self.config_ui.selected = self.config_ui.snapshot.nodes.len() - 1;
+                        self.config_ui.modal = ConfigModal::None;
+                        self.apply_config_snapshot();
+                    }
+                } else {
+                    self.config_ui.modal =
+                        ConfigModal::EditNode(EditNodeFormState::new_custom(&modal.filter));
+                }
+            }
+            _ => {
+                self.config_ui.modal = ConfigModal::AddNode(modal);
+            }
+        }
+        true
+    }
+
+    fn handle_edit_node_modal_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
+        let ConfigModal::EditNode(mut form) = std::mem::take(&mut self.config_ui.modal) else {
+            return true;
+        };
+        match code {
+            KeyCode::Esc => {
+                self.config_ui.modal = ConfigModal::None;
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                form.field = form.field.prev();
+                self.config_ui.modal = ConfigModal::EditNode(form);
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                form.field = form.field.next();
+                self.config_ui.modal = ConfigModal::EditNode(form);
+            }
+            KeyCode::Left if !has_ctrl_or_alt => {
+                match form.field {
+                    EditNodeField::Tier => form.tier = form.tier.cycle_prev(),
+                    EditNodeField::Enabled => form.enabled = !form.enabled,
+                    _ => {}
+                }
+                self.config_ui.modal = ConfigModal::EditNode(form);
+            }
+            KeyCode::Right if !has_ctrl_or_alt => {
+                match form.field {
+                    EditNodeField::Tier => form.tier = form.tier.cycle(),
+                    EditNodeField::Enabled => form.enabled = !form.enabled,
+                    _ => {}
+                }
+                self.config_ui.modal = ConfigModal::EditNode(form);
+            }
+            KeyCode::Char(' ') if !has_ctrl_or_alt && !form.field.is_text() => {
+                match form.field {
+                    EditNodeField::Tier => form.tier = form.tier.cycle(),
+                    EditNodeField::Enabled => form.enabled = !form.enabled,
+                    _ => {}
+                }
+                self.config_ui.modal = ConfigModal::EditNode(form);
+            }
+            KeyCode::Backspace if !has_ctrl_or_alt => {
+                if let Some(buf) = form.active_text_mut() {
+                    buf.pop();
+                    form.error = None;
+                }
+                self.config_ui.modal = ConfigModal::EditNode(form);
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt && form.field.is_text() => {
+                if let Some(buf) = form.active_text_mut() {
+                    buf.push(c);
+                    form.error = None;
+                }
+                self.config_ui.modal = ConfigModal::EditNode(form);
+            }
+            KeyCode::Enter => match form.validate() {
+                Ok(entry) => {
+                    let duplicate = self
+                        .config_ui
+                        .snapshot
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .any(|(i, n)| Some(i) != form.edit_index && n.name == entry.name);
+                    if duplicate {
+                        form.error = Some(format!("Node name '{}' already exists", entry.name));
+                        self.config_ui.modal = ConfigModal::EditNode(form);
+                        return true;
+                    }
+                    if let Some(idx) = form.edit_index {
+                        if let Some(slot) = self.config_ui.snapshot.nodes.get_mut(idx) {
+                            *slot = entry;
+                        }
+                    } else {
+                        self.config_ui.snapshot.nodes.push(entry);
+                        self.config_ui.selected = self.config_ui.snapshot.nodes.len() - 1;
+                    }
+                    self.config_ui.modal = ConfigModal::None;
+                    self.apply_config_snapshot();
+                }
+                Err(err) => {
+                    form.error = Some(err);
+                    self.config_ui.modal = ConfigModal::EditNode(form);
+                }
+            },
+            _ => {
+                self.config_ui.modal = ConfigModal::EditNode(form);
+            }
+        }
+        true
+    }
+
+    fn handle_edit_global_modal_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
+        let ConfigModal::EditGlobal(mut form) = std::mem::take(&mut self.config_ui.modal) else {
+            return true;
+        };
+        let total_themes = 1 + self.themes.len();
+        match code {
+            KeyCode::Esc => {
+                self.config_ui.modal = ConfigModal::None;
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
+                form.field = form.field.toggle();
+                self.config_ui.modal = ConfigModal::EditGlobal(form);
+            }
+            KeyCode::Left if !has_ctrl_or_alt && form.field == EditGlobalField::Theme => {
+                form.theme_idx = (form.theme_idx + total_themes - 1) % total_themes;
+                self.config_ui.modal = ConfigModal::EditGlobal(form);
+            }
+            KeyCode::Right | KeyCode::Char(' ')
+                if !has_ctrl_or_alt && form.field == EditGlobalField::Theme =>
+            {
+                form.theme_idx = (form.theme_idx + 1) % total_themes;
+                self.config_ui.modal = ConfigModal::EditGlobal(form);
+            }
+            KeyCode::Backspace if !has_ctrl_or_alt && form.field == EditGlobalField::Interval => {
+                form.interval.pop();
+                form.error = None;
+                self.config_ui.modal = ConfigModal::EditGlobal(form);
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt && form.field == EditGlobalField::Interval => {
+                form.interval.push(c);
+                form.error = None;
+                self.config_ui.modal = ConfigModal::EditGlobal(form);
+            }
+            KeyCode::Enter => match parse_duration_secs(&form.interval) {
+                Ok(secs) => {
+                    self.config_ui.snapshot.interval_secs = secs;
+                    self.config_ui.snapshot.theme = form.selected_theme_name(&self.themes);
+                    self.config_ui.modal = ConfigModal::None;
+                    self.apply_config_snapshot();
+                }
+                Err(err) => {
+                    form.error = Some(err);
+                    self.config_ui.modal = ConfigModal::EditGlobal(form);
+                }
+            },
+            _ => {
+                self.config_ui.modal = ConfigModal::EditGlobal(form);
+            }
+        }
+        true
+    }
+
+    fn handle_confirm_delete_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
+        let ConfigModal::ConfirmDelete { index, name, host } =
+            std::mem::take(&mut self.config_ui.modal)
+        else {
+            return true;
+        };
+        if has_ctrl_or_alt {
+            self.config_ui.modal = ConfigModal::ConfirmDelete { index, name, host };
+            return true;
+        }
+        match code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                if index < self.config_ui.snapshot.nodes.len() {
+                    self.config_ui.snapshot.nodes.remove(index);
+                }
+                self.config_ui.clamp_selected();
+                self.config_ui.modal = ConfigModal::None;
+                self.apply_config_snapshot();
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                self.config_ui.modal = ConfigModal::None;
+            }
+            _ => {
+                self.config_ui.modal = ConfigModal::ConfirmDelete { index, name, host };
+            }
         }
         true
     }
@@ -858,6 +1437,22 @@ pub async fn run_tui(state: &mut TuiState, mut rx: mpsc::Receiver<NodeEvent>) ->
     run_event_loop(&mut guard.terminal, state, &mut rx, &mut input_rx).await
 }
 
+async fn wait_config_feedback(
+    rx: &mut Option<watch::Receiver<Option<ConfigFeedback>>>,
+) -> Option<ConfigFeedback> {
+    match rx {
+        Some(receiver) => {
+            if receiver.changed().await.is_ok() {
+                receiver.borrow_and_update().clone()
+            } else {
+                *rx = None;
+                std::future::pending().await
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut TuiState,
@@ -867,6 +1462,7 @@ async fn run_event_loop(
     let mut frame_tick = interval(FRAME_INTERVAL);
     frame_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rx_open = true;
+    let mut feedback_rx = state.config_feedback_rx.clone();
     let mut dirty = false;
     let mut needs_draw = true;
 
@@ -892,6 +1488,10 @@ async fn run_event_loop(
                     }
                     None => rx_open = false,
                 }
+            }
+            Some(feedback) = wait_config_feedback(&mut feedback_rx) => {
+                state.config_ui.status_message = Some((feedback.message, feedback.is_error));
+                needs_draw = true;
             }
             maybe_input = input_rx.recv() => {
                 match maybe_input {

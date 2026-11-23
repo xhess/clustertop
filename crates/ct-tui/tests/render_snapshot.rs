@@ -634,7 +634,7 @@ fn per_core_heatmap_mem_net_disk_render_all_nodes() {
 fn tabs_and_help_overlay_keybindings_and_rendering() {
     let mut state = three_node_state(true);
     assert_eq!(state.active_tab, 0);
-    assert_eq!(state.tab_count(), 5);
+    assert_eq!(state.tab_count(), 6);
 
     let all_screen = render_to_string(&state, 100, 30);
     assert!(all_screen.contains("[All]"));
@@ -1234,16 +1234,21 @@ fn containers_tab_switching_notifies_watch_and_clears_on_leave() {
     assert_ne!(state.nodes[&NodeId::new("node-a")].cgroups.len(), 0);
     assert!(!state.cgroup_history.is_empty());
 
-    // Tab wraps back to All (index 0) -> notifies false and clears cgroups/history.
+    // Tab -> Config -> All -> notifies false and clears cgroups/history.
     state.handle_key(KeyEvent::from(KeyCode::Tab));
-    assert_eq!(state.active_tab, 0);
+    assert!(state.is_config_tab());
     assert!(!state.is_containers_tab());
     assert!(!*cg_rx.borrow());
     assert_eq!(state.nodes[&NodeId::new("node-a")].cgroups.len(), 0);
     assert_eq!(state.nodes[&NodeId::new("node-b")].cgroups.len(), 0);
     assert!(state.cgroup_history.is_empty());
 
-    // BackTab wraps to Containers -> notifies true.
+    state.handle_key(KeyEvent::from(KeyCode::Tab));
+    assert_eq!(state.active_tab, 0);
+
+    // BackTab -> Config -> BackTab -> Containers -> notifies true.
+    state.handle_key(KeyEvent::from(KeyCode::BackTab));
+    assert!(state.is_config_tab());
     state.handle_key(KeyEvent::from(KeyCode::BackTab));
     assert!(state.is_containers_tab());
     assert!(*cg_rx.borrow());
@@ -1535,4 +1540,437 @@ fn containers_tab_page_up_and_page_down_navigation() {
     assert_eq!(state.cgroup_selected, 4);
     state.handle_key(KeyEvent::from(KeyCode::PageUp));
     assert_eq!(state.cgroup_selected, 0);
+}
+
+fn two_node_state(truecolor: bool) -> TuiState {
+    let nodes = vec![NodeId::new("node-a"), NodeId::new("node-b")];
+    let mut state = TuiState::new(nodes.clone(), Theme::btop_default());
+    state.truecolor = truecolor;
+    for node in &nodes {
+        state.apply_event(NodeEvent::StateChanged {
+            node: node.clone(),
+            state: NodeState::Up { tier: Tier::Tier0 },
+        });
+    }
+    state
+}
+
+#[test]
+fn config_tab_renders_cleanly_and_panic_free_on_tiny_terminal() {
+    use ct_tui::{ConfigNodeEntry, ConfigSnapshot, ConfigTier, ConfigUiState, SshSuggestionItem};
+
+    let mut state = two_node_state(true);
+    let snap = ConfigSnapshot {
+        interval_secs: 2.0,
+        theme: Some("btop-default".to_owned()),
+        palette: "okabe-ito".to_owned(),
+        nodes: vec![
+            ConfigNodeEntry {
+                name: "node-a".to_owned(),
+                host: "node-a.example".to_owned(),
+                enabled: true,
+                interval_secs: Some(5.0),
+                tier: ConfigTier::Tier0,
+                color: Some(ThemeColor::from_hex("#E69F00").unwrap()),
+            },
+            ConfigNodeEntry {
+                name: "node-b".to_owned(),
+                host: "node-b.example".to_owned(),
+                enabled: false,
+                interval_secs: None,
+                tier: ConfigTier::Auto,
+                color: None,
+            },
+        ],
+    };
+    state = state.with_config_ui(ConfigUiState::new(
+        snap,
+        vec![SshSuggestionItem {
+            host: "node-c".to_owned(),
+            source_label: "ssh_config".to_owned(),
+        }],
+        3,
+    ));
+    state.select_tab(state.config_tab_index());
+    assert!(state.is_config_tab());
+
+    let screen = render_to_string(&state, 100, 30);
+    assert!(screen.contains("[Config]"));
+    assert!(screen.contains("Global: interval=2s"));
+    assert!(screen.contains("node-a.example"));
+    assert!(screen.contains("#e69f00"));
+    assert!(screen.contains("[x]"));
+    assert!(screen.contains("[ ]"));
+
+    // Tiny 20x5 terminal must not panic even with modals open.
+    let tiny = render_to_string(&state, 20, 5);
+    assert_ne!(tiny, "");
+    state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+    let tiny_modal = render_to_string(&state, 20, 5);
+    assert_ne!(tiny_modal, "");
+}
+
+#[test]
+fn config_tab_space_toggle_and_jk_reorder_emit_apply() {
+    use ct_tui::{ConfigAction, ConfigNodeEntry, ConfigSnapshot, ConfigTier, ConfigUiState};
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut state = two_node_state(true).with_config_ui(ConfigUiState::new(
+        ConfigSnapshot {
+            interval_secs: 2.0,
+            theme: Some("btop-default".to_owned()),
+            palette: "okabe-ito".to_owned(),
+            nodes: vec![
+                ConfigNodeEntry {
+                    name: "node-a".to_owned(),
+                    host: "node-a".to_owned(),
+                    enabled: true,
+                    interval_secs: None,
+                    tier: ConfigTier::Auto,
+                    color: None,
+                },
+                ConfigNodeEntry {
+                    name: "node-b".to_owned(),
+                    host: "node-b".to_owned(),
+                    enabled: true,
+                    interval_secs: None,
+                    tier: ConfigTier::Auto,
+                    color: None,
+                },
+            ],
+        },
+        Vec::new(),
+        0,
+    ));
+    state.set_config_action_tx(tx);
+    state.select_tab(state.config_tab_index());
+
+    // Space disables node-a.
+    state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+    assert!(!state.config_ui.snapshot.nodes[0].enabled);
+    assert_eq!(state.node_order, vec![NodeId::new("node-b")]);
+    assert!(state.is_config_tab());
+    match rx.try_recv().unwrap() {
+        ConfigAction::Apply(snap) => assert!(!snap.nodes[0].enabled),
+        other @ ConfigAction::Save(_) => panic!("expected Apply, got {other:?}"),
+    }
+
+    // Space re-enables node-a.
+    state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+    assert_eq!(
+        state.node_order,
+        vec![NodeId::new("node-a"), NodeId::new("node-b")]
+    );
+    let _ = rx.try_recv().unwrap();
+
+    // Shift+J moves node-a down.
+    state.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT));
+    assert_eq!(state.config_ui.selected, 1);
+    assert_eq!(
+        state.node_order,
+        vec![NodeId::new("node-b"), NodeId::new("node-a")]
+    );
+    let _ = rx.try_recv().unwrap();
+
+    // Shift+K moves node-a back up.
+    state.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT));
+    assert_eq!(state.config_ui.selected, 0);
+    assert_eq!(
+        state.node_order,
+        vec![NodeId::new("node-a"), NodeId::new("node-b")]
+    );
+    let _ = rx.try_recv().unwrap();
+}
+
+#[test]
+fn config_tab_add_picker_fuzzy_filter_edit_delete_and_save() {
+    use ct_tui::{ConfigAction, ConfigModal, ConfigUiState, SshSuggestionItem};
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut state = two_node_state(true);
+    state.config_ui = ConfigUiState::new(
+        state.config_ui.snapshot.clone(),
+        vec![
+            SshSuggestionItem {
+                host: "gamma-box".to_owned(),
+                source_label: "ssh_config".to_owned(),
+            },
+            SshSuggestionItem {
+                host: "delta-box".to_owned(),
+                source_label: "known_hosts".to_owned(),
+            },
+        ],
+        4,
+    );
+    state.set_config_action_tx(tx);
+    state.select_tab(state.config_tab_index());
+
+    // Open Add modal.
+    state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+    assert!(matches!(state.config_ui.modal, ConfigModal::AddNode(_)));
+    let modal_screen = render_to_string(&state, 100, 30);
+    assert!(modal_screen.contains("gamma-box"));
+    assert!(modal_screen.contains("4 hashed entries not listable"));
+
+    // Type 'q' and '1' in filter: must NOT quit or switch tabs!
+    state.handle_key(KeyEvent::from(KeyCode::Char('q')));
+    assert!(!state.should_quit);
+    assert!(state.is_config_tab());
+    state.handle_key(KeyEvent::from(KeyCode::Backspace));
+
+    // Fuzzy filter for "gam" -> selects gamma-box, Enter adds it.
+    for ch in ['g', 'a', 'm'] {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(matches!(state.config_ui.modal, ConfigModal::None));
+    assert_eq!(state.config_ui.snapshot.nodes.len(), 3);
+    assert_eq!(state.config_ui.snapshot.nodes[2].name, "gamma-box");
+    assert!(matches!(rx.try_recv().unwrap(), ConfigAction::Apply(_)));
+
+    // Edit selected node (gamma-box): change color to #FF00AA.
+    state.handle_key(KeyEvent::from(KeyCode::Char('e')));
+    assert!(matches!(state.config_ui.modal, ConfigModal::EditNode(_)));
+    // Move to Color field (Name -> Host -> Interval -> Tier -> Color = 4 Downs).
+    for _ in 0..4 {
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+    }
+    for ch in ['#', 'F', 'F', '0', '0', 'A', 'A'] {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(matches!(state.config_ui.modal, ConfigModal::None));
+    assert_eq!(
+        state.config_ui.snapshot.nodes[2].color,
+        Some(ThemeColor::from_hex("#FF00AA").unwrap())
+    );
+    assert_eq!(
+        state.node_colors.get(&NodeId::new("gamma-box")).copied(),
+        Some(ThemeColor::from_hex("#FF00AA").unwrap())
+    );
+    assert!(matches!(rx.try_recv().unwrap(), ConfigAction::Apply(_)));
+
+    // Delete confirm: 'd' then 'n' cancels; 'd' then 'y' deletes.
+    state.handle_key(KeyEvent::from(KeyCode::Char('d')));
+    assert!(matches!(
+        state.config_ui.modal,
+        ConfigModal::ConfirmDelete { .. }
+    ));
+    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert!(matches!(state.config_ui.modal, ConfigModal::None));
+    assert_eq!(state.config_ui.snapshot.nodes.len(), 3);
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('d')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('y')));
+    assert_eq!(state.config_ui.snapshot.nodes.len(), 2);
+    assert!(matches!(rx.try_recv().unwrap(), ConfigAction::Apply(_)));
+
+    // Save: 's' emits ConfigAction::Save.
+    state.handle_key(KeyEvent::from(KeyCode::Char('s')));
+    assert!(matches!(rx.try_recv().unwrap(), ConfigAction::Save(_)));
+    let saved_screen = render_to_string(&state, 100, 30);
+    assert!(saved_screen.contains("Saving config..."));
+}
+
+#[test]
+fn per_node_custom_color_overrides_okabe_ito_in_tab_bar() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::collections::HashMap;
+
+    let custom = ThemeColor::from_hex("#123456").unwrap();
+    let mut colors = HashMap::new();
+    colors.insert(NodeId::new("node-a"), custom);
+    let state = two_node_state(true).with_node_colors(colors);
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| ct_tui::render(f, &state)).unwrap();
+    let buf = terminal.backend().buffer();
+    let has_custom_fg = buf
+        .content()
+        .iter()
+        .any(|cell| cell.symbol() == "■" && cell.fg == Color::Rgb(0x12, 0x34, 0x56));
+    assert!(
+        has_custom_fg,
+        "expected custom node color #123456 on ■ indicator"
+    );
+}
+
+#[test]
+fn config_tab_blocks_process_keys_and_help_overlay_blocks_config_keys() {
+    let mut state = two_node_state(true);
+    state.select_tab(state.config_tab_index());
+    assert!(state.is_config_tab());
+
+    let initial_cpu_mode = state.cpu_mode;
+    let initial_theme = state.theme.name.clone();
+
+    // 'p' must not toggle show_processes on the Config tab.
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    assert!(!state.show_processes);
+
+    // '/' must not activate proc_filter_active even if show_processes is true.
+    state.show_processes = true;
+    state.handle_key(KeyEvent::from(KeyCode::Char('/')));
+    assert!(!state.proc_filter_active);
+
+    // 'c' and 't' must not cycle CPU mode or theme on the Config tab.
+    state.handle_key(KeyEvent::from(KeyCode::Char('c')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    assert_eq!(state.cpu_mode, initial_cpu_mode);
+    assert_eq!(state.theme.name, initial_theme);
+
+    // '?' opens help; 'Space' behind help must not toggle node enabled state.
+    state.handle_key(KeyEvent::from(KeyCode::Char('?')));
+    assert!(state.show_help);
+    assert!(state.config_ui.snapshot.nodes[0].enabled);
+    state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+    assert!(state.config_ui.snapshot.nodes[0].enabled);
+
+    state.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(!state.show_help);
+}
+
+#[test]
+fn config_tab_rejects_duplicate_node_names() {
+    use ct_tui::{
+        ConfigModal, ConfigNodeEntry, ConfigSnapshot, ConfigTier, ConfigUiState, SshSuggestionItem,
+    };
+
+    let snapshot = ConfigSnapshot {
+        interval_secs: 2.0,
+        theme: Some("btop-default".to_owned()),
+        palette: "okabe-ito".to_owned(),
+        nodes: vec![
+            ConfigNodeEntry {
+                name: "node-a".to_owned(),
+                host: "10.0.0.1".to_owned(),
+                enabled: true,
+                interval_secs: None,
+                tier: ConfigTier::Auto,
+                color: None,
+            },
+            ConfigNodeEntry {
+                name: "node-b".to_owned(),
+                host: "10.0.0.2".to_owned(),
+                enabled: true,
+                interval_secs: None,
+                tier: ConfigTier::Auto,
+                color: None,
+            },
+        ],
+    };
+    let suggestions = vec![SshSuggestionItem {
+        host: "node-a".to_owned(),
+        source_label: "ssh config".to_owned(),
+    }];
+    let mut state =
+        two_node_state(true).with_config_ui(ConfigUiState::new(snapshot, suggestions, 0));
+    state.select_tab(state.config_tab_index());
+
+    // 1. Suggestion pick with name matching existing node-a is rejected.
+    state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    match &state.config_ui.modal {
+        ConfigModal::AddNode(modal) => {
+            assert!(modal
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("already exists"));
+        }
+        other => panic!("expected AddNode modal with error, got {other:?}"),
+    }
+    assert_eq!(state.config_ui.snapshot.nodes.len(), 2);
+
+    // 2. Custom add form with duplicate name "node-a" is rejected.
+    state.handle_key(KeyEvent::from(KeyCode::Tab));
+    assert!(matches!(state.config_ui.modal, ConfigModal::EditNode(_)));
+    // Host field is active; type "10.0.0.3", move to Name (Up), type "node-a".
+    for ch in "10.0.0.3".chars() {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    for ch in "node-a".chars() {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    match &state.config_ui.modal {
+        ConfigModal::EditNode(form) => {
+            assert!(form
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("already exists"));
+        }
+        other => panic!("expected EditNode modal with error, got {other:?}"),
+    }
+    assert_eq!(state.config_ui.snapshot.nodes.len(), 2);
+    state.handle_key(KeyEvent::from(KeyCode::Esc));
+
+    // 3. Edit node-b (index 1) and try renaming to "node-a" -> rejected.
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    state.handle_key(KeyEvent::from(KeyCode::Char('e')));
+    for _ in 0.."node-b".len() {
+        state.handle_key(KeyEvent::from(KeyCode::Backspace));
+    }
+    for ch in "node-a".chars() {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    match &state.config_ui.modal {
+        ConfigModal::EditNode(form) => {
+            assert!(form
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("already exists"));
+        }
+        other => panic!("expected EditNode modal with error, got {other:?}"),
+    }
+    assert_eq!(state.config_ui.snapshot.nodes[1].name, "node-b");
+}
+
+#[test]
+fn config_tab_resets_node_view_on_host_change_and_clears_stale_cgroup_filter() {
+    use ct_proto::{CgroupId, NodeState};
+    use ct_tui::ConfigModal;
+
+    let mut state = two_node_state(true);
+    let node_a = NodeId::new("node-a");
+    let node_b = NodeId::new("node-b");
+    state.apply_event(NodeEvent::Sample {
+        node: node_a.clone(),
+        sample: synthetic_sample(),
+    });
+    assert!(state.nodes[&node_a].latest.is_some());
+    assert!(!state.nodes[&node_a].history.is_empty());
+
+    state.proc_cgroup_filter = Some((node_b.clone(), CgroupId::from("system.slice")));
+    state.select_tab(state.config_tab_index());
+
+    // Edit node-a's host -> NodeView must be reset.
+    state.handle_key(KeyEvent::from(KeyCode::Char('e')));
+    assert!(matches!(state.config_ui.modal, ConfigModal::EditNode(_)));
+    state.handle_key(KeyEvent::from(KeyCode::Down)); // Host field
+    for ch in "-new".chars() {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(matches!(state.config_ui.modal, ConfigModal::None));
+
+    let view_a = &state.nodes[&node_a];
+    assert_eq!(view_a.state, NodeState::Connecting);
+    assert!(view_a.latest.is_none());
+    assert!(view_a.history.is_empty());
+    assert_eq!(view_a.processes.len(), 0);
+    assert_eq!(view_a.cgroups.len(), 0);
+
+    // Disable node-b -> proc_cgroup_filter for node-b must be cleared.
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+    assert!(state.proc_cgroup_filter.is_none());
 }
