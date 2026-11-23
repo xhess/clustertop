@@ -1,9 +1,10 @@
 # 0011: Shared UI style layer and render snapshots
-- Status: in-progress
+- Status: closed
 - Type: chore
 - Opened: 2026-11-23
-- Plan: [plans/0011-shared-ui-style-layer.md](plans/0011-shared-ui-style-layer.md)
-- ADR: [0010](../ADR/0010-shared-ui-style-layer.md)
+- Closed: 2026-11-23 (commits 4165791 refactor, 66d2173 and the PIDS-column fix, 0b8542f snapshots)
+- Plan: [plans/0011-shared-ui-style-layer.md](../plans/0011-shared-ui-style-layer.md)
+- ADR: [0010](../../ADR/0010-shared-ui-style-layer.md)
 ## Description
 Views render the same facts differently (bars, percent decimals, node state text, rate units, truncation, footer hints). Introduce one style module in `ct-tui` that all views use, and lock the result in with `insta` snapshot tests of fixed fixture data.
 ## Acceptance criteria
@@ -16,3 +17,6 @@ Views render the same facts differently (bars, percent decimals, node state text
 Behaviour other than the listed visual fixes must not change.
 ## Progress
 - Plan, issue and ADR 0010 written.
+- `ui_kit` module added and every view migrated; all listed inconsistencies fixed.
+- 32 `insta` snapshots (7 views x 1/2 nodes x 2 sizes, plus node-state labels); workflow in `docs/testing.md`.
+- Left as is: the Config tab footer has no `t theme` (the key is not handled there); `cpu_chart`/`net_chart` axis labels (`16c`, `8c`) are chart-internal.
