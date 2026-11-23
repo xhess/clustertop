@@ -1,5 +1,11 @@
 # Releases
 
+## v2026.11.0.9 (2026-11-23)
+
+### Fixes
+- fix(tui): derive CPU modes for older agents and round the stack exactly
+- fix(theme): derive missing CPU mode colors from the custom theme's own slots
+
 ## v2026.11.0.8 (2026-11-23)
 
 ### Features
