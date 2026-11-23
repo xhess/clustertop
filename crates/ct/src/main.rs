@@ -10,7 +10,9 @@ use std::time::Duration;
 use clap::Parser;
 use clustertop::config::{load_config, EffectiveNode, MAX_INTERVAL_SECS};
 use clustertop::headless::{all_succeeded, collect_once_with_intervals, OnceTarget};
-use clustertop::session::{run_node_session, run_proc_scan_manager, SessionConfig};
+use clustertop::session::{
+    run_cgroup_scan_manager, run_node_session, run_proc_scan_manager, SessionConfig,
+};
 use clustertop::transport::{LocalShTransport, SpawnedProbe, SshTransport, Transport};
 use ct_proto::{NodeId, NodeState};
 use ct_tui::{run_tui, Theme, TuiState};
@@ -237,11 +239,12 @@ async fn run_tui_mode(
     let proc_tx = tx.clone();
     let proc_nodes = tui_nodes.clone();
     let proc_config = SessionConfig::new(global_interval_secs);
+    let proc_host_map = host_map.clone();
     let proc_manager_task = tokio::spawn(async move {
         run_proc_scan_manager(
             proc_nodes,
             move |id| {
-                host_map.get(id).map_or_else(
+                proc_host_map.get(id).map_or_else(
                     || NodeTransport::for_host(id.as_str()),
                     |host| NodeTransport::for_host(host),
                 )
@@ -252,11 +255,32 @@ async fn run_tui_mode(
         )
         .await;
     });
+    let (cgroup_visible_tx, cgroup_visible_rx) = watch::channel(false);
+    let cgroup_tx = tx.clone();
+    let cgroup_nodes = tui_nodes.clone();
+    let cgroup_config = SessionConfig::new(global_interval_secs);
+    let cgroup_manager_task = tokio::spawn(async move {
+        run_cgroup_scan_manager(
+            cgroup_nodes,
+            move |id| {
+                host_map.get(id).map_or_else(
+                    || NodeTransport::for_host(id.as_str()),
+                    |host| NodeTransport::for_host(host),
+                )
+            },
+            cgroup_config,
+            cgroup_tx,
+            cgroup_visible_rx,
+        )
+        .await;
+    });
     drop(tx);
 
     let mut tui_state = TuiState::new(tui_nodes, theme).with_custom_themes(custom_themes);
     tui_state.set_proc_visible_tx(proc_visible_tx);
+    tui_state.set_cgroup_visible_tx(cgroup_visible_tx);
     let res = run_tui(&mut tui_state, rx).await;
+    cgroup_manager_task.abort();
     proc_manager_task.abort();
     for task in session_tasks {
         task.abort();

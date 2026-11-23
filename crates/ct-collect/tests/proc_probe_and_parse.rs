@@ -222,3 +222,42 @@ fn proc_probe_script_executes_against_local_proc_and_parses() {
         "expected non-empty commands"
     );
 }
+
+#[test]
+fn parses_cgroup_v2_lines_into_process_sample() {
+    use ct_proto::CgroupId;
+
+    let tick_with_cgroups = "\
+CTPROCPROBE 1
+@T 1000.00 100 4096
+U 0 root
+U 1000 alice
+P 0\t1 (systemd) S 0 1 1 0 -1 4194560 100 0 0 0 10 5 0 0 20 0 1 0 10 1048576 1024 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+G 1\t/init.scope
+P 1000\t420 (worker) R 1 420 420 0 -1 4194304 50 0 0 0 150 50 0 0 20 0 1 0 5000 8388608 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0
+G 420\t/lxc.payload.app-01/system.slice/worker.service
+@C
+==> /proc/1/cmdline <==
+/sbin/init
+==> /proc/420/cmdline <==
+/usr/bin/worker
+@E
+";
+    let t1 = parse_proc_tick(tick_with_cgroups).expect("parse tick with G lines");
+    assert_eq!(t1.processes[0].cgroup, Some(CgroupId::new("/init.scope")));
+    assert_eq!(
+        t1.processes[1].cgroup,
+        Some(CgroupId::new(
+            "/lxc.payload.app-01/system.slice/worker.service"
+        ))
+    );
+
+    let samples = diff_processes(&t1, &t1);
+    let worker = samples.iter().find(|p| p.pid == 420).unwrap();
+    assert_eq!(
+        worker.cgroup,
+        Some(CgroupId::new(
+            "/lxc.payload.app-01/system.slice/worker.service"
+        ))
+    );
+}

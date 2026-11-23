@@ -372,6 +372,9 @@ pub struct ProcessSample {
     pub state: char,
     /// Command line from `/proc/[pid]/cmdline`, or `[comm]` fallback.
     pub command: String,
+    /// Canonical cgroup v2 path for this process from `/proc/[pid]/cgroup`, if available.
+    #[serde(default)]
+    pub cgroup: Option<CgroupId>,
 }
 
 /// Canonical cgroup v2 path identifier relative to `/sys/fs/cgroup` (e.g. `"/lxc.payload.app-01"`).
@@ -618,6 +621,7 @@ mod tests {
                 mem_bytes: 64 * 1024 * 1024,
                 state: 'R',
                 command: "/usr/bin/python3 -m http.server".to_owned(),
+                cgroup: None,
             }],
         };
         let json = serde_json::to_string(&ev).expect("serialize NodeEvent::Processes");

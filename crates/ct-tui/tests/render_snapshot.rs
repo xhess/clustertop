@@ -908,6 +908,7 @@ fn sample_processes_state() -> TuiState {
                 mem_bytes: 16 * 1024 * 1024,
                 state: 'S',
                 command: "/sbin/init".to_owned(),
+                cgroup: None,
             },
             ct_proto::ProcessSample {
                 pid: 42,
@@ -918,6 +919,7 @@ fn sample_processes_state() -> TuiState {
                 mem_bytes: 128 * 1024 * 1024,
                 state: 'R',
                 command: "python3 -m worker".to_owned(),
+                cgroup: None,
             },
             ct_proto::ProcessSample {
                 pid: 99,
@@ -928,6 +930,7 @@ fn sample_processes_state() -> TuiState {
                 mem_bytes: 32 * 1024 * 1024,
                 state: 'S',
                 command: "worker-child".to_owned(),
+                cgroup: None,
             },
         ],
     });
@@ -942,6 +945,7 @@ fn sample_processes_state() -> TuiState {
             mem_bytes: 512 * 1024 * 1024,
             state: 'S',
             command: "postgres: writer".to_owned(),
+            cgroup: None,
         }],
     });
     state

@@ -185,6 +185,8 @@ pub struct TuiState {
     pub proc_tree: bool,
     /// Optional watch channel notifying the on-demand process scan manager.
     proc_visible_tx: Option<watch::Sender<bool>>,
+    /// Optional watch channel notifying the on-demand cgroup scan manager.
+    cgroup_visible_tx: Option<watch::Sender<bool>>,
     /// Set to `true` when the user requests exit (`q` or `Ctrl-C`).
     pub should_quit: bool,
 }
@@ -225,6 +227,7 @@ impl TuiState {
             proc_filter_active: false,
             proc_tree: false,
             proc_visible_tx: None,
+            cgroup_visible_tx: None,
             should_quit: false,
         }
     }
@@ -233,6 +236,12 @@ impl TuiState {
     pub fn set_proc_visible_tx(&mut self, tx: watch::Sender<bool>) {
         let _ = tx.send(self.show_processes);
         self.proc_visible_tx = Some(tx);
+    }
+
+    /// Attaches a `watch::Sender<bool>` notified whenever the Containers tab visibility changes.
+    pub fn set_cgroup_visible_tx(&mut self, tx: watch::Sender<bool>) {
+        let _ = tx.send(false);
+        self.cgroup_visible_tx = Some(tx);
     }
 
     /// Toggles process table visibility (`p`), clearing cached processes when hidden

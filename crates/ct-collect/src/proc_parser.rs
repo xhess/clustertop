@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
-use ct_proto::{ProcessSample, PROC_PROBE_SCRIPT_VERSION};
+use ct_proto::{CgroupId, ProcessSample, PROC_PROBE_SCRIPT_VERSION};
 
+use crate::cgroup_classify::canonical_cgroup_id;
 use crate::parser::ParseError;
 
 const DEFAULT_CLK_TCK: u64 = 100;
@@ -30,6 +31,8 @@ pub struct RawProcEntry {
     pub mem_bytes: u64,
     /// Command line, or `[comm]` fallback when `/proc/[pid]/cmdline` is empty.
     pub command: String,
+    /// Canonical cgroup v2 path from `/proc/[pid]/cgroup`, if available.
+    pub cgroup: Option<CgroupId>,
 }
 
 /// Parsed snapshot of all processes from one `CTPROCPROBE` tick.
@@ -84,6 +87,7 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
     let mut saw_end = false;
     let mut uid_map: HashMap<u32, String> = HashMap::new();
     let mut cmdline_map: HashMap<u32, String> = HashMap::new();
+    let mut cgroup_map: HashMap<u32, CgroupId> = HashMap::new();
     let mut raw_procs: Vec<(u32, &str)> = Vec::new();
     let mut in_cmdline = false;
     let mut cur_cmd_pid: Option<u32> = None;
@@ -132,15 +136,7 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
         }
 
         if let Some(rest) = line.strip_prefix("U ") {
-            let mut parts = rest.splitn(2, ' ');
-            if let (Some(uid_s), Some(name)) = (parts.next(), parts.next()) {
-                if let Ok(uid) = uid_s.parse::<u32>() {
-                    let name = name.trim();
-                    if !name.is_empty() {
-                        uid_map.entry(uid).or_insert_with(|| name.to_owned());
-                    }
-                }
-            }
+            parse_uid_line(rest, &mut uid_map);
             continue;
         }
 
@@ -151,6 +147,11 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
                     raw_procs.push((uid, stat_line));
                 }
             }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("G ") {
+            parse_cgroup_line(rest, &mut cgroup_map);
         }
     }
 
@@ -164,7 +165,14 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
 
     let mut processes = Vec::with_capacity(raw_procs.len());
     for (uid, stat_line) in raw_procs {
-        if let Some(entry) = parse_stat_line(uid, stat_line, page_size, &uid_map, &cmdline_map) {
+        if let Some(entry) = parse_stat_line(
+            uid,
+            stat_line,
+            page_size,
+            &uid_map,
+            &cmdline_map,
+            &cgroup_map,
+        ) {
             processes.push(entry);
         }
     }
@@ -175,6 +183,30 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
         page_size,
         processes,
     })
+}
+
+fn parse_uid_line(rest: &str, uid_map: &mut HashMap<u32, String>) {
+    let mut parts = rest.splitn(2, ' ');
+    if let (Some(uid_s), Some(name)) = (parts.next(), parts.next()) {
+        if let Ok(uid) = uid_s.parse::<u32>() {
+            let name = name.trim();
+            if !name.is_empty() {
+                uid_map.entry(uid).or_insert_with(|| name.to_owned());
+            }
+        }
+    }
+}
+
+fn parse_cgroup_line(rest: &str, cgroup_map: &mut HashMap<u32, CgroupId>) {
+    let mut parts = rest.splitn(2, '\t');
+    if let (Some(pid_s), Some(cg_path)) = (parts.next(), parts.next()) {
+        if let Ok(pid) = pid_s.trim().parse::<u32>() {
+            let trimmed = cg_path.trim();
+            if !trimmed.is_empty() {
+                cgroup_map.insert(pid, canonical_cgroup_id(trimmed));
+            }
+        }
+    }
 }
 
 fn parse_t_marker(
@@ -244,6 +276,7 @@ fn parse_stat_line(
     page_size: u64,
     uid_map: &HashMap<u32, String>,
     cmdline_map: &HashMap<u32, String>,
+    cgroup_map: &HashMap<u32, CgroupId>,
 ) -> Option<RawProcEntry> {
     let open_paren = stat_line.find('(')?;
     let close_paren = stat_line.rfind(')')?;
@@ -287,6 +320,7 @@ fn parse_stat_line(
         start_ticks,
         mem_bytes: rss_pages.saturating_mul(page_size),
         command,
+        cgroup: cgroup_map.get(&pid).cloned(),
     })
 }
 
@@ -342,6 +376,7 @@ pub fn diff_processes(prev: &RawProcTick, cur: &RawProcTick) -> Vec<ProcessSampl
                 mem_bytes: p.mem_bytes,
                 state: p.state,
                 command: p.command.clone(),
+                cgroup: p.cgroup.clone(),
             }
         })
         .collect()

@@ -206,7 +206,7 @@ async fn proc_scan_manager_spawns_only_while_visible() {
     let mgr = tokio::spawn(run_proc_scan_manager(
         vec![NodeId::new("node-a"), NodeId::new("node-a")],
         |_| LocalShTransport,
-        SessionConfig::new(0.05),
+        SessionConfig::new(0.5),
         tx,
         vis_rx,
     ));
@@ -240,4 +240,49 @@ async fn proc_scan_manager_spawns_only_while_visible() {
         .await
         .expect("proc scan manager did not exit cleanly")
         .expect("proc scan manager task panicked");
+}
+
+#[tokio::test]
+async fn cgroup_scan_manager_spawns_only_while_visible() {
+    use clustertop::session::run_cgroup_scan_manager;
+    use tokio::sync::watch;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let (vis_tx, vis_rx) = watch::channel(false);
+    let mgr = tokio::spawn(run_cgroup_scan_manager(
+        vec![NodeId::new("node-a"), NodeId::new("node-a")],
+        |_| LocalShTransport,
+        SessionConfig::new(0.5),
+        tx,
+        vis_rx,
+    ));
+
+    // When hidden, no cgroup events should arrive.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), rx.recv())
+            .await
+            .is_err(),
+        "expected no cgroup events while hidden"
+    );
+
+    // Show cgroups: should receive NodeEvent::Cgroups for node-a.
+    vis_tx.send(true).unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for cgroup event")
+        .expect("channel closed unexpectedly");
+    match ev {
+        NodeEvent::Cgroups { node, .. } => {
+            assert_eq!(node, NodeId::new("node-a"));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Hide cgroups and drop sender: manager should exit cleanly without hanging.
+    vis_tx.send(false).unwrap();
+    drop(vis_tx);
+    tokio::time::timeout(Duration::from_secs(2), mgr)
+        .await
+        .expect("cgroup scan manager did not exit cleanly")
+        .expect("cgroup scan manager task panicked");
 }

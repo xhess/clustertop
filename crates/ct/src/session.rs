@@ -3,8 +3,9 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ct_collect::{
-    delta, diff_processes, parse_header, parse_proc_header, parse_proc_tick, parse_tick,
-    RawProcTick, PROC_PROBE_SCRIPT,
+    delta, diff_cgroups, diff_processes, parse_cgroup_header, parse_cgroup_tick, parse_header,
+    parse_proc_header, parse_proc_tick, parse_tick, RawCgroupTick, RawProcTick,
+    CGROUP_PROBE_SCRIPT, PROC_PROBE_SCRIPT,
 };
 pub use ct_proto::NodeEvent;
 use ct_proto::{DownReason, NodeId, NodeState, RawTick, Tier};
@@ -12,12 +13,13 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::runtime_names::RuntimeNameCache;
 use crate::transport::{ProbeExit, SpawnedProbe, Transport};
 
 /// Maximum size of a single accumulated probe tick buffer (512 KiB, above 6 x 64 KiB `head` output).
 const MAX_TICK_BYTES: usize = 512 * 1024;
 
-/// Maximum size of a single accumulated process probe tick buffer (2 MiB).
+/// Maximum size of a single accumulated on-demand process/cgroup tick buffer (2 MiB).
 const MAX_PROC_TICK_BYTES: usize = 2 * 1024 * 1024;
 
 fn now_unix_ms() -> u64 {
@@ -346,40 +348,42 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Manages on-demand `PROC_PROBE_SCRIPT` sessions across deduplicated `nodes`.
-///
-/// Spawns one process-scan session per node only while `*visible_rx.borrow()` is `true`,
-/// and aborts/drops all active sessions immediately when it becomes `false` (or when
-/// `tx` closes / `visible_rx` is dropped).
-pub async fn run_proc_scan_manager<T, F>(
+fn dedup_nodes(nodes: Vec<NodeId>) -> Vec<NodeId> {
+    let mut dedup = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        if !dedup.contains(&n) {
+            dedup.push(n);
+        }
+    }
+    dedup
+}
+
+async fn run_visibility_manager<T, F, S, Fut>(
     nodes: Vec<NodeId>,
     transport_factory: F,
     config: SessionConfig,
     tx: mpsc::Sender<NodeEvent>,
     mut visible_rx: watch::Receiver<bool>,
+    spawn_session: S,
 ) where
     T: Transport + 'static,
     F: Fn(&NodeId) -> T + Send + Sync,
+    S: Fn(NodeId, T, SessionConfig, mpsc::Sender<NodeEvent>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let mut dedup_nodes = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        if !dedup_nodes.contains(&n) {
-            dedup_nodes.push(n);
-        }
-    }
-
+    let dedup = dedup_nodes(nodes);
     let mut active_tasks = AbortOnDrop(Vec::new());
 
     loop {
         let visible = *visible_rx.borrow_and_update();
         if visible && active_tasks.0.is_empty() && !tx.is_closed() {
-            for node in &dedup_nodes {
+            for node in &dedup {
                 let node_clone = node.clone();
                 let transport = transport_factory(&node_clone);
                 let tx_clone = tx.clone();
-                active_tasks.0.push(tokio::spawn(async move {
-                    run_node_proc_session(node_clone, transport, config, tx_clone).await;
-                }));
+                active_tasks.0.push(tokio::spawn(spawn_session(
+                    node_clone, transport, config, tx_clone,
+                )));
             }
         } else if !visible && !active_tasks.0.is_empty() {
             active_tasks.abort_all();
@@ -398,6 +402,58 @@ pub async fn run_proc_scan_manager<T, F>(
             }
         }
     }
+}
+
+/// Manages on-demand `PROC_PROBE_SCRIPT` sessions across deduplicated `nodes`.
+///
+/// Spawns one process-scan session per node only while `*visible_rx.borrow()` is `true`,
+/// and aborts/drops all active sessions immediately when it becomes `false` (or when
+/// `tx` closes / `visible_rx` is dropped).
+pub async fn run_proc_scan_manager<T, F>(
+    nodes: Vec<NodeId>,
+    transport_factory: F,
+    config: SessionConfig,
+    tx: mpsc::Sender<NodeEvent>,
+    visible_rx: watch::Receiver<bool>,
+) where
+    T: Transport + 'static,
+    F: Fn(&NodeId) -> T + Send + Sync,
+{
+    run_visibility_manager(
+        nodes,
+        transport_factory,
+        config,
+        tx,
+        visible_rx,
+        run_node_proc_session,
+    )
+    .await;
+}
+
+/// Manages on-demand `CGROUP_PROBE_SCRIPT` sessions across deduplicated `nodes`.
+///
+/// Spawns one cgroup-scan session per node only while `*visible_rx.borrow()` is `true`,
+/// and aborts/drops all active sessions immediately when it becomes `false` (or when
+/// `tx` closes / `visible_rx` is dropped).
+pub async fn run_cgroup_scan_manager<T, F>(
+    nodes: Vec<NodeId>,
+    transport_factory: F,
+    config: SessionConfig,
+    tx: mpsc::Sender<NodeEvent>,
+    visible_rx: watch::Receiver<bool>,
+) where
+    T: Transport + 'static,
+    F: Fn(&NodeId) -> T + Send + Sync,
+{
+    run_visibility_manager(
+        nodes,
+        transport_factory,
+        config,
+        tx,
+        visible_rx,
+        run_node_cgroup_session,
+    )
+    .await;
 }
 
 async fn run_node_proc_session<T: Transport>(
@@ -507,6 +563,142 @@ async fn run_connected_proc_probe(
                     .send(NodeEvent::Processes {
                         node: node.clone(),
                         processes,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            buf.clear();
+        }
+    }
+}
+
+async fn run_node_cgroup_session<T: Transport>(
+    node: NodeId,
+    transport: T,
+    config: SessionConfig,
+    tx: mpsc::Sender<NodeEvent>,
+) {
+    let mut attempt: u32 = 0;
+    let mut name_cache = RuntimeNameCache::new();
+
+    while !tx.is_closed() {
+        let ok = match transport.spawn_script(&node, CGROUP_PROBE_SCRIPT, config.interval_secs) {
+            Ok(probe) => {
+                run_connected_cgroup_probe(
+                    &node,
+                    &transport,
+                    probe,
+                    config,
+                    &tx,
+                    &mut attempt,
+                    &mut name_cache,
+                )
+                .await
+            }
+            Err(_) => true,
+        };
+
+        if !ok || tx.is_closed() {
+            break;
+        }
+
+        let delay = backoff_duration(attempt, &node, config.max_backoff_secs);
+        attempt = attempt.saturating_add(1);
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = tx.closed() => break,
+        }
+    }
+}
+
+async fn run_connected_cgroup_probe<T: Transport>(
+    node: &NodeId,
+    transport: &T,
+    mut probe: SpawnedProbe,
+    config: SessionConfig,
+    tx: &mpsc::Sender<NodeEvent>,
+    attempt: &mut u32,
+    name_cache: &mut RuntimeNameCache,
+) -> bool {
+    loop {
+        let line = tokio::select! {
+            res = probe.next_line() => match res {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(_) => return true,
+            },
+            () = tx.closed() => return false,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if parse_cgroup_header(&line).is_err() {
+            let _ = probe.kill_and_finish().await;
+            return true;
+        }
+        break;
+    }
+
+    let stale_window = config.stale_window();
+    let mut prev_tick: Option<RawCgroupTick> = None;
+    let mut buf = String::new();
+    let mut in_tick = false;
+
+    loop {
+        let next = tokio::select! {
+            res = probe.next_line() => Some(res),
+            () = tokio::time::sleep(stale_window) => None,
+            () = tx.closed() => return false,
+        };
+
+        let Some(read_res) = next else {
+            let _ = probe.kill_and_finish().await;
+            return true;
+        };
+
+        let Ok(Some(raw_line)) = read_res else {
+            return true;
+        };
+        let line = raw_line.trim_end_matches('\r');
+
+        if line.starts_with("@T ") {
+            buf.clear();
+            buf.push_str(line);
+            buf.push('\n');
+            in_tick = true;
+            continue;
+        }
+
+        if !in_tick {
+            continue;
+        }
+
+        if buf.len().saturating_add(line.len()).saturating_add(1) > MAX_PROC_TICK_BYTES {
+            let _ = probe.kill_and_finish().await;
+            return true;
+        }
+
+        buf.push_str(line);
+        buf.push('\n');
+
+        if line == "@E" {
+            in_tick = false;
+            if let Ok(cur) = parse_cgroup_tick(&buf) {
+                let mut cgroups = match &prev_tick {
+                    Some(prev) => diff_cgroups(prev, &cur),
+                    None => diff_cgroups(&cur, &cur),
+                };
+                prev_tick = Some(cur);
+                name_cache
+                    .maybe_refresh_and_enrich(node, transport, &mut cgroups)
+                    .await;
+                *attempt = 0;
+                if tx
+                    .send(NodeEvent::Cgroups {
+                        node: node.clone(),
+                        cgroups,
                     })
                     .await
                     .is_err()

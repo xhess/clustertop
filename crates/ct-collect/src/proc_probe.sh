@@ -58,6 +58,17 @@
             close(ufile)
             if (!found_uid) next
             printf "P %s\t%s\n", uid, stat_line
+            pid = dir
+            sub(/^\/proc\//, "", pid)
+            cfile = dir "/cgroup"
+            while ((getline cl < cfile) > 0) {
+                if (cl ~ /^0::/) {
+                    sub(/^0::/, "", cl)
+                    printf "G %s\t%s\n", pid, cl
+                    break
+                }
+            }
+            close(cfile)
         }
         ' 2>/dev/null || exit 0
         printf '@C\n'
