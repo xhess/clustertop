@@ -271,6 +271,8 @@ fn snapshot_to_scan_targets(snapshot: &ConfigSnapshot) -> Vec<ScanTarget> {
 /// Runtime-only CLI overrides that must not be persisted by a Config-tab save.
 #[derive(Clone, Default)]
 struct SaveOverrides {
+    /// Custom themes preserved verbatim on save.
+    themes: Vec<Theme>,
     /// File nodes to keep when `-n` replaced the node list at runtime.
     file_nodes: Option<Vec<NodeConfig>>,
     /// `(cli_interval, file_interval)`: a CLI-only interval is saved as the file value.
@@ -371,7 +373,6 @@ async fn run_config_manager(
     scan_targets_tx: watch::Sender<Vec<ScanTarget>>,
     config_feedback_tx: watch::Sender<Option<ConfigFeedback>>,
     explicit_config: Option<PathBuf>,
-    saved_themes: Vec<Theme>,
     save_overrides: SaveOverrides,
 ) {
     while let Some(action) = config_action_rx.recv().await {
@@ -383,7 +384,8 @@ async fn run_config_manager(
                 let _ = scan_targets_tx.send(targets);
             }
             ConfigAction::Save(snapshot) => {
-                let updated_cfg = snapshot_to_config(&snapshot, saved_themes.clone(), &save_overrides);
+                let updated_cfg =
+                    snapshot_to_config(&snapshot, save_overrides.themes.clone(), &save_overrides);
                 let feedback = match resolve_writable_config_path(explicit_config.as_deref())
                     .and_then(|path| updated_cfg.save_to_path(&path).map(|()| path))
                 {
@@ -479,6 +481,7 @@ async fn run_tui_mode(
     let (config_action_tx, config_action_rx) = mpsc::unbounded_channel::<ConfigAction>();
     let (config_feedback_tx, config_feedback_rx) = watch::channel::<Option<ConfigFeedback>>(None);
     let save_overrides = SaveOverrides {
+        themes: cfg.themes.clone(),
         file_nodes: cli_nodes_override.then(|| cfg.nodes.clone()),
         interval: cli_interval.map(|cli| (cli, cfg.interval_secs)),
     };
@@ -490,7 +493,6 @@ async fn run_tui_mode(
         scan_targets_tx,
         config_feedback_tx,
         explicit_config,
-        custom_themes.clone(),
         save_overrides,
     ));
 
@@ -575,6 +577,7 @@ mod tests {
             }],
         };
         let overrides = SaveOverrides {
+            themes: Vec::new(),
             file_nodes: Some(file_nodes),
             interval: Some((0.5, 2.0)),
         };
