@@ -70,6 +70,10 @@ enum Command {
 }
 
 #[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mutually exclusive clap mode flags (ArgGroup `mode`)"
+)]
 #[command(group(clap::ArgGroup::new("mode").required(true).multiple(false)))]
 struct AgentArgs {
     /// Tier 1: serve one client on stdin/stdout (use over `ssh -T`).
@@ -80,6 +84,20 @@ struct AgentArgs {
     /// then serve this session.
     #[arg(long, group = "mode")]
     auto: bool,
+
+    /// Tier 2: serve clients on a unix socket (socket-activated by systemd, or bound at
+    /// `--socket`); read-only, exits after 60 s without clients.
+    #[arg(long, group = "mode")]
+    serve: bool,
+
+    /// Bridge stdin/stdout to the Tier 2 daemon socket (use over `ssh -T`).
+    #[arg(long, group = "mode")]
+    connect: bool,
+
+    /// Socket path for `--serve` (when not socket-activated), `--connect` and `--auto`
+    /// (default `/run/clustertop/agent.sock`).
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
 
     /// With `--auto`: force tier 1 or 2 instead of detecting it.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=2), requires = "auto")]
@@ -168,10 +186,15 @@ fn parse_positive_interval(raw: &str) -> Result<f64, String> {
 
 async fn run_agent(args: &AgentArgs) -> ExitCode {
     let tier = args.tier;
+    let socket = args.socket.clone();
     let result = if args.stdio {
         tokio::task::spawn_blocking(ct_agent::run_stdio).await
+    } else if args.serve {
+        tokio::task::spawn_blocking(move || ct_agent::run_serve(socket.as_deref())).await
+    } else if args.connect {
+        tokio::task::spawn_blocking(move || ct_agent::run_connect(socket.as_deref())).await
     } else {
-        tokio::task::spawn_blocking(move || ct_agent::run_auto(tier)).await
+        tokio::task::spawn_blocking(move || ct_agent::run_auto(tier, socket.as_deref())).await
     };
     match result {
         Ok(Ok(())) => ExitCode::SUCCESS,

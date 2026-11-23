@@ -11,6 +11,7 @@ description = "Read-only local collector and wire-protocol server for clustertop
 [dependencies]
 ct-collect.workspace = true
 ct-proto.workspace = true
+listenfd.workspace = true
 
 [lints]
 workspace = true
