@@ -268,13 +268,26 @@ fn snapshot_to_scan_targets(snapshot: &ConfigSnapshot) -> Vec<ScanTarget> {
         .collect()
 }
 
-fn snapshot_to_config(snapshot: &ConfigSnapshot, custom_themes: Vec<Theme>) -> Config {
-    Config {
-        version: clustertop::config::CONFIG_VERSION,
-        interval_secs: snapshot.interval_secs,
-        theme: snapshot.theme.clone(),
-        palette: snapshot.palette.clone(),
-        nodes: snapshot
+/// Runtime-only CLI overrides that must not be persisted by a Config-tab save.
+#[derive(Clone, Default)]
+struct SaveOverrides {
+    /// File nodes to keep when `-n` replaced the node list at runtime.
+    file_nodes: Option<Vec<NodeConfig>>,
+    /// `(cli_interval, file_interval)`: a CLI-only interval is saved as the file value.
+    interval: Option<(f64, f64)>,
+}
+
+fn snapshot_to_config(
+    snapshot: &ConfigSnapshot,
+    custom_themes: Vec<Theme>,
+    overrides: &SaveOverrides,
+) -> Config {
+    let interval_secs = match overrides.interval {
+        Some((cli, file)) if (snapshot.interval_secs - cli).abs() < f64::EPSILON => file,
+        _ => snapshot.interval_secs,
+    };
+    let nodes = overrides.file_nodes.clone().unwrap_or_else(|| {
+        snapshot
             .nodes
             .iter()
             .map(|n| NodeConfig {
@@ -285,7 +298,14 @@ fn snapshot_to_config(snapshot: &ConfigSnapshot, custom_themes: Vec<Theme>) -> C
                 tier: from_config_tier(n.tier),
                 color: n.color,
             })
-            .collect(),
+            .collect()
+    });
+    Config {
+        version: clustertop::config::CONFIG_VERSION,
+        interval_secs,
+        theme: snapshot.theme.clone(),
+        palette: snapshot.palette.clone(),
+        nodes,
         themes: custom_themes,
     }
 }
@@ -352,6 +372,7 @@ async fn run_config_manager(
     config_feedback_tx: watch::Sender<Option<ConfigFeedback>>,
     explicit_config: Option<PathBuf>,
     saved_themes: Vec<Theme>,
+    save_overrides: SaveOverrides,
 ) {
     while let Some(action) = config_action_rx.recv().await {
         match action {
@@ -362,7 +383,7 @@ async fn run_config_manager(
                 let _ = scan_targets_tx.send(targets);
             }
             ConfigAction::Save(snapshot) => {
-                let updated_cfg = snapshot_to_config(&snapshot, saved_themes.clone());
+                let updated_cfg = snapshot_to_config(&snapshot, saved_themes.clone(), &save_overrides);
                 let feedback = match resolve_writable_config_path(explicit_config.as_deref())
                     .and_then(|path| updated_cfg.save_to_path(&path).map(|()| path))
                 {
@@ -457,6 +478,10 @@ async fn run_tui_mode(
 
     let (config_action_tx, config_action_rx) = mpsc::unbounded_channel::<ConfigAction>();
     let (config_feedback_tx, config_feedback_rx) = watch::channel::<Option<ConfigFeedback>>(None);
+    let save_overrides = SaveOverrides {
+        file_nodes: cli_nodes_override.then(|| cfg.nodes.clone()),
+        interval: cli_interval.map(|cli| (cli, cfg.interval_secs)),
+    };
     let custom_themes = cfg.themes;
     let config_manager_task = tokio::spawn(run_config_manager(
         session_manager,
@@ -466,6 +491,7 @@ async fn run_tui_mode(
         config_feedback_tx,
         explicit_config,
         custom_themes.clone(),
+        save_overrides,
     ));
 
     let mut tui_state = TuiState::new(tui_nodes, theme)
@@ -523,5 +549,38 @@ mod tests {
                 "expected SshTransport for {remote}"
             );
         }
+    }
+
+    #[test]
+    fn save_keeps_file_nodes_and_file_interval_under_cli_overrides() {
+        let file_nodes = vec![NodeConfig {
+            name: "node-a".into(),
+            host: "node-a".into(),
+            enabled: true,
+            interval_secs: None,
+            tier: from_config_tier(ConfigTier::Auto),
+            color: None,
+        }];
+        let snapshot = ConfigSnapshot {
+            interval_secs: 0.5,
+            theme: None,
+            palette: String::new(),
+            nodes: vec![ConfigNodeEntry {
+                name: "node-b".into(),
+                host: "node-b".into(),
+                enabled: true,
+                interval_secs: None,
+                tier: ConfigTier::Auto,
+                color: None,
+            }],
+        };
+        let overrides = SaveOverrides {
+            file_nodes: Some(file_nodes),
+            interval: Some((0.5, 2.0)),
+        };
+        let cfg = snapshot_to_config(&snapshot, Vec::new(), &overrides);
+        assert_eq!(cfg.nodes.len(), 1);
+        assert_eq!(cfg.nodes[0].name, "node-a");
+        assert!((cfg.interval_secs - 2.0).abs() < f64::EPSILON);
     }
 }

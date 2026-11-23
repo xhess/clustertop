@@ -210,8 +210,10 @@ pub fn parse_known_hosts_str(content: &str) -> KnownHostsParsed {
 
 fn extract_known_hosts_token(token: &str) -> Option<&str> {
     if let Some(rest) = token.strip_prefix('[') {
-        let (host, _port) = rest.split_once("]:")?;
-        if host.is_empty() {
+        // Non-default ports cannot be represented by a bare host name; skip them
+        // rather than suggest a host that would connect to the wrong port.
+        let (host, port) = rest.split_once("]:")?;
+        if host.is_empty() || port != "22" {
             return None;
         }
         return Some(host);
@@ -697,6 +699,7 @@ Host delta
 
 node-a ssh-ed25519 AAAA...
 [node-b]:2222,10.0.0.22 ssh-ed25519 BBBB...
+[node-p]:22 ssh-ed25519 PPPP...
 @cert-authority *.example.com ssh-ed25519 CCCC...
 @revoked node-revoked ssh-ed25519 DDDD...
 |1|salt1=|hash1= ssh-ed25519 EEEE...
@@ -706,7 +709,7 @@ node-a ssh-ed25519 AAAA...
         let parsed = parse_known_hosts_str(input);
         assert_eq!(
             parsed.hosts,
-            vec!["node-a", "node-b", "10.0.0.22", "node-c"]
+            vec!["node-a", "10.0.0.22", "node-p", "node-c"]
         );
         assert_eq!(parsed.hashed_count, 2);
     }
@@ -753,7 +756,7 @@ node-e ssh-ed25519 EEEE
         let hosts: Vec<&str> = result.suggestions.iter().map(|s| s.host.as_str()).collect();
         // node-a appears once (from ssh_config, not duplicated from known_hosts).
         // node-configured is filtered out.
-        assert_eq!(hosts, vec!["node-a", "node-b", "node-d", "node-e"]);
+        assert_eq!(hosts, vec!["node-a", "node-b", "node-e"]);
         assert_eq!(result.suggestions[0].source, SshSuggestionSource::SshConfig);
         assert_eq!(result.suggestions[0].detail, "ssh config (ops@10.0.0.10)");
         assert_eq!(
