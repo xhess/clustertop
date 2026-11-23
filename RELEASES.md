@@ -1,5 +1,16 @@
 # Releases
 
+## v2026.11.0.5 (2026-11-23)
+
+### Features
+- feat(tui): show per-node kernel, uptime, load, version, and PgUp/PgDn
+- feat(tui): add Containers tab with sparklines, grouping, and drill-down
+- feat(ct): add cgroup scan manager, lazy runtime names, and process cgroup
+- feat(collect): add cgroup v2 model, classifier, and Tier 0 probe
+
+### Fixes
+- fix(tui): align Containers table columns and widen NAME
+
 ## v2026.11.0.4 (2026-11-22)
 
 ### Features
