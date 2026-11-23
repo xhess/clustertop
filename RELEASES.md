@@ -1,5 +1,14 @@
 # Releases
 
+## v2026.11.0.10 (2026-11-23)
+
+### Features
+- feat(packaging): systemd units and sysusers for the Tier 2 agent
+- feat(agent): `agent --serve` unix-socket daemon, `--connect` bridge and `--auto` Tier 2
+- feat(session): tier dispatch prelude with CTAGENT/CTNEEDPROBE and Tier 0 fallback
+- feat(agent): local collector and `clustertop agent --stdio` (Tier 1)
+- feat(proto): versioned agent wire protocol with handshake and tier fallback
+
 ## v2026.11.0.9 (2026-11-23)
 
 ### Fixes
