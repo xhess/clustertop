@@ -402,7 +402,7 @@ fn draw_left_aligned(buf: &mut Buffer, x: u16, y: u16, width: usize, text: &str,
 #[cfg(test)]
 mod tests {
     use super::{aligned_pct_columns, braille_bit, braille_char, CpuSeries};
-    use ct_proto::{CpuSample, NodeSample};
+    use ct_proto::{CpuModes, CpuSample, NodeSample};
     use ratatui::style::Color;
     use std::collections::VecDeque;
 
@@ -417,6 +417,7 @@ mod tests {
                 user_pct: pct,
                 system_pct: 0.0,
                 iowait_pct: 0.0,
+                modes: CpuModes::default(),
                 cores: Vec::new(),
             }),
             mem: None,

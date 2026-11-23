@@ -5,9 +5,9 @@
 #![allow(clippy::similar_names, clippy::too_many_arguments)]
 
 use ct_proto::{
-    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, CpuSample, DiskSample, DownReason,
-    LoadAvg, MemSample, NetIfaceSample, NodeEvent, NodeId, NodeSample, NodeState, ProcessSample,
-    Tier,
+    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, CpuModes, CpuSample, DiskSample,
+    DownReason, LoadAvg, MemSample, NetIfaceSample, NodeEvent, NodeId, NodeSample, NodeState,
+    ProcessSample, Tier,
 };
 use ct_tui::{render, Theme, TuiState};
 use ratatui::backend::TestBackend;
@@ -47,6 +47,7 @@ fn node_sample(node: usize, tick: u32) -> NodeSample {
             user_pct: total * 0.6,
             system_pct: total * 0.3,
             iowait_pct: total * 0.05,
+            modes: CpuModes::default(),
             cores,
         }),
         mem: Some(MemSample {

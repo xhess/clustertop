@@ -1,8 +1,8 @@
 //! Pure delta computation between two consecutive [`RawTick`]s.
 
 use ct_proto::{
-    CoreSample, CpuJiffies, CpuRaw, CpuSample, DiskRaw, DiskSample, MemRaw, MemSample, NetIfaceRaw,
-    NetIfaceSample, NodeSample, RawTick,
+    CoreSample, CpuJiffies, CpuModes, CpuRaw, CpuSample, DiskRaw, DiskSample, MemRaw, MemSample,
+    NetIfaceRaw, NetIfaceSample, NodeSample, RawTick,
 };
 
 const SECTOR_BYTES: f64 = 512.0;
@@ -98,6 +98,7 @@ fn zero_cpu_sample(cur: &CpuRaw) -> CpuSample {
         user_pct: 0.0,
         system_pct: 0.0,
         iowait_pct: 0.0,
+        modes: CpuModes::default(),
         cores: cur
             .cores
             .iter()
@@ -119,6 +120,19 @@ fn jiffies_delta(prev: CpuJiffies, cur: CpuJiffies) -> CpuJiffies {
         irq: cur.irq.saturating_sub(prev.irq),
         softirq: cur.softirq.saturating_sub(prev.softirq),
         steal: cur.steal.saturating_sub(prev.steal),
+    }
+}
+
+/// Per-mode shares of the total CPU time in the jiffy delta `d`.
+fn cpu_modes(d: CpuJiffies) -> CpuModes {
+    let total = d.total();
+    CpuModes {
+        user: pct(d.user, total),
+        nice: pct(d.nice, total),
+        system: pct(d.system, total),
+        iowait: pct(d.iowait, total),
+        irq: pct(d.irq.saturating_add(d.softirq), total),
+        steal: pct(d.steal, total),
     }
 }
 
@@ -153,6 +167,7 @@ fn compute_cpu_sample(prev: &CpuRaw, cur: &CpuRaw) -> CpuSample {
             total,
         ),
         iowait_pct: pct(d.iowait, total),
+        modes: cpu_modes(d),
         cores,
     }
 }

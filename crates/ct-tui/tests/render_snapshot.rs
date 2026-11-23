@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ct_proto::{
-    CoreSample, CpuSample, DiskSample, LoadAvg, MemSample, NetIfaceSample, NodeEvent, NodeId,
-    NodeSample, NodeState, Tier,
+    CoreSample, CpuModes, CpuSample, DiskSample, LoadAvg, MemSample, NetIfaceSample, NodeEvent,
+    NodeId, NodeSample, NodeState, Tier,
 };
 use ct_tui::{
     aggregate_net_stats, is_whole_disk, okabe_ito_color, render, CpuViewMode, NetChartWidget,
@@ -29,6 +29,7 @@ fn synthetic_sample() -> NodeSample {
             user_pct: 28.0,
             system_pct: 12.0,
             iowait_pct: 2.5,
+            modes: CpuModes::default(),
             cores: vec![
                 CoreSample {
                     id: 0,
@@ -238,6 +239,7 @@ fn sample_with_cores(core_count: usize, total_pct: f64) -> NodeSample {
         user_pct: total_pct * 0.7,
         system_pct: total_pct * 0.3,
         iowait_pct: 0.0,
+        modes: CpuModes::default(),
         cores,
     });
     s

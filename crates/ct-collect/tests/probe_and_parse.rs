@@ -163,6 +163,49 @@ fn delta_computes_cpu_net_and_disk_rates() {
 }
 
 #[test]
+fn delta_splits_cpu_time_by_mode() {
+    let prev = parse_tick(DEBIAN_FIXTURE).expect("prev");
+    let mut cur = prev.clone();
+    cur.uptime_secs = prev.uptime_secs + 2.0;
+
+    let cpu = cur.cpu.as_mut().expect("cpu");
+    // 400 jiffies: user 100, nice 20, system 60, iowait 40, irq 8, softirq 12, steal 4, idle 156.
+    cpu.total.user += 100;
+    cpu.total.nice += 20;
+    cpu.total.system += 60;
+    cpu.total.iowait += 40;
+    cpu.total.irq += 8;
+    cpu.total.softirq += 12;
+    cpu.total.steal += 4;
+    cpu.total.idle += 156;
+
+    let m = delta(&prev, &cur).cpu.expect("cpu sample").modes;
+    assert!(approx_eq(m.user, 25.0));
+    assert!(approx_eq(m.nice, 5.0));
+    assert!(approx_eq(m.system, 15.0));
+    assert!(approx_eq(m.iowait, 10.0));
+    assert!(approx_eq(m.irq, 5.0)); // (8+12)/400
+    assert!(approx_eq(m.steal, 1.0));
+    let busy: f64 = m.values().iter().sum();
+    assert!(approx_eq(busy, 61.0)); // 100% minus 39% idle
+}
+
+#[test]
+fn cpu_modes_are_zero_without_elapsed_jiffies_and_after_reboot() {
+    let prev = parse_tick(DEBIAN_FIXTURE).expect("prev");
+    let mut same = prev.clone();
+    same.uptime_secs += 2.0;
+    let m = delta(&prev, &same).cpu.expect("cpu").modes;
+    assert!(m.values().iter().all(|v| approx_eq(*v, 0.0)));
+
+    let mut rebooted = prev.clone();
+    rebooted.uptime_secs = 1.0;
+    rebooted.cpu.as_mut().expect("cpu").total.user += 500;
+    let m = delta(&prev, &rebooted).cpu.expect("cpu").modes;
+    assert!(m.values().iter().all(|v| approx_eq(*v, 0.0)));
+}
+
+#[test]
 fn delta_handles_reboot_wraps_hotplug_and_missing_devices() {
     let prev = parse_tick(DEBIAN_FIXTURE).expect("prev");
 

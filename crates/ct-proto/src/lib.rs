@@ -266,6 +266,46 @@ pub struct CoreSample {
     pub total_pct: f64,
 }
 
+/// Per-mode CPU time shares of one sampling interval, each in `0.0..=100.0` of total CPU time.
+///
+/// Derived from the `/proc/stat` jiffy deltas; idle time is the remainder up to `100.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct CpuModes {
+    /// Normal processes in user mode.
+    pub user: f64,
+    /// Niced processes in user mode.
+    pub nice: f64,
+    /// Kernel mode (excluding interrupts).
+    pub system: f64,
+    /// Waiting for I/O to complete.
+    pub iowait: f64,
+    /// Hardware and software interrupts (`irq + softirq`).
+    pub irq: f64,
+    /// Time stolen by the hypervisor.
+    pub steal: f64,
+}
+
+impl CpuModes {
+    /// Number of modes.
+    pub const COUNT: usize = 6;
+    /// Mode labels in stacking order (bottom to top), matching [`CpuModes::values`].
+    pub const LABELS: [&'static str; Self::COUNT] =
+        ["user", "nice", "system", "iowait", "irq", "steal"];
+
+    /// The mode percentages in stacking order (see [`CpuModes::LABELS`]).
+    #[must_use]
+    pub const fn values(&self) -> [f64; Self::COUNT] {
+        [
+            self.user,
+            self.nice,
+            self.system,
+            self.iowait,
+            self.irq,
+            self.steal,
+        ]
+    }
+}
+
 /// Computed CPU utilization percentages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CpuSample {
@@ -277,6 +317,9 @@ pub struct CpuSample {
     pub system_pct: f64,
     /// I/O wait percentage.
     pub iowait_pct: f64,
+    /// Per-mode breakdown of the aggregate CPU time (absent in samples from older agents).
+    #[serde(default)]
+    pub modes: CpuModes,
     /// Per-core utilization percentages.
     pub cores: Vec<CoreSample>,
 }
@@ -496,6 +539,9 @@ pub struct CgroupSample {
 
 /// Events emitted by a per-node collection session task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// One sample per node and interval goes through a channel; boxing it would touch every consumer
+// for no measurable gain.
+#[allow(clippy::large_enum_variant)]
 pub enum NodeEvent {
     /// The node's connection or health state changed.
     StateChanged {
@@ -541,6 +587,14 @@ mod tests {
     }
 
     #[test]
+    fn cpu_sample_without_modes_deserializes_with_defaults() {
+        let json =
+            r#"{"total_pct":10.0,"user_pct":6.0,"system_pct":3.0,"iowait_pct":1.0,"cores":[]}"#;
+        let cpu: CpuSample = serde_json::from_str(json).expect("legacy sample");
+        assert_eq!(cpu.modes, CpuModes::default());
+    }
+
+    #[test]
     fn node_state_and_sample_round_trip_json() {
         let state = NodeState::Up { tier: Tier::Tier0 };
         let state_json = serde_json::to_string(&state).expect("serialize NodeState");
@@ -558,6 +612,7 @@ mod tests {
                 user_pct: 15.0,
                 system_pct: 8.0,
                 iowait_pct: 2.0,
+                modes: CpuModes::default(),
                 cores: vec![CoreSample {
                     id: 0,
                     total_pct: 25.0,
