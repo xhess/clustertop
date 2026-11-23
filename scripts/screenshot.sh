@@ -12,6 +12,7 @@ THEME="btop-default"
 ANSI_FLAG=""
 KEYS=""
 KEY_WAIT="2"
+EXTRA_ARGS=""
 
 usage() {
     cat <<'EOT'
@@ -24,12 +25,13 @@ Usage: scripts/screenshot.sh [options]
   -W COLS    Terminal width (default: 190)
   -H ROWS    Terminal height (default: 43)
   -t THEME   Theme name (default: btop-default)
+  -x ARGS    Extra clustertop arguments (e.g. "--interval 0.5")
   -a         Include ANSI escape sequences (-e)
   -h         Show this help
 EOT
 }
 
-while getopts "n:w:k:K:o:W:H:t:ah" opt; do
+while getopts "n:w:k:K:o:W:H:t:x:ah" opt; do
     case "$opt" in
         n) NODE="$OPTARG" ;;
         w) WAIT_SECS="$OPTARG" ;;
@@ -39,6 +41,7 @@ while getopts "n:w:k:K:o:W:H:t:ah" opt; do
         W) COLS="$OPTARG" ;;
         H) ROWS="$OPTARG" ;;
         t) THEME="$OPTARG" ;;
+        x) EXTRA_ARGS="$OPTARG" ;;
         a) ANSI_FLAG="-e" ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
@@ -77,8 +80,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# shellcheck disable=SC2086
 tmux -S "$SOCKET" new-session -d -s "$SESSION" -x "$COLS" -y "$ROWS" \
-    "$BIN" -n "$NODE" --theme "$THEME"
+    "$BIN" -n "$NODE" --theme "$THEME" $EXTRA_ARGS
 # Keep the pane after exit so an early failure leaves its output readable.
 tmux -S "$SOCKET" set-option -t "$SESSION" remain-on-exit on
 

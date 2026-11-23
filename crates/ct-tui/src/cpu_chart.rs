@@ -9,7 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 
 use crate::app::CpuViewMode;
-use crate::net_chart::{latest_in_bucket, NET_BUCKET_MS};
+use crate::net_chart::{bucket_ms, latest_in_bucket};
 
 /// One node's time-series input for [`CpuChartWidget`].
 #[derive(Debug, Clone)]
@@ -270,11 +270,12 @@ fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Opt
             })
             .collect();
     }
+    let bms = bucket_ms(series.iter().map(|s| s.history));
     let mut buckets: Vec<u64> = series
         .iter()
         .flat_map(|s| s.history.iter())
         .filter(|x| x.timestamp_ms > 0)
-        .map(|x| x.timestamp_ms / NET_BUCKET_MS)
+        .map(|x| x.timestamp_ms / bms)
         .collect();
     buckets.sort_unstable();
     buckets.dedup();
@@ -289,7 +290,7 @@ fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Opt
         .map(|s| {
             let mut cols = vec![None; num_cols];
             for (i, &b) in visible.iter().enumerate() {
-                cols[offset + i] = latest_in_bucket(s.history, b).and_then(cpu_pct);
+                cols[offset + i] = latest_in_bucket(s.history, b, bms).and_then(cpu_pct);
             }
             cols
         })
@@ -469,5 +470,69 @@ mod tests {
         assert_eq!(braille_char(braille_bit(0, 3)), '⡀');
         assert_eq!(braille_char(braille_bit(1, 3)), '⢀');
         assert_eq!(braille_char(0xFF), '⣿');
+    }
+
+    fn history(step_ms: u64, n: u64, interval: f64) -> VecDeque<NodeSample> {
+        (0..n)
+            .map(|i| {
+                let mut s = sample(1_700_000_000_000 + i * step_ms, 50.0);
+                s.interval_secs = interval;
+                s
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_column_per_sample_for_realistic_intervals() {
+        for (step_ms, interval) in [(500, 0.5), (1_000, 1.0), (2_000, 2.0), (5_000, 5.0)] {
+            let h = history(step_ms, 20, interval);
+            let series = [CpuSeries {
+                id: "node-a",
+                color: Color::Red,
+                cores: 1,
+                history: &h,
+            }];
+            let cols = aligned_pct_columns(&series, 100);
+            let filled = cols[0].iter().filter(|c| c.is_some()).count();
+            assert_eq!(filled, 20, "step {step_ms}ms");
+            assert!(cols[0][99].is_some());
+        }
+    }
+
+    #[test]
+    fn widget_renders_braille_for_subsecond_samples() {
+        use crate::app::CpuViewMode;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Style;
+        use ratatui::widgets::Widget;
+        let h = history(500, 40, 0.5);
+        let series = vec![CpuSeries {
+            id: "node-a",
+            color: Color::Red,
+            cores: 1,
+            history: &h,
+        }];
+        let w = super::CpuChartWidget {
+            series,
+            mode: CpuViewMode::StackedCores,
+            total_cores: 1,
+            axis_style: Style::default(),
+            bg_style: Style::default(),
+        };
+        let area = Rect::new(0, 0, 60, 6);
+        let mut buf = Buffer::empty(area);
+        w.render(area, &mut buf);
+        let nonempty = (0..area.width)
+            .filter(|&x| {
+                (0..area.height).any(|y| {
+                    buf[(x, y)]
+                        .symbol()
+                        .chars()
+                        .any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+                })
+            })
+            .count();
+        assert!(nonempty >= 18, "only {nonempty} non-empty columns");
     }
 }

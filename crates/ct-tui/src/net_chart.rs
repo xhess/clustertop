@@ -10,8 +10,30 @@ use ratatui::widgets::Widget;
 
 use crate::cpu_chart::{braille_bit, braille_char};
 
-/// Time bucket size in milliseconds used to align asynchronous node network samples.
-pub const NET_BUCKET_MS: u64 = 2000;
+/// Fallback time bucket size (ms) when no sample reports a usable interval.
+const DEFAULT_BUCKET_MS: u64 = 1000;
+/// Lower and upper clamp (ms) for the derived bucket size.
+const MIN_BUCKET_MS: u64 = 100;
+const MAX_BUCKET_MS: u64 = 10_000;
+
+/// Time bucket size in milliseconds used to align asynchronous node samples.
+///
+/// Derived from the largest recent `interval_secs` so one sample maps to about
+/// one chart column regardless of the configured refresh interval.
+pub(crate) fn bucket_ms<'a>(histories: impl IntoIterator<Item = &'a VecDeque<NodeSample>>) -> u64 {
+    let max_interval = histories
+        .into_iter()
+        .filter_map(|h| h.back())
+        .map(|s| s.interval_secs)
+        .filter(|i| i.is_finite() && *i > 0.0)
+        .fold(0.0f64, f64::max);
+    if max_interval <= 0.0 {
+        return DEFAULT_BUCKET_MS;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ms = (max_interval * 1000.0).round() as u64;
+    ms.clamp(MIN_BUCKET_MS, MAX_BUCKET_MS)
+}
 
 /// Aggregated current and peak network throughput (bytes/sec) across visible nodes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -32,11 +54,15 @@ fn has_timestamps(histories: &[&VecDeque<NodeSample>]) -> bool {
         .any(|h| h.iter().any(|s| s.timestamp_ms > 0))
 }
 
-pub(crate) fn latest_in_bucket(history: &VecDeque<NodeSample>, bucket: u64) -> Option<&NodeSample> {
+pub(crate) fn latest_in_bucket(
+    history: &VecDeque<NodeSample>,
+    bucket: u64,
+    bucket_ms: u64,
+) -> Option<&NodeSample> {
     history
         .iter()
         .rev()
-        .find(|s| s.timestamp_ms > 0 && s.timestamp_ms / NET_BUCKET_MS == bucket)
+        .find(|s| s.timestamp_ms > 0 && s.timestamp_ms / bucket_ms == bucket)
 }
 
 /// Computes current and peak aggregate RX/TX rates across `histories`.
@@ -44,11 +70,12 @@ pub(crate) fn latest_in_bucket(history: &VecDeque<NodeSample>, bucket: u64) -> O
 pub fn aggregate_net_stats(histories: &[&VecDeque<NodeSample>]) -> NetAggregate {
     let mut agg = NetAggregate::default();
     if has_timestamps(histories) {
+        let bms = bucket_ms(histories.iter().copied());
         let mut buckets: Vec<u64> = histories
             .iter()
             .flat_map(|h| h.iter())
             .filter(|s| s.timestamp_ms > 0)
-            .map(|s| s.timestamp_ms / NET_BUCKET_MS)
+            .map(|s| s.timestamp_ms / bms)
             .collect();
         if buckets.is_empty() {
             return agg;
@@ -60,7 +87,7 @@ pub fn aggregate_net_stats(histories: &[&VecDeque<NodeSample>]) -> NetAggregate 
             let mut rx_sum = 0.0f64;
             let mut tx_sum = 0.0f64;
             for h in histories {
-                if let Some(sample) = latest_in_bucket(h, bucket) {
+                if let Some(sample) = latest_in_bucket(h, bucket, bms) {
                     let (rx, tx) = sample_net_totals(sample);
                     rx_sum += rx;
                     tx_sum += tx;
@@ -128,11 +155,12 @@ fn compute_col_rates(
     let mut max_rate = 1.0f64;
 
     if has_timestamps(histories) {
+        let bms = bucket_ms(histories.iter().copied());
         let Some(latest_bucket) = histories
             .iter()
             .flat_map(|h| h.iter())
             .filter(|s| s.timestamp_ms > 0)
-            .map(|s| s.timestamp_ms / NET_BUCKET_MS)
+            .map(|s| s.timestamp_ms / bms)
             .max()
         else {
             return (col_rates, max_rate);
@@ -144,7 +172,7 @@ fn compute_col_rates(
             let mut rx_sum = 0.0f64;
             if let Some(target_bucket) = latest_bucket.checked_sub(age) {
                 for h in histories {
-                    if let Some(s) = latest_in_bucket(h, target_bucket) {
+                    if let Some(s) = latest_in_bucket(h, target_bucket, bms) {
                         let (rx, tx) = sample_net_totals(s);
                         rx_sum += rx;
                         tx_sum += tx;
