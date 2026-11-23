@@ -142,6 +142,18 @@ pub struct Theme {
     pub status_down: ThemeColor,
     /// Color for the CPU history chart line.
     pub cpu_line: ThemeColor,
+    /// CPU mode chart: `user` time.
+    pub cpu_user: ThemeColor,
+    /// CPU mode chart: `nice` time.
+    pub cpu_nice: ThemeColor,
+    /// CPU mode chart: `system` (kernel) time.
+    pub cpu_system: ThemeColor,
+    /// CPU mode chart: `iowait` time.
+    pub cpu_iowait: ThemeColor,
+    /// CPU mode chart: `irq` + `softirq` time.
+    pub cpu_irq: ThemeColor,
+    /// CPU mode chart: `steal` time.
+    pub cpu_steal: ThemeColor,
     /// Color for the RAM usage bar.
     pub mem_bar: ThemeColor,
     /// Color for the Swap usage bar.
@@ -194,6 +206,20 @@ impl Theme {
     #[must_use]
     pub fn gradient_color(&self, pct: f64, truecolor: bool) -> Color {
         self.gradient_theme_color(pct).to_terminal_color(truecolor)
+    }
+
+    /// The six CPU mode colors in stacking order (`user`, `nice`, `system`, `iowait`, `irq`,
+    /// `steal`), matching [`ct_proto::CpuModes::values`].
+    #[must_use]
+    pub const fn cpu_mode_colors(&self) -> [ThemeColor; 6] {
+        [
+            self.cpu_user,
+            self.cpu_nice,
+            self.cpu_system,
+            self.cpu_iowait,
+            self.cpu_irq,
+            self.cpu_steal,
+        ]
     }
 
     /// Builds a `btop`-style `─┐title┌` pill [`Line`] for use in [`Block::title`].
@@ -296,6 +322,12 @@ impl Theme {
             status_stale: ThemeColor::new(0xf1, 0xfa, 0x8c),
             status_down: ThemeColor::new(0xff, 0x55, 0x55),
             cpu_line: ThemeColor::new(0x56, 0xb6, 0xc2),
+            cpu_user: ThemeColor::new(0x61, 0xaf, 0xef),
+            cpu_nice: ThemeColor::new(0x56, 0xb6, 0xc2),
+            cpu_system: ThemeColor::new(0xe0, 0x6c, 0x75),
+            cpu_iowait: ThemeColor::new(0xe5, 0xc0, 0x7b),
+            cpu_irq: ThemeColor::new(0xc6, 0x78, 0xdd),
+            cpu_steal: ThemeColor::new(0xd1, 0x9a, 0x66),
             mem_bar: ThemeColor::new(0x98, 0xc3, 0x79),
             swap_bar: ThemeColor::new(0xc6, 0x78, 0xdd),
             grad_low: ThemeColor::new(0x4e, 0xc9, 0x70),
@@ -319,6 +351,12 @@ impl Theme {
             status_stale: ThemeColor::new(0xeb, 0xcb, 0x8b),
             status_down: ThemeColor::new(0xbf, 0x61, 0x6a),
             cpu_line: ThemeColor::new(0x88, 0xc0, 0xd0),
+            cpu_user: ThemeColor::new(0x88, 0xc0, 0xd0),
+            cpu_nice: ThemeColor::new(0x81, 0xa1, 0xc1),
+            cpu_system: ThemeColor::new(0xbf, 0x61, 0x6a),
+            cpu_iowait: ThemeColor::new(0xeb, 0xcb, 0x8b),
+            cpu_irq: ThemeColor::new(0xb4, 0x8e, 0xad),
+            cpu_steal: ThemeColor::new(0xd0, 0x87, 0x70),
             mem_bar: ThemeColor::new(0xa3, 0xbe, 0x8c),
             swap_bar: ThemeColor::new(0xb4, 0x8e, 0xad),
             grad_low: ThemeColor::new(0xa3, 0xbe, 0x8c),
@@ -342,6 +380,12 @@ impl Theme {
             status_stale: ThemeColor::new(0xfa, 0xbd, 0x2f),
             status_down: ThemeColor::new(0xfb, 0x49, 0x34),
             cpu_line: ThemeColor::new(0x83, 0xa5, 0x98),
+            cpu_user: ThemeColor::new(0x83, 0xa5, 0x98),
+            cpu_nice: ThemeColor::new(0x8e, 0xc0, 0x7c),
+            cpu_system: ThemeColor::new(0xfb, 0x49, 0x34),
+            cpu_iowait: ThemeColor::new(0xfa, 0xbd, 0x2f),
+            cpu_irq: ThemeColor::new(0xd3, 0x86, 0x9b),
+            cpu_steal: ThemeColor::new(0xfe, 0x80, 0x19),
             mem_bar: ThemeColor::new(0xb8, 0xbb, 0x26),
             swap_bar: ThemeColor::new(0xd3, 0x86, 0x9b),
             grad_low: ThemeColor::new(0xb8, 0xbb, 0x26),
@@ -365,6 +409,12 @@ impl Theme {
             status_stale: ThemeColor::new(0xf1, 0xfa, 0x8c),
             status_down: ThemeColor::new(0xff, 0x55, 0x55),
             cpu_line: ThemeColor::new(0x8b, 0xe9, 0xfd),
+            cpu_user: ThemeColor::new(0x8b, 0xe9, 0xfd),
+            cpu_nice: ThemeColor::new(0x50, 0xfa, 0x7b),
+            cpu_system: ThemeColor::new(0xff, 0x55, 0x55),
+            cpu_iowait: ThemeColor::new(0xf1, 0xfa, 0x8c),
+            cpu_irq: ThemeColor::new(0xbd, 0x93, 0xf9),
+            cpu_steal: ThemeColor::new(0xff, 0xb8, 0x6c),
             mem_bar: ThemeColor::new(0x50, 0xfa, 0x7b),
             swap_bar: ThemeColor::new(0xff, 0xb8, 0x6c),
             grad_low: ThemeColor::new(0x50, 0xfa, 0x7b),
@@ -388,6 +438,12 @@ impl Theme {
             status_stale: ThemeColor::new(0xf9, 0xe2, 0xaf),
             status_down: ThemeColor::new(0xf3, 0x8b, 0xa8),
             cpu_line: ThemeColor::new(0x89, 0xdc, 0xeb),
+            cpu_user: ThemeColor::new(0x89, 0xb4, 0xfa),
+            cpu_nice: ThemeColor::new(0x94, 0xe2, 0xd5),
+            cpu_system: ThemeColor::new(0xf3, 0x8b, 0xa8),
+            cpu_iowait: ThemeColor::new(0xf9, 0xe2, 0xaf),
+            cpu_irq: ThemeColor::new(0xcb, 0xa6, 0xf7),
+            cpu_steal: ThemeColor::new(0xfa, 0xb3, 0x87),
             mem_bar: ThemeColor::new(0xa6, 0xe3, 0xa1),
             swap_bar: ThemeColor::new(0xfa, 0xb3, 0x87),
             grad_low: ThemeColor::new(0xa6, 0xe3, 0xa1),

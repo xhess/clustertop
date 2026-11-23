@@ -608,6 +608,12 @@ fn write_theme_table(tbl: &mut toml_edit::Table, theme: &Theme) {
     tbl["status_stale"] = toml_edit::value(theme.status_stale.to_string());
     tbl["status_down"] = toml_edit::value(theme.status_down.to_string());
     tbl["cpu_line"] = toml_edit::value(theme.cpu_line.to_string());
+    tbl["cpu_user"] = toml_edit::value(theme.cpu_user.to_string());
+    tbl["cpu_nice"] = toml_edit::value(theme.cpu_nice.to_string());
+    tbl["cpu_system"] = toml_edit::value(theme.cpu_system.to_string());
+    tbl["cpu_iowait"] = toml_edit::value(theme.cpu_iowait.to_string());
+    tbl["cpu_irq"] = toml_edit::value(theme.cpu_irq.to_string());
+    tbl["cpu_steal"] = toml_edit::value(theme.cpu_steal.to_string());
     tbl["mem_bar"] = toml_edit::value(theme.mem_bar.to_string());
     tbl["swap_bar"] = toml_edit::value(theme.swap_bar.to_string());
     tbl["grad_low"] = toml_edit::value(theme.grad_low.to_string());
@@ -837,6 +843,19 @@ struct RawThemeDef {
     status_stale: ThemeColor,
     status_down: ThemeColor,
     cpu_line: ThemeColor,
+    // The CPU mode colors are optional so themes written before the mode chart keep loading.
+    #[serde(default)]
+    cpu_user: Option<ThemeColor>,
+    #[serde(default)]
+    cpu_nice: Option<ThemeColor>,
+    #[serde(default)]
+    cpu_system: Option<ThemeColor>,
+    #[serde(default)]
+    cpu_iowait: Option<ThemeColor>,
+    #[serde(default)]
+    cpu_irq: Option<ThemeColor>,
+    #[serde(default)]
+    cpu_steal: Option<ThemeColor>,
     mem_bar: ThemeColor,
     swap_bar: ThemeColor,
     grad_low: ThemeColor,
@@ -846,6 +865,7 @@ struct RawThemeDef {
 
 impl RawThemeDef {
     fn into_theme(self, name: String) -> Theme {
+        let base = Theme::btop_default();
         Theme {
             name,
             bg: self.bg,
@@ -858,6 +878,12 @@ impl RawThemeDef {
             status_stale: self.status_stale,
             status_down: self.status_down,
             cpu_line: self.cpu_line,
+            cpu_user: self.cpu_user.unwrap_or(base.cpu_user),
+            cpu_nice: self.cpu_nice.unwrap_or(base.cpu_nice),
+            cpu_system: self.cpu_system.unwrap_or(base.cpu_system),
+            cpu_iowait: self.cpu_iowait.unwrap_or(base.cpu_iowait),
+            cpu_irq: self.cpu_irq.unwrap_or(base.cpu_irq),
+            cpu_steal: self.cpu_steal.unwrap_or(base.cpu_steal),
             mem_bar: self.mem_bar,
             swap_bar: self.swap_bar,
             grad_low: self.grad_low,

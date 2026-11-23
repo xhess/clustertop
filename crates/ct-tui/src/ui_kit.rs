@@ -84,6 +84,12 @@ impl<'a> Skin<'a> {
         Style::default().fg(self.color(self.theme.border))
     }
 
+    /// The CPU mode colours in stacking order (`user`, `nice`, `system`, `iowait`, `irq`, `steal`).
+    #[must_use]
+    pub fn cpu_modes(&self) -> [Color; 6] {
+        self.theme.cpu_mode_colors().map(|c| self.color(c))
+    }
+
     /// Theme gradient colour for `pct` (clamped to `0..=100`).
     #[must_use]
     pub fn gradient(&self, pct: f64) -> Color {
