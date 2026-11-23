@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.6 (2026-11-23)
+
+### Features
+- feat(config): add Config tab UI, atomic save, SSH discovery, and live apply
+
 ## v2026.11.0.5 (2026-11-23)
 
 ### Features
