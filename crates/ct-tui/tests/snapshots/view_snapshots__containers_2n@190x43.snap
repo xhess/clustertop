@@ -3,13 +3,13 @@ source: crates/ct-tui/tests/view_snapshots.rs
 ---
   All  ■ node-a ■ node-b [Containers]  Config  │ 2/2 up                                                                                                                 clustertop vX.Y.Z
 ╭─┐Containers (6) [grp:none] [cpu↓]┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│NODE   KIND   NAME                                                               CPU% HIST           MEM              IO R/W           NET RX/TX  PIDS                                      │
-│node-b incus  web-01                                                            45.0%      ▃▆█  256.0MiB     1.0KiB/2.5MiB/s     4.0KiB/2.0MiB/s    24                                      │
-│node-b docker └─ api-proxy-with-a-rather-long-container-name-that-needs-cutti…  15.0%      ▃▆█   64.0MiB           0B/512B/s                 n/a     8                                      │
-│node-a incus  web-01                                                            45.0%      ▃▆█  256.0MiB     1.0KiB/2.5MiB/s     4.0KiB/2.0MiB/s    24                                      │
-│node-a docker └─ api-proxy-with-a-rather-long-container-name-that-needs-cutti…  15.0%      ▃▆█   64.0MiB           0B/512B/s                 n/a     8                                      │
-│node-b unit   ssh.service                                                        0.5%      ▅▅▅    8.0MiB             0B/0B/s                host     3                                      │
-│node-a unit   ssh.service                                                        0.5%      ▅▅▅    8.0MiB             0B/0B/s                host     3                                      │
+│NODE   KIND   NAME                                                               CPU% HIST           MEM            IO R/W         NET RX/TX  PIDS                                          │
+│node-b incus  web-01                                                            45.0%      ▃▆█  256.0MiB   1.0KiB/2.5MiB/s   4.0KiB/2.0MiB/s    24                                          │
+│node-b docker └─ api-proxy-with-a-rather-long-container-name-that-needs-cutti…  15.0%      ▃▆█   64.0MiB         0B/512B/s               n/a     8                                          │
+│node-a incus  web-01                                                            45.0%      ▃▆█  256.0MiB   1.0KiB/2.5MiB/s   4.0KiB/2.0MiB/s    24                                          │
+│node-a docker └─ api-proxy-with-a-rather-long-container-name-that-needs-cutti…  15.0%      ▃▆█   64.0MiB         0B/512B/s               n/a     8                                          │
+│node-b unit   ssh.service                                                        0.5%      ▅▅▅    8.0MiB           0B/0B/s              host     3                                          │
+│node-a unit   ssh.service                                                        0.5%      ▅▅▅    8.0MiB           0B/0B/s              host     3                                          │
 │                                                                                                                                                                                            │
 │                                                                                                                                                                                            │
 │                                                                                                                                                                                            │

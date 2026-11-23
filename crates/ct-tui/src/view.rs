@@ -2301,7 +2301,7 @@ fn containers_panel_title(state: &TuiState, count: usize) -> String {
 }
 
 /// Width of the `read/write/s` and `rx/tx/s` columns.
-const RATE_PAIR_W: usize = 19;
+const RATE_PAIR_W: usize = 17;
 
 fn render_container_row_line<'a>(
     row: &CgroupRow<'a>,
@@ -2394,7 +2394,7 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let spark_w = 8usize;
     let node_w = node_col_width(state);
     let name_w = usize::from(inner.width)
-        .saturating_sub(80 + node_w)
+        .saturating_sub(76 + node_w)
         .clamp(12, 64);
 
     let mut lines = Vec::with_capacity(usize::from(inner.height));
