@@ -527,13 +527,14 @@ pub fn footer_pairs(mode: KeyMode, cg_filter: bool) -> Vec<(&'static str, &'stat
         .collect()
 }
 
-/// Footer line: `q quit  ? help ...  │ theme: name`.
+/// Footer line: `q quit  ? help ...  │ theme: name` (theme name only when it fits in `width`).
 #[must_use]
 pub fn footer_line(
     skin: &Skin<'_>,
     mode: KeyMode,
     cg_filter: bool,
     theme_name: &str,
+    width: usize,
 ) -> Line<'static> {
     let pairs = footer_pairs(mode, cg_filter);
     let mut spans = Vec::with_capacity(pairs.len() * 3 + 2);
@@ -542,8 +543,13 @@ pub fn footer_line(
         spans.push(Span::styled(format!("{lead}{key}"), skin.key()));
         spans.push(Span::styled(format!(" {label}"), skin.muted()));
     }
-    spans.push(Span::styled(" │ ", skin.border()));
-    spans.push(Span::styled(format!("theme: {theme_name}"), skin.muted()));
+    let hints_w = Line::from(spans.clone()).width();
+    let theme_text = format!("theme: {theme_name}");
+    // The theme name is the first thing to go when the keys alone fill the row.
+    if hints_w + 3 + theme_text.chars().count() <= width {
+        spans.push(Span::styled(" │ ", skin.border()));
+        spans.push(Span::styled(theme_text, skin.muted()));
+    }
     Line::from(spans)
 }
 

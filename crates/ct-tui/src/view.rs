@@ -912,45 +912,59 @@ fn render_memory_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     render_multi_node_memory(frame, inner, &visible, state);
 }
 
-/// One memory row: `{label}[bar] {pct}  {sizes}`. The bar is dropped (and then the optional
-/// `extra` text) when the row is too narrow.
+/// One memory row: `{label}[bar] {pct}  {tail}`; `bar_w` is shared by all rows of a panel so the
+/// bars line up.
 fn memory_row(
     skin: &Skin<'_>,
     mut label: Vec<Span<'static>>,
-    label_w: usize,
     used: u64,
     total: u64,
-    extra: Option<&str>,
-    width: usize,
+    bar_w: Option<usize>,
+    tail: &str,
 ) -> Line<'static> {
     let (_, pct_value) = ui::ratio(used, total);
-    let pct_s = ui::pct_w(pct_value, 6);
-    let sizes = format!("{} / {}", ui::bytes(used), ui::bytes(total));
-    let mut bar_w = None;
-    let mut tail = sizes.clone();
-    for candidate in extra
-        .iter()
-        .map(|e| format!("{sizes}{e}"))
-        .chain(std::iter::once(sizes.clone()))
-    {
-        // `{label}[bar] {pct}  {tail}`
-        let avail = width.saturating_sub(label_w + 1 + pct_s.len() + 2 + candidate.chars().count());
-        bar_w = ui::bar_width(avail);
-        tail = candidate;
-        if bar_w.is_some() {
-            break;
-        }
-    }
     if let Some(bw) = bar_w {
         label.extend(ui::bar(skin, pct_value, bw));
         label.push(Span::raw(" "));
     }
     label.push(Span::styled(
-        pct_s,
+        ui::pct_w(pct_value, 6),
         Style::default().fg(skin.gradient(pct_value)),
     ));
     label.push(Span::styled(format!("  {tail}"), skin.fg()));
     Line::from(label)
+}
+
+/// Text after the percentage at a detail `level`: 0 = `used / total` plus `extra`,
+/// 1 = `used / total`, 2 = `used` only.
+fn memory_tail(used: u64, total: u64, extra: &str, level: u8) -> String {
+    match level {
+        0 => format!("{} / {}{extra}", ui::bytes(used), ui::bytes(total)),
+        1 => format!("{} / {}", ui::bytes(used), ui::bytes(total)),
+        _ => ui::bytes(used),
+    }
+}
+
+/// Bar width common to every row, given the widest tail and the label width; `None` when the
+/// bars would be too small.
+fn memory_bar_width(width: usize, label_w: usize, tails: &[String]) -> Option<usize> {
+    let tail_w = tails.iter().map(|t| t.chars().count()).max().unwrap_or(0);
+    // `{label}[bar] {pct:6}  {tail}`
+    ui::bar_width(width.saturating_sub(label_w + 1 + 6 + 2 + tail_w))
+}
+
+/// Picks the most detailed tail level in which a bar still fits; returns the level and the bar.
+fn memory_layout(
+    width: usize,
+    label_w: usize,
+    tails_at: impl Fn(u8) -> Vec<String>,
+) -> (u8, Option<usize>) {
+    for level in 0..=2 {
+        if let Some(bw) = memory_bar_width(width, label_w, &tails_at(level)) {
+            return (level, Some(bw));
+        }
+    }
+    (1, None)
 }
 
 fn render_single_node_memory(frame: &mut Frame, inner: Rect, mem: &MemSample, skin: &Skin<'_>) {
@@ -958,29 +972,42 @@ fn render_single_node_memory(frame: &mut Frame, inner: Rect, mem: &MemSample, sk
     let w = usize::from(inner.width);
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(max_rows);
 
+    let has_swap = mem.swap_total_bytes > 0;
+    let tails_at = |level: u8| -> Vec<String> {
+        let mut t = vec![memory_tail(mem.used_bytes, mem.total_bytes, "", level)];
+        if has_swap {
+            t.push(memory_tail(
+                mem.swap_used_bytes,
+                mem.swap_total_bytes,
+                "",
+                level,
+            ));
+        }
+        t
+    };
+    let (level, bar_w) = memory_layout(w, 5, tails_at);
+
     lines.push(memory_row(
         skin,
         vec![Span::styled("RAM  ", skin.bold())],
-        5,
         mem.used_bytes,
         mem.total_bytes,
-        None,
-        w,
+        bar_w,
+        &memory_tail(mem.used_bytes, mem.total_bytes, "", level),
     ));
 
     if lines.len() < max_rows {
-        if mem.swap_total_bytes == 0 {
-            lines.push(Line::from(Span::styled("Swap none", skin.muted())));
-        } else {
+        if has_swap {
             lines.push(memory_row(
                 skin,
                 vec![Span::styled("Swap ", skin.bold())],
-                5,
                 mem.swap_used_bytes,
                 mem.swap_total_bytes,
-                None,
-                w,
+                bar_w,
+                &memory_tail(mem.swap_used_bytes, mem.swap_total_bytes, "", level),
             ));
+        } else {
+            lines.push(Line::from(Span::styled("Swap none", skin.muted())));
         }
     }
 
@@ -996,42 +1023,55 @@ fn render_multi_node_memory(
     let skin = Skin::new(&state.theme, state.truecolor);
     let max_rows = usize::from(inner.height);
     let w = usize::from(inner.width);
-    let mut lines: Vec<Line<'_>> = Vec::with_capacity(max_rows);
     let name_w = visible
         .iter()
         .map(|(_, id, _)| id.as_str().chars().count())
         .max()
         .unwrap_or(1)
         .min(12);
+    let label_w = 2 + name_w + 1;
 
-    for &(idx, node_id, view) in visible {
+    let mems: Vec<Option<&MemSample>> = visible
+        .iter()
+        .map(|(_, _, v)| v.latest.as_ref().and_then(|s| s.mem.as_ref()))
+        .collect();
+    let tail_of = |m: &MemSample, level: u8| {
+        let extra = if m.swap_total_bytes > 0 {
+            format!("  swp {}", ui::bytes(m.swap_used_bytes))
+        } else {
+            String::new()
+        };
+        memory_tail(m.used_bytes, m.total_bytes, &extra, level)
+    };
+    let (level, bar_w) = memory_layout(w, label_w, |level| {
+        mems.iter().flatten().map(|m| tail_of(m, level)).collect()
+    });
+
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(max_rows);
+    for (&(idx, node_id, _), mem) in visible.iter().zip(&mems) {
         if lines.len() >= max_rows {
             break;
         }
-        let node_color = state.node_color(node_id, idx);
         let label = vec![
-            ui::marker(node_color),
+            ui::marker(state.node_color(node_id, idx)),
             Span::styled(
                 format!("{} ", ui::fit(node_id.as_str(), name_w)),
                 skin.bold(),
             ),
         ];
-        let Some(mem) = view.latest.as_ref().and_then(|s| s.mem.as_ref()) else {
+        let Some(mem) = mem else {
             let mut spans = label;
             spans.push(Span::styled("--", skin.muted()));
             lines.push(Line::from(spans));
             continue;
         };
-        let extra =
-            (mem.swap_total_bytes > 0).then(|| format!("  swp {}", ui::bytes(mem.swap_used_bytes)));
         lines.push(memory_row(
             &skin,
             label,
-            2 + name_w + 1,
             mem.used_bytes,
             mem.total_bytes,
-            extra.as_deref(),
-            w,
+            bar_w,
+            &tail_of(mem, level),
         ));
     }
 
@@ -1183,18 +1223,36 @@ fn disk_row(
     let util_color = skin.gradient(util);
     let read_s = ui::rate(read);
     let write_s = ui::rate(write);
-    let tag_s = tag
+    let tag_full = tag
         .map(|t| format!(" {}", ui::fit(t, 7)))
         .unwrap_or_default();
-    let fixed = 2 + name_w + tag_s.chars().count();
-    let mut metrics_s = format!(" R:{read_s:>10} W:{write_s:>10} ");
-    let mut pct_s = ui::pct_w(util, 6);
-    if fixed + metrics_s.len() + pct_s.len() > width {
-        // Narrow panel: drop the column padding so the utilisation still fits.
-        metrics_s = format!(" R:{read_s} W:{write_s} ");
-        pct_s = ui::pct(util);
-    }
-    let used = fixed + metrics_s.len() + pct_s.chars().count();
+    // Widest first; narrow panels drop padding, then the disk tag, then the rates, so the
+    // utilisation always stays visible.
+    let candidates = [
+        (
+            tag_full.clone(),
+            format!(" R:{read_s:>10} W:{write_s:>10} "),
+            ui::pct_w(util, 6),
+        ),
+        (tag_full, format!(" R:{read_s} W:{write_s} "), ui::pct(util)),
+        (
+            String::new(),
+            format!(" R:{read_s} W:{write_s} "),
+            ui::pct(util),
+        ),
+        (String::new(), " ".to_owned(), ui::pct(util)),
+    ];
+    let cost = |c: &(String, String, String)| {
+        2 + name_w + c.0.chars().count() + c.1.chars().count() + c.2.chars().count()
+    };
+    let chosen = candidates
+        .iter()
+        .find(|c| cost(c) <= width)
+        .unwrap_or(&candidates[3])
+        .clone();
+    let (tag_s, metrics_s, pct_s) = chosen;
+    let used =
+        2 + name_w + tag_s.chars().count() + metrics_s.chars().count() + pct_s.chars().count();
     let rem = width.saturating_sub(used);
 
     let mut spans = vec![
@@ -1375,7 +1433,13 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             ui::KeyMode::Dashboard
         };
-        ui::footer_line(&skin, mode, state.proc_cgroup_filter.is_some(), &theme.name)
+        ui::footer_line(
+            &skin,
+            mode,
+            state.proc_cgroup_filter.is_some(),
+            &theme.name,
+            usize::from(area.width),
+        )
     };
     frame.render_widget(
         Paragraph::new(ui::clip_line(line, usize::from(area.width)))
@@ -1477,12 +1541,12 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = if show_node_col {
         format!(
-            "{:<node_w$} {:>6} {:<8} {:>6} {:>7} {} {}",
+            "{:<node_w$} {:>6} {:<8} {:>6} {:>9} {} {}",
             "NODE", "PID", "USER", "CPU%", "MEM", "S", "COMMAND"
         )
     } else {
         format!(
-            "{:>6} {:<8} {:>6} {:>7} {} {}",
+            "{:>6} {:<8} {:>6} {:>9} {} {}",
             "PID", "USER", "CPU%", "MEM", "S", "COMMAND"
         )
     };
@@ -1500,7 +1564,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         for row in rows.into_iter().take(max_rows) {
             let p = row.proc;
             let cpu_s = ui::fit_right(&ui::pct_unbounded(p.cpu_pct), 6);
-            let mem_s = ui::fit_right(&ui::bytes(p.mem_bytes), 7);
+            let mem_s = ui::fit_right(&ui::bytes(p.mem_bytes), 9);
             let user_s = ui::fit(&p.user, 8);
             let cmd_s = format!("{}{}", row.prefix, p.command);
 
