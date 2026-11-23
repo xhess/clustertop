@@ -136,7 +136,7 @@ where
                 handles[idx].0.abort();
                 handles[idx].1.abort();
             }
-            NodeEvent::Processes { .. } => {}
+            NodeEvent::Processes { .. } | NodeEvent::Cgroups { .. } => {}
         }
     }
 

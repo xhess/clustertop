@@ -184,7 +184,7 @@ pub fn parse_tick(input: &str) -> Result<RawTick, ParseError> {
     })
 }
 
-fn parse_uptime_str(s: &str) -> Option<f64> {
+pub(crate) fn parse_uptime_str(s: &str) -> Option<f64> {
     let token = s.split_whitespace().next()?;
     let val: f64 = token.parse().ok()?;
     if val.is_finite() && val >= 0.0 {
@@ -296,7 +296,7 @@ fn parse_loadavg(line: &str) -> Option<LoadAvg> {
     }
 }
 
-fn parse_net_dev(lines: &[&str]) -> Vec<NetIfaceRaw> {
+pub(crate) fn parse_net_dev(lines: &[&str]) -> Vec<NetIfaceRaw> {
     let mut out = Vec::new();
     for line in lines {
         let Some((name_part, stats_part)) = line.split_once(':') else {

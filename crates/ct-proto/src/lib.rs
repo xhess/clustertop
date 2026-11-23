@@ -12,6 +12,9 @@ pub const PROBE_SCRIPT_VERSION: u32 = 1;
 /// Version of the Tier 0 on-demand POSIX `sh` process probe script output format.
 pub const PROC_PROBE_SCRIPT_VERSION: u32 = 1;
 
+/// Version of the Tier 0 on-demand POSIX `sh` cgroup probe script output format.
+pub const CGROUP_PROBE_SCRIPT_VERSION: u32 = 1;
+
 /// Opaque identifier for a monitored cluster node (typically its SSH host alias).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -371,6 +374,117 @@ pub struct ProcessSample {
     pub command: String,
 }
 
+/// Canonical cgroup v2 path identifier relative to `/sys/fs/cgroup` (e.g. `"/lxc.payload.app-01"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CgroupId(String);
+
+impl CgroupId {
+    /// Creates a new `CgroupId` from a string-like value.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Returns the cgroup path identifier as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for CgroupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for CgroupId {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+}
+
+impl From<String> for CgroupId {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl AsRef<str> for CgroupId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Container runtime or systemd unit classification derived from a cgroup v2 path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CgroupKind {
+    /// Incus / LXC system container (`lxc.payload.<name>`).
+    IncusLxc,
+    /// Docker container (`docker-<id>.scope` or `/docker/<id>`).
+    Docker,
+    /// Podman container (`libpod-<id>.scope`).
+    Podman,
+    /// `systemd-nspawn` container or VM (`machine-<name>.scope`).
+    Nspawn,
+    /// Kubernetes pod container (`kubepods*/pod<uid>/<cid>`).
+    Kubernetes,
+    /// Systemd service unit (`<unit>.service`).
+    SystemdUnit,
+    /// Systemd per-user slice/manager (`user@<uid>.service`).
+    SystemdUser,
+}
+
+/// Network namespace visibility and throughput for a cgroup.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CgroupNet {
+    /// Shares the host network namespace (no separate container network stats).
+    Host,
+    /// Network namespace or `/proc/<pid>/net/dev` was unreadable, or no PID exists.
+    Unreadable,
+    /// Separate network namespace with per-interface and aggregate rates (excluding `lo`).
+    Isolated {
+        /// Aggregate receive throughput in bytes/sec across non-loopback interfaces.
+        rx_bytes_per_sec: f64,
+        /// Aggregate transmit throughput in bytes/sec across non-loopback interfaces.
+        tx_bytes_per_sec: f64,
+        /// Per-interface throughput rates.
+        ifaces: Vec<NetIfaceSample>,
+    },
+}
+
+/// Computed resource usage and metadata for a single classified cgroup on a node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CgroupSample {
+    /// Canonical cgroup v2 path relative to `/sys/fs/cgroup`.
+    pub id: CgroupId,
+    /// Detected runtime or unit kind.
+    pub kind: CgroupKind,
+    /// Display name (container name, 12-char short ID, unit name, or UID).
+    pub name: String,
+    /// Full container runtime ID when applicable (Docker, Podman, Kubernetes).
+    pub runtime_id: Option<String>,
+    /// Nearest enclosing classified ancestor cgroup (e.g. Incus host for nested Docker, or `user@<uid>.service` for rootless Podman).
+    pub parent: Option<CgroupId>,
+    /// CPU utilization percentage over the sampling interval (`0.0..=100.0 * cores`).
+    pub cpu_pct: f64,
+    /// Current memory usage in bytes (`memory.current`).
+    pub mem_bytes: u64,
+    /// Anonymous memory in bytes (`memory.stat` `anon`).
+    pub mem_anon_bytes: u64,
+    /// Page cache / file memory in bytes (`memory.stat` `file`).
+    pub mem_file_bytes: u64,
+    /// Aggregate block read throughput in bytes/sec (`io.stat` `rbytes`).
+    pub io_read_bytes_per_sec: f64,
+    /// Aggregate block write throughput in bytes/sec (`io.stat` `wbytes`).
+    pub io_write_bytes_per_sec: f64,
+    /// Current number of PIDs in the cgroup (`pids.current`).
+    pub pids: u64,
+    /// Network namespace status and throughput.
+    pub net: CgroupNet,
+}
+
 /// Events emitted by a per-node collection session task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NodeEvent {
@@ -394,6 +508,13 @@ pub enum NodeEvent {
         node: NodeId,
         /// Active processes on the node.
         processes: Vec<ProcessSample>,
+    },
+    /// A new cgroup/container snapshot was computed from the on-demand cgroup scan.
+    Cgroups {
+        /// Target node identifier.
+        node: NodeId,
+        /// Classified cgroups on the node.
+        cgroups: Vec<CgroupSample>,
     },
 }
 
@@ -502,6 +623,71 @@ mod tests {
         let json = serde_json::to_string(&ev).expect("serialize NodeEvent::Processes");
         let back: NodeEvent =
             serde_json::from_str(&json).expect("deserialize NodeEvent::Processes");
+        assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn cgroup_id_serializes_transparently() {
+        let id = CgroupId::from("/lxc.payload.app-01");
+        assert_eq!(id.as_ref(), "/lxc.payload.app-01");
+        assert_eq!(id.to_string(), "/lxc.payload.app-01");
+        let json = serde_json::to_string(&id).expect("serialize CgroupId");
+        assert_eq!(json, "\"/lxc.payload.app-01\"");
+        let back: CgroupId = serde_json::from_str(&json).expect("deserialize CgroupId");
+        assert_eq!(back, id);
+    }
+
+    #[test]
+    fn cgroup_sample_and_event_round_trip_json() {
+        let ev = NodeEvent::Cgroups {
+            node: NodeId::new("node-a"),
+            cgroups: vec![
+                CgroupSample {
+                    id: CgroupId::new("/lxc.payload.web-01"),
+                    kind: CgroupKind::IncusLxc,
+                    name: "web-01".to_owned(),
+                    runtime_id: None,
+                    parent: None,
+                    cpu_pct: 14.2,
+                    mem_bytes: 256 * 1024 * 1024,
+                    mem_anon_bytes: 128 * 1024 * 1024,
+                    mem_file_bytes: 100 * 1024 * 1024,
+                    io_read_bytes_per_sec: 1024.0,
+                    io_write_bytes_per_sec: 2048.0,
+                    pids: 24,
+                    net: CgroupNet::Isolated {
+                        rx_bytes_per_sec: 5000.0,
+                        tx_bytes_per_sec: 2500.0,
+                        ifaces: vec![NetIfaceSample {
+                            name: "eth0".to_owned(),
+                            rx_bytes_per_sec: 5000.0,
+                            tx_bytes_per_sec: 2500.0,
+                            rx_packets_per_sec: 10.0,
+                            tx_packets_per_sec: 5.0,
+                            rx_errs_per_sec: 0.0,
+                            tx_errs_per_sec: 0.0,
+                        }],
+                    },
+                },
+                CgroupSample {
+                    id: CgroupId::new("/system.slice/ssh.service"),
+                    kind: CgroupKind::SystemdUnit,
+                    name: "ssh.service".to_owned(),
+                    runtime_id: None,
+                    parent: None,
+                    cpu_pct: 0.1,
+                    mem_bytes: 8 * 1024 * 1024,
+                    mem_anon_bytes: 4 * 1024 * 1024,
+                    mem_file_bytes: 4 * 1024 * 1024,
+                    io_read_bytes_per_sec: 0.0,
+                    io_write_bytes_per_sec: 0.0,
+                    pids: 2,
+                    net: CgroupNet::Host,
+                },
+            ],
+        };
+        let json = serde_json::to_string(&ev).expect("serialize NodeEvent::Cgroups");
+        let back: NodeEvent = serde_json::from_str(&json).expect("deserialize NodeEvent::Cgroups");
         assert_eq!(back, ev);
     }
 }

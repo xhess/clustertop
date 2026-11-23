@@ -328,6 +328,7 @@ impl TuiState {
                     view.processes = processes;
                 }
             }
+            NodeEvent::Cgroups { .. } => {}
         }
     }
 

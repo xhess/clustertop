@@ -20,7 +20,7 @@ fn pct(part: u64, total: u64) -> f64 {
     }
 }
 
-fn rate(prev: u64, cur: u64, dt_secs: f64) -> f64 {
+pub(crate) fn rate(prev: u64, cur: u64, dt_secs: f64) -> f64 {
     if dt_secs <= 0.0 {
         0.0
     } else {
@@ -175,7 +175,7 @@ fn compute_mem_sample(mem: &MemRaw) -> MemSample {
     }
 }
 
-fn compute_net_sample(
+pub(crate) fn compute_net_sample(
     prev: Option<&NetIfaceRaw>,
     cur: &NetIfaceRaw,
     dt_secs: f64,

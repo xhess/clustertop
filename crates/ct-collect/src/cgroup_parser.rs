@@ -1,0 +1,477 @@
+//! Pure Tier 0 cgroup v2 probe parser and delta computation.
+
+use std::collections::{BTreeSet, HashMap};
+
+use ct_proto::{CgroupId, CgroupNet, CgroupSample, NetIfaceRaw, CGROUP_PROBE_SCRIPT_VERSION};
+
+use crate::cgroup_classify::{canonical_cgroup_id, classify_cgroup};
+use crate::delta::{compute_net_sample, rate};
+use crate::parser::{parse_net_dev, parse_uptime_str, ParseError};
+
+const CGROUP_FS_PREFIX: &str = "/sys/fs/cgroup";
+
+/// Raw per-cgroup counters parsed from a single `CTCGPROBE` tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawCgroupEntry {
+    /// Canonical cgroup path relative to `/sys/fs/cgroup` (e.g. `"/lxc.payload.app-01"`).
+    pub id: CgroupId,
+    /// Cumulative CPU usage in microseconds from `cpu.stat` (`usage_usec`).
+    pub cpu_usage_usec: u64,
+    /// Current memory usage in bytes from `memory.current`.
+    pub mem_bytes: u64,
+    /// Anonymous memory in bytes from `memory.stat` (`anon`).
+    pub mem_anon_bytes: u64,
+    /// Page cache / file memory in bytes from `memory.stat` (`file`).
+    pub mem_file_bytes: u64,
+    /// Cumulative bytes read across all block devices from `io.stat` (`rbytes`).
+    pub io_rbytes: u64,
+    /// Cumulative bytes written across all block devices from `io.stat` (`wbytes`).
+    pub io_wbytes: u64,
+    /// Current PID count from `pids.current`.
+    pub pids: u64,
+    /// First PID listed in `cgroup.procs`, if any.
+    pub init_pid: Option<u32>,
+}
+
+impl RawCgroupEntry {
+    fn new(id: CgroupId) -> Self {
+        Self {
+            id,
+            cpu_usage_usec: 0,
+            mem_bytes: 0,
+            mem_anon_bytes: 0,
+            mem_file_bytes: 0,
+            io_rbytes: 0,
+            io_wbytes: 0,
+            pids: 0,
+            init_pid: None,
+        }
+    }
+}
+
+/// Parsed snapshot of all cgroups and network namespaces from one `CTCGPROBE` tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawCgroupTick {
+    /// Node uptime in seconds from `/proc/uptime`.
+    pub uptime_secs: f64,
+    /// Host `/proc/net/dev` counters.
+    pub host_net: Vec<NetIfaceRaw>,
+    /// Host network namespace identifier from `readlink /proc/1/ns/net`, if readable.
+    pub host_netns: Option<String>,
+    /// Per-PID network namespace identifiers from `N <pid> <netns>`.
+    pub pid_netns: HashMap<u32, String>,
+    /// Per-PID `/proc/<pid>/net/dev` counters (only present when readable).
+    pub pid_net: HashMap<u32, Vec<NetIfaceRaw>>,
+    /// Discovered cgroup entries.
+    pub cgroups: Vec<RawCgroupEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CgroupFileKind {
+    CpuStat,
+    MemoryCurrent,
+    MemoryStat,
+    IoStat,
+    PidsCurrent,
+    CgroupProcs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileTarget {
+    Ignore,
+    HostNet,
+    PidNet(u32),
+    CgroupFile(usize, CgroupFileKind),
+}
+
+/// Parses and validates the `CTCGPROBE <version>` stream header line.
+///
+/// # Errors
+///
+/// Returns [`ParseError::InvalidHeader`] if the line does not match `CTCGPROBE <u32>`,
+/// or [`ParseError::UnsupportedVersion`] if the version is not [`CGROUP_PROBE_SCRIPT_VERSION`].
+pub fn parse_cgroup_header(line: &str) -> Result<u32, ParseError> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("CTCGPROBE ")
+        .ok_or_else(|| ParseError::InvalidHeader(trimmed.to_owned()))?;
+    let version: u32 = rest
+        .trim()
+        .parse()
+        .map_err(|_| ParseError::InvalidHeader(trimmed.to_owned()))?;
+    if version != CGROUP_PROBE_SCRIPT_VERSION {
+        return Err(ParseError::UnsupportedVersion(version));
+    }
+    Ok(version)
+}
+
+/// Parses a single `CTCGPROBE` tick (optionally preceded by `CTCGPROBE <version>`)
+/// into a [`RawCgroupTick`].
+///
+/// Missing or permission-denied cgroup or `/proc/<pid>/net/dev` files are tolerated.
+///
+/// # Errors
+///
+/// Returns [`ParseError`] if an invalid/unsupported `CTCGPROBE` header is present,
+/// or if `@T` / `@E` framing or uptime is missing or malformed.
+pub fn parse_cgroup_tick(input: &str) -> Result<RawCgroupTick, ParseError> {
+    let mut uptime_secs: Option<f64> = None;
+    let mut saw_start = false;
+    let mut saw_end = false;
+    let mut in_files = false;
+    let mut target = FileTarget::Ignore;
+
+    let mut host_netns: Option<String> = None;
+    let mut pid_netns: HashMap<u32, String> = HashMap::new();
+    let mut host_net_lines: Vec<&str> = Vec::new();
+    let mut pid_net_lines: HashMap<u32, Vec<&str>> = HashMap::new();
+
+    let mut cgroups: Vec<RawCgroupEntry> = Vec::new();
+    let mut cgroup_idx: HashMap<CgroupId, usize> = HashMap::new();
+
+    for raw_line in input.lines() {
+        let line = raw_line.trim_end_matches('\r');
+
+        if !saw_start {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("CTCGPROBE") {
+                parse_cgroup_header(trimmed)?;
+                continue;
+            }
+            if let Some(rest) = line
+                .strip_prefix("@T ")
+                .or_else(|| (line == "@T").then_some(""))
+            {
+                saw_start = true;
+                uptime_secs = parse_uptime_str(rest);
+                if uptime_secs.is_none() && !rest.trim().is_empty() {
+                    return Err(ParseError::InvalidUptime(rest.trim().to_owned()));
+                }
+                continue;
+            }
+            continue;
+        }
+
+        if line.trim() == "@E" {
+            saw_end = true;
+            break;
+        }
+
+        if !in_files {
+            if line.trim() == "@F" {
+                in_files = true;
+                target = FileTarget::Ignore;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("N ") {
+                parse_netns_line(rest, &mut host_netns, &mut pid_netns);
+            }
+            continue;
+        }
+
+        if let Some(path) = line
+            .strip_prefix("==> ")
+            .and_then(|s| s.strip_suffix(" <=="))
+        {
+            target = resolve_file_target(path.trim(), &mut cgroups, &mut cgroup_idx);
+            continue;
+        }
+
+        match target {
+            FileTarget::Ignore => {}
+            FileTarget::HostNet => host_net_lines.push(line),
+            FileTarget::PidNet(pid) => pid_net_lines.entry(pid).or_default().push(line),
+            FileTarget::CgroupFile(idx, kind) => {
+                parse_cgroup_file_line(&mut cgroups[idx], kind, line);
+            }
+        }
+    }
+
+    if !saw_start {
+        return Err(ParseError::MissingTickStart);
+    }
+    if !saw_end {
+        return Err(ParseError::MissingTickEnd);
+    }
+
+    let uptime_secs = uptime_secs.ok_or_else(|| ParseError::InvalidUptime(String::new()))?;
+    let host_net = parse_net_dev(&host_net_lines);
+    let pid_net = pid_net_lines
+        .into_iter()
+        .filter_map(|(pid, lines)| {
+            let parsed = parse_net_dev(&lines);
+            (!parsed.is_empty()).then_some((pid, parsed))
+        })
+        .collect();
+
+    Ok(RawCgroupTick {
+        uptime_secs,
+        host_net,
+        host_netns,
+        pid_netns,
+        pid_net,
+        cgroups,
+    })
+}
+
+fn parse_netns_line(
+    rest: &str,
+    host_netns: &mut Option<String>,
+    pid_netns: &mut HashMap<u32, String>,
+) {
+    let mut parts = rest.split_whitespace();
+    let (Some(pid_s), Some(ns)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let Ok(pid) = pid_s.parse::<u32>() else {
+        return;
+    };
+    if ns.is_empty() {
+        return;
+    }
+    if pid == 1 {
+        *host_netns = Some(ns.to_owned());
+    } else {
+        pid_netns.insert(pid, ns.to_owned());
+    }
+}
+
+fn resolve_file_target(
+    path: &str,
+    cgroups: &mut Vec<RawCgroupEntry>,
+    cgroup_idx: &mut HashMap<CgroupId, usize>,
+) -> FileTarget {
+    if path == "/proc/net/dev" {
+        return FileTarget::HostNet;
+    }
+    if let Some(pid) = path
+        .strip_prefix("/proc/")
+        .and_then(|s| s.strip_suffix("/net/dev"))
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        return FileTarget::PidNet(pid);
+    }
+    if let Some(rel) = path.strip_prefix(CGROUP_FS_PREFIX) {
+        if let Some((dir_part, file_name)) = rel.rsplit_once('/') {
+            let kind = match file_name {
+                "cpu.stat" => Some(CgroupFileKind::CpuStat),
+                "memory.current" => Some(CgroupFileKind::MemoryCurrent),
+                "memory.stat" => Some(CgroupFileKind::MemoryStat),
+                "io.stat" => Some(CgroupFileKind::IoStat),
+                "pids.current" => Some(CgroupFileKind::PidsCurrent),
+                "cgroup.procs" => Some(CgroupFileKind::CgroupProcs),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let id = canonical_cgroup_id(dir_part);
+                let idx = if let Some(&idx) = cgroup_idx.get(&id) {
+                    idx
+                } else {
+                    let idx = cgroups.len();
+                    cgroups.push(RawCgroupEntry::new(id.clone()));
+                    cgroup_idx.insert(id, idx);
+                    idx
+                };
+                return FileTarget::CgroupFile(idx, kind);
+            }
+        }
+    }
+    FileTarget::Ignore
+}
+
+fn parse_cgroup_file_line(entry: &mut RawCgroupEntry, kind: CgroupFileKind, line: &str) {
+    match kind {
+        CgroupFileKind::CpuStat => {
+            if let Some(v) = line
+                .strip_prefix("usage_usec ")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                entry.cpu_usage_usec = v;
+            }
+        }
+        CgroupFileKind::MemoryCurrent => {
+            if let Ok(v) = line.trim().parse::<u64>() {
+                entry.mem_bytes = v;
+            }
+        }
+        CgroupFileKind::MemoryStat => {
+            if let Some(v) = line
+                .strip_prefix("anon ")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                entry.mem_anon_bytes = v;
+            } else if let Some(v) = line
+                .strip_prefix("file ")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                entry.mem_file_bytes = v;
+            }
+        }
+        CgroupFileKind::IoStat => {
+            for tok in line.split_whitespace() {
+                if let Some(v) = tok
+                    .strip_prefix("rbytes=")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    entry.io_rbytes = entry.io_rbytes.saturating_add(v);
+                } else if let Some(v) = tok
+                    .strip_prefix("wbytes=")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    entry.io_wbytes = entry.io_wbytes.saturating_add(v);
+                }
+            }
+        }
+        CgroupFileKind::PidsCurrent => {
+            if let Ok(v) = line.trim().parse::<u64>() {
+                entry.pids = v;
+            }
+        }
+        CgroupFileKind::CgroupProcs => {
+            if entry.init_pid.is_none() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    entry.init_pid = Some(pid);
+                }
+            }
+        }
+    }
+}
+
+/// Computes classified [`CgroupSample`]s from two consecutive [`RawCgroupTick`]s.
+///
+/// Unclassified cgroups (root slices, internal `init.scope` / `container` sub-cgroups,
+/// `libpod-conmon-*`, `lxc.monitor.*`) are omitted. Handles node reboots, counter wraps,
+/// and unreadable or host-shared network namespaces.
+#[must_use]
+pub fn diff_cgroups(prev: &RawCgroupTick, cur: &RawCgroupTick) -> Vec<CgroupSample> {
+    let dt = cur.uptime_secs - prev.uptime_secs;
+    let valid_dt = cur.uptime_secs >= prev.uptime_secs && dt.is_finite() && dt > 0.0;
+
+    let prev_by_id: HashMap<&str, &RawCgroupEntry> = if valid_dt {
+        prev.cgroups.iter().map(|c| (c.id.as_str(), c)).collect()
+    } else {
+        HashMap::new()
+    };
+
+    let host_iface_names: BTreeSet<&str> = cur.host_net.iter().map(|i| i.name.as_str()).collect();
+
+    cur.cgroups
+        .iter()
+        .filter_map(|cur_entry| {
+            let class = classify_cgroup(cur_entry.id.as_str())?;
+            let prev_entry = prev_by_id.get(cur_entry.id.as_str()).copied();
+
+            let (cpu_pct, io_read_bytes_per_sec, io_write_bytes_per_sec) = match prev_entry {
+                Some(prev_e) if valid_dt => {
+                    let d_usec = cur_entry
+                        .cpu_usage_usec
+                        .saturating_sub(prev_e.cpu_usage_usec);
+                    #[allow(clippy::cast_precision_loss)]
+                    let pct = (d_usec as f64 / (dt * 1_000_000.0)) * 100.0;
+                    let cpu_pct = if pct.is_finite() && pct >= 0.0 {
+                        pct
+                    } else {
+                        0.0
+                    };
+                    (
+                        cpu_pct,
+                        rate(prev_e.io_rbytes, cur_entry.io_rbytes, dt),
+                        rate(prev_e.io_wbytes, cur_entry.io_wbytes, dt),
+                    )
+                }
+                _ => (0.0, 0.0, 0.0),
+            };
+
+            let net = compute_cgroup_net(
+                cur_entry,
+                prev_entry,
+                prev,
+                cur,
+                &host_iface_names,
+                valid_dt,
+                dt,
+            );
+
+            Some(CgroupSample {
+                id: cur_entry.id.clone(),
+                kind: class.kind,
+                name: class.name,
+                runtime_id: class.runtime_id,
+                parent: class.parent,
+                cpu_pct,
+                mem_bytes: cur_entry.mem_bytes,
+                mem_anon_bytes: cur_entry.mem_anon_bytes,
+                mem_file_bytes: cur_entry.mem_file_bytes,
+                io_read_bytes_per_sec,
+                io_write_bytes_per_sec,
+                pids: cur_entry.pids,
+                net,
+            })
+        })
+        .collect()
+}
+
+fn compute_cgroup_net(
+    cur_entry: &RawCgroupEntry,
+    prev_entry: Option<&RawCgroupEntry>,
+    prev: &RawCgroupTick,
+    cur: &RawCgroupTick,
+    host_iface_names: &BTreeSet<&str>,
+    valid_dt: bool,
+    dt: f64,
+) -> CgroupNet {
+    let Some(pid) = cur_entry.init_pid else {
+        return CgroupNet::Unreadable;
+    };
+    let Some(cur_ifaces) = cur.pid_net.get(&pid) else {
+        return CgroupNet::Unreadable;
+    };
+
+    if let (Some(host_ns), Some(pid_ns)) = (&cur.host_netns, cur.pid_netns.get(&pid)) {
+        if host_ns == pid_ns {
+            return CgroupNet::Host;
+        }
+    } else if !host_iface_names.is_empty() {
+        let cur_names: BTreeSet<&str> = cur_ifaces.iter().map(|i| i.name.as_str()).collect();
+        if cur_names == *host_iface_names {
+            return CgroupNet::Host;
+        }
+    }
+
+    let prev_ifaces = if valid_dt {
+        prev_entry
+            .and_then(|e| e.init_pid)
+            .and_then(|ppid| prev.pid_net.get(&ppid))
+    } else {
+        None
+    };
+
+    let ifaces: Vec<_> = cur_ifaces
+        .iter()
+        .map(|cur_iface| {
+            let prev_iface =
+                prev_ifaces.and_then(|list| list.iter().find(|p| p.name == cur_iface.name));
+            compute_net_sample(prev_iface, cur_iface, if valid_dt { dt } else { 0.0 })
+        })
+        .collect();
+
+    let rx_bytes_per_sec = ifaces
+        .iter()
+        .filter(|i| i.name != "lo")
+        .map(|i| i.rx_bytes_per_sec)
+        .sum();
+    let tx_bytes_per_sec = ifaces
+        .iter()
+        .filter(|i| i.name != "lo")
+        .map(|i| i.tx_bytes_per_sec)
+        .sum();
+
+    CgroupNet::Isolated {
+        rx_bytes_per_sec,
+        tx_bytes_per_sec,
+        ifaces,
+    }
+}
