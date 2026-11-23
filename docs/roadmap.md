@@ -7,7 +7,7 @@ flowchart LR
   M0["M0 dev baseline<br/>0008"] --> M1["M1 one node, end to end<br/>0002 core + 0003 minimal"]
   M1 --> M2["M2 multi-node dashboard<br/>0003 + 0005 basic"]
   M2 --> M3["M3 containers<br/>0004"]
-  M3 --> M4["M4 agent tiers + packaging<br/>0006 + 0007"]
+  M3 --> M4["M4 agent tiers + packaging<br/>0006 + 0007 + 0005/0009"]
 ```
 
 ## M0: dev baseline (0008)
@@ -30,7 +30,7 @@ Thin vertical slice through every layer. The architecture is N-capable from day 
 Braille stacked/normalized CPU chart, heatmap, panels, tabs, process table (0003). Config file load + CLI precedence (first half of 0005).
 
 ## M3: containers (0004)
-## M4: agent tiers (0006) + packaging (0007); Config tab UI (rest of 0005)
+## M4: agent tiers (0006) + packaging (0007); Config tab UI (rest of 0005) + mouse support (0009)
 
 ## Review of the original suggestion
 "ct-proto data model + Tier 0 sh probe + minimal TUI for one node" is the right first slice. Additions above, and why:

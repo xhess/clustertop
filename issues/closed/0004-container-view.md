@@ -1,5 +1,5 @@
 # 0004: Container/cgroup view
-- Status: open
+- Status: closed
 - Type: feat
 - Opened: 2026-11-22
 - Plan: [plans/0004-container-view.md](plans/0004-container-view.md)
