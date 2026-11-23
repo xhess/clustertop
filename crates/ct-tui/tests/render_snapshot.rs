@@ -587,7 +587,7 @@ fn three_node_state(truecolor: bool) -> TuiState {
 #[test]
 fn per_core_heatmap_mem_net_disk_render_all_nodes() {
     let state = three_node_state(true);
-    let buf = render_to_buffer(&state, 100, 32);
+    let buf = render_to_buffer(&state, 100, 44);
     let screen = buffer_to_string(&buf);
 
     // All four lower panels + CPU panel are present.
@@ -605,14 +605,21 @@ fn per_core_heatmap_mem_net_disk_render_all_nodes() {
 
     let grad_mid = state.theme.gradient_color(55.0, true);
     let grad_high = state.theme.gradient_color(80.0, true);
+    let bar_fg = |c: Color| {
+        buf.content()
+            .iter()
+            .any(|cell| cell.fg == c && (cell.symbol() == "■"))
+    };
     assert!(
-        buf.content().iter().any(|cell| cell.bg == grad_mid),
-        "expected mid-gradient heatmap background cell {grad_mid:?}"
+        bar_fg(grad_mid),
+        "expected mid-gradient core bar {grad_mid:?}"
     );
     assert!(
-        buf.content().iter().any(|cell| cell.bg == grad_high),
-        "expected high-gradient heatmap background cell {grad_high:?}"
+        bar_fg(grad_high),
+        "expected high-gradient core bar {grad_high:?}"
     );
+    assert!(screen.contains("[■"), "expected IO-style core bars");
+    assert!(screen.contains(" 55%") && screen.contains(" 80%"));
 
     // Memory dense bars + totals.
     assert!(screen.contains('■'));
@@ -681,7 +688,7 @@ fn tabs_and_help_overlay_keybindings_and_rendering() {
 #[test]
 fn truecolor_false_uses_256_color_across_theme_and_heatmap() {
     let state = three_node_state(false);
-    let buf = render_to_buffer(&state, 100, 30);
+    let buf = render_to_buffer(&state, 100, 44);
 
     for cell in buf.content() {
         assert!(
@@ -699,8 +706,10 @@ fn truecolor_false_uses_256_color_across_theme_and_heatmap() {
     let grad_high_256 = state.theme.gradient_color(80.0, false);
     assert!(matches!(grad_high_256, Color::Indexed(_)));
     assert!(
-        buf.content().iter().any(|cell| cell.bg == grad_high_256),
-        "expected 256-color heatmap bg {grad_high_256:?}"
+        buf.content()
+            .iter()
+            .any(|cell| cell.fg == grad_high_256 && cell.symbol() == "■"),
+        "expected 256-color core bar {grad_high_256:?}"
     );
 }
 
@@ -2231,17 +2240,26 @@ fn single_node_cores_panel_shows_a_bar_for_every_core() {
         assert!(
             screen
                 .lines()
-                .any(|l| l.contains(&format!("{id:>2} █")) || l.contains(&format!("{id:>2} ░"))),
+                .any(|l| l.contains(&format!("{id:>2} [■")) || l.contains(&format!("{id:>2} [□"))),
             "core {id} bar missing:\n{screen}"
         );
     }
-    assert!(screen.contains('░'));
-    assert!(!screen.contains("more cores"));
+    assert!(!screen.contains("more"));
 }
 
 #[test]
-fn single_node_cores_panel_marks_truncation_instead_of_dropping_silently() {
+fn cores_panel_wraps_into_rows_and_marks_truncation() {
     let state = single_node_state_with_cores(256);
     let screen = render_to_string(&state, 60, 16);
-    assert!(screen.contains("more cores"), "{screen}");
+    assert!(screen.contains("more"), "{screen}");
+}
+
+#[test]
+fn cores_panel_groups_multi_node_cores_with_same_bar_style() {
+    let state = three_node_state(true);
+    let screen = render_to_string(&state, 100, 40);
+    let rows: Vec<&str> = screen.lines().filter(|l| l.contains(" [")).collect();
+    assert!(rows.iter().any(|l| l.contains("node-a")), "{screen}");
+    assert!(rows.iter().any(|l| l.contains("node-b")), "{screen}");
+    assert!(rows.iter().any(|l| l.contains("node-c")), "{screen}");
 }

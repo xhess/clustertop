@@ -734,7 +734,14 @@ fn render_cpu_chart(
     frame.render_widget(widget, area);
 }
 
-/// Renders the per-core heatmap panel (one cell per core, gradient background, grouped by node).
+struct CoreGroup<'a> {
+    label: Option<(String, Color)>,
+    cores: &'a [CoreSample],
+}
+
+/// Renders the per-core panel: one IO-style bar cell (`id [■■□□] pct%`) per core, wrapped into
+/// a grid. With several nodes each node is a labelled group; a single node has no label.
+#[allow(clippy::too_many_lines)]
 fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
@@ -746,221 +753,140 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
+    let muted = Style::default().fg(tc(theme.muted, truecolor));
     let visible = visible_nodes(state);
-    if visible.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "no core data",
-                Style::default().fg(tc(theme.muted, truecolor)),
-            )),
-            inner,
-        );
-        return;
-    }
-
-    if visible.len() == 1 {
-        render_single_node_cores_panel(frame, inner, visible[0].2, theme, truecolor);
-        return;
-    }
-
-    let max_label_len = visible
-        .iter()
-        .map(|(_, id, _)| id.as_str().chars().count())
-        .max()
-        .unwrap_or(1)
-        .min(12);
-    let avail_w = usize::from(inner.width);
-    let max_rows = usize::from(inner.height);
-    let mut lines: Vec<Line<'_>> = Vec::with_capacity(max_rows);
-
-    for (idx, node_id, view) in visible {
-        if lines.len() >= max_rows {
-            break;
-        }
-        let node_color = state.node_color(node_id, idx);
-        let label_text: String = node_id.as_str().chars().take(max_label_len).collect();
-        let padded_label = format!("{label_text:<max_label_len$} ");
-
-        let cores = view
-            .latest
-            .as_ref()
-            .and_then(|s| s.cpu.as_ref())
-            .map(|c| c.cores.as_slice());
-
-        let Some(cores) = cores else {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    padded_label,
-                    Style::default().fg(node_color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("--", Style::default().fg(tc(theme.muted, truecolor))),
-            ]));
-            continue;
-        };
-
-        if cores.is_empty() {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    padded_label,
-                    Style::default().fg(node_color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("0c", Style::default().fg(tc(theme.muted, truecolor))),
-            ]));
-            continue;
-        }
-
-        let prefix_w = padded_label.chars().count();
-        let first_row_cores = avail_w.saturating_sub(prefix_w).max(1);
-        let mut cursor = 0usize;
-
-        while cursor < cores.len() && lines.len() < max_rows {
-            let mut spans = Vec::new();
-            let take = if cursor == 0 {
-                spans.push(Span::styled(
-                    padded_label.clone(),
-                    Style::default().fg(node_color).add_modifier(Modifier::BOLD),
-                ));
-                first_row_cores
-            } else {
-                let indent = " ".repeat(prefix_w.min(avail_w.saturating_sub(1)));
-                let indent_len = indent.len();
-                spans.push(Span::raw(indent));
-                avail_w.saturating_sub(indent_len).max(1)
-            };
-
-            let end = (cursor + take).min(cores.len());
-            for core in &cores[cursor..end] {
-                let pct = clamp_pct(core.total_pct);
-                let cell_bg = theme.gradient_color(pct, truecolor);
-                spans.push(Span::styled(" ", Style::default().bg(cell_bg)));
-            }
-            lines.push(Line::from(spans));
-            cursor = end;
-        }
-    }
-
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn render_single_node_cores_panel(
-    frame: &mut Frame,
-    inner: Rect,
-    view: &NodeView,
-    theme: &Theme,
-    truecolor: bool,
-) {
-    let cores = view
-        .latest
-        .as_ref()
-        .and_then(|s| s.cpu.as_ref())
-        .map(|c| c.cores.as_slice())
-        .unwrap_or_default();
-    if cores.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "no core data",
-                Style::default().fg(tc(theme.muted, truecolor)),
-            )),
-            inner,
-        );
+    let multi = visible.len() > 1;
+    let label_w = if multi {
+        visible
+            .iter()
+            .map(|(_, id, _)| id.as_str().chars().count())
+            .max()
+            .unwrap_or(1)
+            .min(12)
+            + 1
     } else {
-        render_single_node_cores(frame, inner, cores, theme, truecolor);
-    }
-}
+        0
+    };
 
-/// Renders one text bar per core for a single node, in a column-major grid that uses as many
-/// columns as fit. Chooses the roomiest cell layout in which every core is visible; if none
-/// fits, shows as many as possible and a `+N more` marker.
-fn render_single_node_cores(
-    frame: &mut Frame,
-    inner: Rect,
-    cores: &[CoreSample],
-    theme: &Theme,
-    truecolor: bool,
-) {
+    let groups: Vec<CoreGroup<'_>> = visible
+        .iter()
+        .map(|(idx, id, view)| CoreGroup {
+            label: multi.then(|| {
+                (
+                    id.as_str().chars().take(label_w - 1).collect(),
+                    state.node_color(id, *idx),
+                )
+            }),
+            cores: view
+                .latest
+                .as_ref()
+                .and_then(|s| s.cpu.as_ref())
+                .map(|c| c.cores.as_slice())
+                .unwrap_or_default(),
+        })
+        .collect();
+
+    if groups.iter().all(|g| g.cores.is_empty()) {
+        frame.render_widget(Paragraph::new(Span::styled("no core data", muted)), inner);
+        return;
+    }
+
     let width = usize::from(inner.width);
     let height = usize::from(inner.height);
-    let id_w = cores
+    let id_w = groups
         .iter()
+        .flat_map(|g| g.cores.iter())
         .map(|c| c.id.to_string().len())
         .max()
         .unwrap_or(1)
         .max(2);
-
-    // (bar width, show percentage)
-    let layouts: [(usize, bool); 4] = [(10, true), (6, true), (6, false), (3, false)];
-    let cell_w = |(bar_w, show_pct): (usize, bool)| id_w + 1 + bar_w + if show_pct { 5 } else { 0 };
     let sep = 2usize;
-    let cols_for = |lay: (usize, bool)| ((width + sep) / (cell_w(lay) + sep)).max(1);
-
-    let fits = |lay: (usize, bool)| cores.len().div_ceil(cols_for(lay)) <= height;
-    let lay = layouts
-        .iter()
-        .copied()
-        .find(|&l| cell_w(l) <= width && fits(l))
-        .unwrap_or_else(|| {
-            layouts
-                .iter()
-                .copied()
-                .rfind(|&l| cell_w(l) <= width)
-                .unwrap_or((3, false))
-        });
-    let cols = cols_for(lay);
-    let full_rows = cores.len().div_ceil(cols);
-    let truncated = full_rows > height;
-    // When truncated, the last line is reserved for a `+N more` marker.
-    let rows = if truncated {
-        height.saturating_sub(1)
-    } else {
-        full_rows
+    let grid_w = width.saturating_sub(label_w).max(1);
+    // Cell: `{id} [` + bar + `] {pct}%` (same bar as the IO panel).
+    let cell_w = |bar_w: usize| id_w + 8 + bar_w;
+    let cols_for = |bar_w: usize| ((grid_w + sep) / (cell_w(bar_w) + sep)).max(1);
+    let rows_for = |bar_w: usize| -> usize {
+        let cols = cols_for(bar_w);
+        groups
+            .iter()
+            .map(|g| {
+                if g.cores.is_empty() {
+                    1
+                } else {
+                    g.cores.len().div_ceil(cols)
+                }
+            })
+            .sum()
     };
-    let shown_rows = rows;
-    let (bar_w, show_pct) = lay;
+    // Largest bar width in which everything fits; otherwise the smallest (and truncate).
+    let mut bar_w = [12usize, 10, 8, 6, 4, 3]
+        .into_iter()
+        .find(|&b| cell_w(b) <= grid_w && rows_for(b) <= height)
+        .unwrap_or(3);
+    let cols = cols_for(bar_w);
+    // Spread leftover width over the bars so the cells fill the panel.
+    let max_cols_used = groups
+        .iter()
+        .map(|g| g.cores.len().min(cols))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let fill = (grid_w + sep) / max_cols_used.max(1);
+    if fill > sep + id_w + 8 {
+        bar_w = (fill - sep - id_w - 8).clamp(bar_w, 24);
+    }
 
-    let mut lines: Vec<Line<'_>> = Vec::with_capacity(shown_rows);
-    for r in 0..shown_rows {
-        let mut spans: Vec<Span<'_>> = Vec::new();
-        for c in 0..cols {
-            let Some(core) = cores.get(c * rows + r) else {
-                continue;
-            };
-            if c > 0 {
-                spans.push(Span::raw(" ".repeat(sep)));
+    let empty_color = tc(theme.border, truecolor);
+    let bracket_color = tc(theme.muted, truecolor);
+    // (line, number of cores on that line)
+    let mut rows: Vec<(Line<'_>, usize)> = Vec::new();
+    for g in &groups {
+        let prefix = |first: bool| -> Span<'static> {
+            match (&g.label, first) {
+                (Some((text, color)), true) => Span::styled(
+                    format!("{text:<w$} ", w = label_w - 1),
+                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                ),
+                _ => Span::raw(" ".repeat(label_w)),
             }
-            let pct = clamp_pct(core.total_pct);
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss
-            )]
-            let filled = (((pct / 100.0) * bar_w as f64).round() as usize).min(bar_w);
-            spans.push(Span::styled(
-                format!("{:>id_w$} ", core.id),
-                Style::default().fg(tc(theme.muted, truecolor)),
-            ));
-            spans.push(Span::styled(
-                "█".repeat(filled),
-                Style::default().fg(theme.gradient_color(pct, truecolor)),
-            ));
-            spans.push(Span::styled(
-                "░".repeat(bar_w - filled),
-                Style::default().fg(tc(theme.border, truecolor)),
-            ));
-            if show_pct {
+        };
+        if g.cores.is_empty() {
+            rows.push((Line::from(vec![prefix(true), Span::styled("--", muted)]), 0));
+            continue;
+        }
+        for (ci, chunk) in g.cores.chunks(cols).enumerate() {
+            let mut spans = vec![prefix(ci == 0)];
+            for (i, core) in chunk.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(" ".repeat(sep)));
+                }
+                let pct = clamp_pct(core.total_pct);
+                let color = theme.gradient_color(pct, truecolor);
+                spans.push(Span::styled(format!("{:>id_w$}", core.id), muted));
+                spans.extend(inline_bar_spans(
+                    pct / 100.0,
+                    bar_w,
+                    color,
+                    empty_color,
+                    bracket_color,
+                ));
                 spans.push(Span::styled(
-                    format!("{pct:>4.0}%"),
-                    Style::default().fg(tc(theme.fg, truecolor)),
+                    format!(" {pct:>3.0}%"),
+                    Style::default().fg(color),
                 ));
             }
+            rows.push((Line::from(spans), chunk.len()));
         }
-        lines.push(Line::from(spans));
     }
-    if truncated && height > 0 {
-        let hidden = cores.len().saturating_sub(shown_rows * cols);
-        lines.push(Line::from(Span::styled(
-            format!("+{hidden} more cores (enlarge terminal)"),
-            Style::default().fg(tc(theme.muted, truecolor)),
-        )));
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if rows.len() > height {
+        let keep = height.saturating_sub(1);
+        let hidden: usize = rows[keep..].iter().map(|(_, n)| n).sum();
+        lines.extend(rows.into_iter().take(keep).map(|(l, _)| l));
+        lines.push(Line::from(Span::styled(format!("+{hidden} more"), muted)));
+    } else {
+        lines.extend(rows.into_iter().map(|(l, _)| l));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
