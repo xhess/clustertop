@@ -211,7 +211,7 @@ impl Theme {
     /// The six CPU mode colors in stacking order (`user`, `nice`, `system`, `iowait`, `irq`,
     /// `steal`), matching [`ct_proto::CpuModes::values`].
     #[must_use]
-    pub const fn cpu_mode_colors(&self) -> [ThemeColor; 6] {
+    pub const fn cpu_mode_colors(&self) -> [ThemeColor; ct_proto::CpuModes::COUNT] {
         [
             self.cpu_user,
             self.cpu_nice,
@@ -219,6 +219,20 @@ impl Theme {
             self.cpu_iowait,
             self.cpu_irq,
             self.cpu_steal,
+        ]
+    }
+
+    /// The CPU mode colors derived from this theme's other slots, for custom themes that define
+    /// none (same order as [`Theme::cpu_mode_colors`]).
+    #[must_use]
+    pub const fn derived_cpu_mode_colors(&self) -> [ThemeColor; ct_proto::CpuModes::COUNT] {
+        [
+            self.cpu_line,     // user
+            self.mem_bar,      // nice
+            self.status_down,  // system
+            self.status_stale, // iowait
+            self.title_accent, // irq
+            self.swap_bar,     // steal
         ]
     }
 

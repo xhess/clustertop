@@ -608,12 +608,22 @@ fn write_theme_table(tbl: &mut toml_edit::Table, theme: &Theme) {
     tbl["status_stale"] = toml_edit::value(theme.status_stale.to_string());
     tbl["status_down"] = toml_edit::value(theme.status_down.to_string());
     tbl["cpu_line"] = toml_edit::value(theme.cpu_line.to_string());
-    tbl["cpu_user"] = toml_edit::value(theme.cpu_user.to_string());
-    tbl["cpu_nice"] = toml_edit::value(theme.cpu_nice.to_string());
-    tbl["cpu_system"] = toml_edit::value(theme.cpu_system.to_string());
-    tbl["cpu_iowait"] = toml_edit::value(theme.cpu_iowait.to_string());
-    tbl["cpu_irq"] = toml_edit::value(theme.cpu_irq.to_string());
-    tbl["cpu_steal"] = toml_edit::value(theme.cpu_steal.to_string());
+    // Mode colors a theme file does not define are derived on load; only write them back when the
+    // file already had them or the value was changed, so a load/save round trip stays lossless.
+    let derived = theme.derived_cpu_mode_colors();
+    let modes = [
+        ("cpu_user", theme.cpu_user),
+        ("cpu_nice", theme.cpu_nice),
+        ("cpu_system", theme.cpu_system),
+        ("cpu_iowait", theme.cpu_iowait),
+        ("cpu_irq", theme.cpu_irq),
+        ("cpu_steal", theme.cpu_steal),
+    ];
+    for ((key, color), fallback) in modes.into_iter().zip(derived) {
+        if tbl.contains_key(key) || color != fallback {
+            tbl[key] = toml_edit::value(color.to_string());
+        }
+    }
     tbl["mem_bar"] = toml_edit::value(theme.mem_bar.to_string());
     tbl["swap_bar"] = toml_edit::value(theme.swap_bar.to_string());
     tbl["grad_low"] = toml_edit::value(theme.grad_low.to_string());
@@ -865,8 +875,8 @@ struct RawThemeDef {
 
 impl RawThemeDef {
     fn into_theme(self, name: String) -> Theme {
-        let base = Theme::btop_default();
-        Theme {
+        // Missing mode colors come from the theme's own slots, not from another theme.
+        let mut theme = Theme {
             name,
             bg: self.bg,
             fg: self.fg,
@@ -878,18 +888,26 @@ impl RawThemeDef {
             status_stale: self.status_stale,
             status_down: self.status_down,
             cpu_line: self.cpu_line,
-            cpu_user: self.cpu_user.unwrap_or(base.cpu_user),
-            cpu_nice: self.cpu_nice.unwrap_or(base.cpu_nice),
-            cpu_system: self.cpu_system.unwrap_or(base.cpu_system),
-            cpu_iowait: self.cpu_iowait.unwrap_or(base.cpu_iowait),
-            cpu_irq: self.cpu_irq.unwrap_or(base.cpu_irq),
-            cpu_steal: self.cpu_steal.unwrap_or(base.cpu_steal),
+            cpu_user: self.cpu_line,
+            cpu_nice: self.cpu_line,
+            cpu_system: self.cpu_line,
+            cpu_iowait: self.cpu_line,
+            cpu_irq: self.cpu_line,
+            cpu_steal: self.cpu_line,
             mem_bar: self.mem_bar,
             swap_bar: self.swap_bar,
             grad_low: self.grad_low,
             grad_mid: self.grad_mid,
             grad_high: self.grad_high,
-        }
+        };
+        let [user, nice, system, iowait, irq, steal] = theme.derived_cpu_mode_colors();
+        theme.cpu_user = self.cpu_user.unwrap_or(user);
+        theme.cpu_nice = self.cpu_nice.unwrap_or(nice);
+        theme.cpu_system = self.cpu_system.unwrap_or(system);
+        theme.cpu_iowait = self.cpu_iowait.unwrap_or(iowait);
+        theme.cpu_irq = self.cpu_irq.unwrap_or(irq);
+        theme.cpu_steal = self.cpu_steal.unwrap_or(steal);
+        theme
     }
 }
 
@@ -1253,6 +1271,41 @@ tier = "2"
         reloaded.save_to_path(&path).expect("re-save config");
         let reloaded_twice = load_config(Some(&path)).expect("reload twice");
         assert_eq!(loaded, reloaded_twice);
+    }
+
+    #[test]
+    fn custom_theme_without_mode_keys_derives_them_from_its_own_slots() {
+        let dir = TempTestDir::new("derived-modes");
+        let path = dir.path().join("config.toml");
+        let toml = format!(
+            "version = 1\ntheme = \"my-custom\"\n\n[themes.my-custom]\n{SAMPLE_THEME_COLORS}\n"
+        );
+        let cfg = Config::from_toml_str(&toml).expect("parse");
+        let t = &cfg.themes[0];
+        assert_eq!(t.cpu_user, t.cpu_line);
+        assert_eq!(t.cpu_nice, t.mem_bar);
+        assert_eq!(t.cpu_system, t.status_down);
+        assert_eq!(t.cpu_iowait, t.status_stale);
+        assert_eq!(t.cpu_irq, t.title_accent);
+        assert_eq!(t.cpu_steal, t.swap_bar);
+        // Not the built-in default colors.
+        assert_ne!(t.cpu_user, Theme::btop_default().cpu_user);
+
+        // Saving does not write the derived values into the file.
+        cfg.save_to_path(&path).expect("save");
+        let written = fs::read_to_string(&path).expect("read back");
+        assert!(!written.contains("cpu_user"), "{written}");
+        assert!(!written.contains("cpu_steal"), "{written}");
+        assert_eq!(load_config(Some(&path)).expect("reload"), cfg);
+
+        // A mode color present in the file is kept.
+        let explicit = toml.replace("cpu_line =", "cpu_irq = \"#010203\"\ncpu_line =");
+        let cfg2 = Config::from_toml_str(&explicit).expect("parse explicit");
+        assert_eq!(cfg2.themes[0].cpu_irq, ThemeColor::new(1, 2, 3));
+        cfg2.save_to_path(&path).expect("save explicit");
+        let written = fs::read_to_string(&path).expect("read back");
+        assert!(written.contains("cpu_irq"), "{written}");
+        assert!(!written.contains("cpu_user"), "{written}");
     }
 
     #[test]
