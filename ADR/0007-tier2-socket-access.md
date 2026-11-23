@@ -1,6 +1,6 @@
 # ADR 0007: Tier 2 socket access via dedicated group
 ## Status
-Accepted
+Accepted (amended by ADR 0011)
 ## Date
 2026-11-22
 ## Context
