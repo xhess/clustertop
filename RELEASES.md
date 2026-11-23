@@ -1,5 +1,24 @@
 # Releases
 
+## v2026.11.0.7 (2026-11-23)
+
+### Features
+- feat(tui): IO-style bars for every core in the overview Cores panel
+- feat(tui): per-core bars in Cores panel for a single node
+
+### Fixes
+- fix(tui): fit the Cores panel at small sizes, theme key on Config, chart axes via ui_kit
+- fix(tui): keep the PIDS column on narrow Containers tables
+- fix(tui): keep bars aligned and utilisation visible in narrow panels
+- fix(tui): unify footer hints, memory percent and narrow disk rows
+- fix(tui): size chart bucket to fastest node with sample-and-hold
+- fix(tui): derive chart time bucket from sample interval
+- fix(tui): tree-branch glyphs for containers, node column sizing, hide kernel threads
+- fix(collect): emit second process tick after 1s so CPU% is available immediately
+- fix(scripts): harden screenshot.sh and add key sequence option
+- fix(tui): stable container selection, timestamp-aligned CPU chart, tree cycles, theme save
+- fix(config): keep file nodes and interval when saving under CLI overrides
+
 ## v2026.11.0.6 (2026-11-23)
 
 ### Features
