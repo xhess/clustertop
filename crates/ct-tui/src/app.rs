@@ -291,6 +291,8 @@ pub struct TuiState {
     pub proc_filter_active: bool,
     /// Whether per-node `ppid` tree indentation (`T`) is enabled.
     pub proc_tree: bool,
+    /// Whether kernel threads are shown in tree mode (`x`); hidden by default.
+    pub proc_show_kthreads: bool,
     /// Optional drill-down cgroup filter `(node, cgroup_id)` for the process table.
     pub proc_cgroup_filter: Option<(NodeId, CgroupId)>,
     /// Bounded CPU% sparkline history per `(NodeId, CgroupId)` on the Containers tab.
@@ -386,6 +388,7 @@ impl TuiState {
             proc_filter: String::new(),
             proc_filter_active: false,
             proc_tree: false,
+            proc_show_kthreads: false,
             proc_cgroup_filter: None,
             cgroup_history: HashMap::new(),
             cgroup_group: CgroupGroup::default(),
@@ -504,6 +507,11 @@ impl TuiState {
     /// Toggles per-node `ppid` tree indentation (`T`).
     pub fn toggle_proc_tree(&mut self) {
         self.proc_tree = !self.proc_tree;
+    }
+
+    /// Toggles kernel-thread rows in the process tree (`x`).
+    pub fn toggle_proc_kthreads(&mut self) {
+        self.proc_show_kthreads = !self.proc_show_kthreads;
     }
 
     /// Currently selected container identity (test/inspection helper).
@@ -813,6 +821,7 @@ impl TuiState {
                     }
                     KeyCode::Char('?' | 'h' | 'H') => self.toggle_help(),
                     KeyCode::Char('T') => self.toggle_proc_tree(),
+                    KeyCode::Char('x' | 'X') => self.toggle_proc_kthreads(),
                     KeyCode::Tab | KeyCode::Right => self.next_tab(),
                     KeyCode::BackTab | KeyCode::Left => self.prev_tab(),
                     KeyCode::Char(d @ '1'..='9') => {
@@ -833,6 +842,7 @@ impl TuiState {
             KeyCode::Char('c' | 'C') if !has_ctrl_or_alt => self.toggle_cpu_mode(),
             KeyCode::Char('t') if !has_ctrl_or_alt => self.cycle_theme(),
             KeyCode::Char('T') if !has_ctrl_or_alt => self.toggle_proc_tree(),
+            KeyCode::Char('x' | 'X') if !has_ctrl_or_alt => self.toggle_proc_kthreads(),
             KeyCode::Char('p' | 'P') if !has_ctrl_or_alt => self.toggle_processes(),
             KeyCode::Char('s' | 'S') if !has_ctrl_or_alt => self.cycle_proc_sort(),
             KeyCode::Char('r' | 'R') if !has_ctrl_or_alt => self.reverse_proc_sort(),

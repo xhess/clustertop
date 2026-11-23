@@ -2031,3 +2031,174 @@ fn config_tab_resets_node_view_on_host_change_and_clears_stale_cgroup_filter() {
     state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
     assert!(state.proc_cgroup_filter.is_none());
 }
+
+#[test]
+fn tree_hides_kernel_threads_by_default_and_x_toggles_them() {
+    let mut state = sample_processes_state();
+    let mk = |pid: u32, ppid: u32, cmd: &str, mem: u64| ct_proto::ProcessSample {
+        pid,
+        ppid,
+        uid: 0,
+        user: "root".to_owned(),
+        cpu_pct: 0.0,
+        mem_bytes: mem,
+        state: 'S',
+        command: cmd.to_owned(),
+        cgroup: None,
+    };
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-b"),
+        processes: vec![
+            mk(1, 0, "/sbin/init", 1 << 20),
+            mk(2, 0, "[kthreadd]", 0),
+            mk(30, 2, "[kworker/0:1]", 0),
+            mk(31, 2, "[rcu_gp]", 0),
+            mk(77, 1, "user-daemon", 1 << 20),
+        ],
+    });
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('T')));
+    let hidden = render_to_string(&state, 120, 40);
+    assert!(hidden.contains("user-daemon"));
+    assert!(!hidden.contains("kthreadd"));
+    assert!(!hidden.contains("kworker/0:1"));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    assert!(state.proc_show_kthreads);
+    let shown = render_to_string(&state, 120, 40);
+    assert!(shown.contains("[tree +kthreads]"));
+    assert!(shown.contains("[kthreadd]"));
+    assert!(shown.contains("[kworker/0:1]"));
+
+    let help = {
+        state.handle_key(KeyEvent::from(KeyCode::Char('?')));
+        render_to_string(&state, 120, 50)
+    };
+    assert!(help.contains("kernel threads"));
+}
+
+#[test]
+fn process_node_column_fits_longest_node_name() {
+    let mut state = sample_processes_state();
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    let screen = render_to_string(&state, 120, 40);
+    assert!(screen.contains("node-a"));
+    assert!(!screen.contains("node-~"));
+
+    let nodes = vec![NodeId::new("localhost")];
+    let mut state = TuiState::new(nodes, Theme::btop_default());
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("localhost"),
+        processes: vec![ct_proto::ProcessSample {
+            pid: 5,
+            ppid: 1,
+            uid: 0,
+            user: "root".to_owned(),
+            cpu_pct: 3.0,
+            mem_bytes: 1 << 20,
+            state: 'S',
+            command: "svc".to_owned(),
+            cgroup: None,
+        }],
+    });
+    state.show_processes = true;
+    let screen = render_to_string(&state, 120, 40);
+    assert!(screen.contains("localhost"));
+    assert!(!screen.contains("localho~"));
+}
+
+#[test]
+fn containers_children_render_directly_under_their_parent_with_branch_glyphs() {
+    use ct_proto::{CgroupKind, CgroupNet};
+    let mut state = TuiState::new(vec![NodeId::new("node-a")], Theme::btop_default());
+    let unit = |id: &str, name: &str, parent: &str, cpu: f64| {
+        make_cgroup_sample(
+            id,
+            CgroupKind::SystemdUnit,
+            name,
+            None,
+            Some(parent),
+            cpu,
+            8,
+            (0.0, 0.0),
+            1,
+            CgroupNet::Host,
+        )
+    };
+    let ct = |id: &str, name: &str, cpu: f64| {
+        make_cgroup_sample(
+            id,
+            CgroupKind::IncusLxc,
+            name,
+            None,
+            None,
+            cpu,
+            64,
+            (0.0, 0.0),
+            5,
+            CgroupNet::Unreadable,
+        )
+    };
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: vec![
+            ct("/lxc.payload.alpha", "alpha", 9.0),
+            ct("/lxc.payload.beta", "beta", 5.0),
+            unit(
+                "/lxc.payload.alpha/system.slice/a1.service",
+                "a1.service",
+                "/lxc.payload.alpha",
+                2.0,
+            ),
+            unit(
+                "/lxc.payload.alpha/system.slice/a2.service",
+                "a2.service",
+                "/lxc.payload.alpha",
+                1.0,
+            ),
+            unit(
+                "/lxc.payload.beta/system.slice/b1.service",
+                "b1.service",
+                "/lxc.payload.beta",
+                0.0,
+            ),
+        ],
+    });
+    state.select_tab(state.containers_tab_index());
+    let screen = render_to_string(&state, 140, 20);
+    let pos = |needle: &str| {
+        screen
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}"))
+    };
+    assert!(pos("alpha") < pos("├─ a1.service"));
+    assert!(pos("├─ a1.service") < pos("└─ a2.service"));
+    assert!(pos("└─ a2.service") < pos("beta"));
+    assert!(pos("beta") < pos("└─ b1.service"));
+    // Containers keep "n/a" for an unreadable netns; units without data show "-".
+    assert!(screen.contains("n/a"));
+}
+
+#[test]
+fn non_container_rows_without_net_data_show_dash_not_na() {
+    use ct_proto::{CgroupKind, CgroupNet};
+    let mut state = TuiState::new(vec![NodeId::new("node-a")], Theme::btop_default());
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: vec![make_cgroup_sample(
+            "/user.slice/user-1000.slice/user@1000.service",
+            CgroupKind::SystemdUser,
+            "1000",
+            None,
+            None,
+            1.0,
+            8,
+            (0.0, 0.0),
+            3,
+            CgroupNet::Unreadable,
+        )],
+    });
+    state.select_tab(state.containers_tab_index());
+    let screen = render_to_string(&state, 140, 12);
+    assert!(!screen.contains("n/a"));
+}

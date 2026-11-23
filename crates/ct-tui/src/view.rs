@@ -1467,6 +1467,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
                 ("r", " rev  "),
                 ("/", " filter  "),
                 ("T", " tree  "),
+                ("x", " kthreads  "),
             ],
             key_style,
             label_style,
@@ -1569,6 +1570,10 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
         Line::from(vec![
             Span::styled("T            ", key_style),
             Span::styled("Toggle per-node process tree", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("x            ", key_style),
+            Span::styled("Show/hide kernel threads in tree (T)", desc_style),
         ]),
         Line::from(vec![
             Span::styled("g / ↑↓ / ⏎   ", key_style),
@@ -1734,7 +1739,11 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         dir_arrow
     );
     if state.proc_tree {
-        title.push_str(" [tree]");
+        title.push_str(if state.proc_show_kthreads {
+            " [tree +kthreads]"
+        } else {
+            " [tree]"
+        });
     }
     if let Some((ref cg_node, ref cg_id)) = state.proc_cgroup_filter {
         let _ = write!(title, " [cg:{cg_node}:{cg_id}]");
@@ -1754,6 +1763,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     let show_node_col = state.active_tab == 0;
+    let node_w = node_col_width(state);
     let hdr_style = Style::default()
         .fg(tc(theme.title_accent, truecolor))
         .add_modifier(Modifier::BOLD);
@@ -1763,7 +1773,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = if show_node_col {
         format!(
-            "{:<8} {:>6} {:<8} {:>6} {:>7} {} {}",
+            "{:<node_w$} {:>6} {:<8} {:>6} {:>7} {} {}",
             "NODE", "PID", "USER", "CPU%", "MEM", "S", "COMMAND"
         )
     } else {
@@ -1799,7 +1809,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             if show_node_col {
                 let node_color = state.node_color(row.node, row.node_idx);
                 spans.push(Span::styled(
-                    format!("{} ", truncate_pad(row.node.as_str(), 8)),
+                    format!("{} ", truncate_pad(row.node.as_str(), node_w)),
                     Style::default().fg(node_color),
                 ));
             }
@@ -1813,6 +1823,17 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Width of the `NODE` column: the longest node name, clamped to `4..=16`.
+fn node_col_width(state: &TuiState) -> usize {
+    state
+        .node_order
+        .iter()
+        .map(|id| id.as_str().chars().count())
+        .max()
+        .unwrap_or(4)
+        .clamp(4, 16)
 }
 
 fn truncate_pad(s: &str, width: usize) -> String {
@@ -1858,6 +1879,18 @@ fn matches_proc_cgroup(
     }
 }
 
+/// Heuristic kernel-thread detection from `/proc/PID/stat` data: `kthreadd` (pid 2),
+/// its children, or a bracketed `[comm]` name (empty cmdline) with no resident memory.
+fn is_kernel_thread(p: &ProcessSample) -> bool {
+    p.pid == 2
+        || p.ppid == 2
+        || (p.pid != 1
+            && p.mem_bytes == 0
+            && p.state != 'Z'
+            && p.command.starts_with('[')
+            && p.command.ends_with(']'))
+}
+
 fn build_process_rows<'a>(
     visible: &[(usize, &'a NodeId, &'a NodeView)],
     state: &TuiState,
@@ -1891,7 +1924,8 @@ fn build_process_rows<'a>(
             .processes
             .iter()
             .filter(|p| {
-                matches_proc_cgroup(node, p, cg_filter)
+                (state.proc_show_kthreads || !is_kernel_thread(p))
+                    && matches_proc_cgroup(node, p, cg_filter)
                     && matches_proc_filter(node, p, &filter_lower)
             })
             .collect();
@@ -2147,10 +2181,12 @@ fn cgroup_io_total(cg: &CgroupSample) -> f64 {
     r + w
 }
 
-fn format_cgroup_net(net: &CgroupNet) -> String {
+fn format_cgroup_net(kind: CgroupKind, net: &CgroupNet) -> String {
     match net {
         CgroupNet::Host => "host".to_owned(),
-        CgroupNet::Unreadable => "n/a".to_owned(),
+        // Only container rows are expected to have a network namespace of their own.
+        CgroupNet::Unreadable if is_container_kind(kind) => "n/a".to_owned(),
+        CgroupNet::Unreadable => "-".to_owned(),
         CgroupNet::Isolated {
             rx_bytes_per_sec,
             tx_bytes_per_sec,
@@ -2296,13 +2332,14 @@ fn append_nested_cgroup_rows<'a>(
 
     let mut visited: HashSet<(&NodeId, &CgroupId)> = HashSet::with_capacity(entries.len());
     for root in roots {
-        emit_cgroup_subtree(root, 0, &children, &mut visited, items, selectable);
+        emit_cgroup_subtree(root, 0, true, &children, &mut visited, items, selectable);
     }
 }
 
 fn emit_cgroup_subtree<'a>(
     entry: CgroupEntry<'a>,
     depth: usize,
+    is_last: bool,
     children: &CgroupChildMap<'a>,
     visited: &mut HashSet<(&'a NodeId, &'a CgroupId)>,
     items: &mut Vec<ContainerDisplayItem<'a>>,
@@ -2312,10 +2349,12 @@ fn emit_cgroup_subtree<'a>(
     if !visited.insert((node, &cg.id)) {
         return;
     }
-    let indent = match depth {
-        0 => "",
-        1 => "└─ ",
-        _ => "  └─ ",
+    let indent = match (depth, is_last) {
+        (0, _) => "",
+        (1, true) => "└─ ",
+        (1, false) => "├─ ",
+        (_, true) => "  └─ ",
+        (_, false) => "  ├─ ",
     };
     let row = CgroupRow {
         node_idx,
@@ -2328,8 +2367,17 @@ fn emit_cgroup_subtree<'a>(
     items.push(ContainerDisplayItem::Row { select_idx, row });
 
     if let Some(kids) = children.get(&(node, &cg.id)) {
-        for &kid in kids {
-            emit_cgroup_subtree(kid, depth + 1, children, visited, items, selectable);
+        for (i, &kid) in kids.iter().enumerate() {
+            let kid_last = i + 1 == kids.len();
+            emit_cgroup_subtree(
+                kid,
+                depth + 1,
+                kid_last,
+                children,
+                visited,
+                items,
+                selectable,
+            );
         }
     }
 }
@@ -2511,6 +2559,7 @@ fn render_container_row_line<'a>(
     is_selected: bool,
     name_w: usize,
     spark_w: usize,
+    node_w: usize,
     state: &TuiState,
 ) -> Line<'a> {
     let theme = &state.theme;
@@ -2539,7 +2588,7 @@ fn render_container_row_line<'a>(
             format_bytes_rate(cg.io_write_bytes_per_sec)
         )
     );
-    let net_s = format!("{:>17}", format_cgroup_net(&cg.net));
+    let net_s = format!("{:>17}", format_cgroup_net(cg.kind, &cg.net));
     let pids_s = format!("{:>5}", cg.pids);
     let display_name = format!("{}{}", row.indent, cg.name);
     let name_s = truncate_pad(&display_name, name_w);
@@ -2558,7 +2607,7 @@ fn render_container_row_line<'a>(
 
     Line::from(vec![
         Span::styled(
-            format!("{} ", truncate_pad(row.node.as_str(), 8)),
+            format!("{} ", truncate_pad(row.node.as_str(), node_w)),
             apply_sel(Style::default().fg(node_color)),
         ),
         Span::styled(format!("{kind_s} "), apply_sel(muted_style)),
@@ -2598,11 +2647,14 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let muted_style = Style::default().fg(tc(theme.muted, truecolor));
 
     let spark_w = 8usize;
-    let name_w = usize::from(inner.width).saturating_sub(84).clamp(12, 64);
+    let node_w = node_col_width(state);
+    let name_w = usize::from(inner.width)
+        .saturating_sub(76 + node_w)
+        .clamp(12, 64);
 
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = format!(
-        "{:<8} {:<6} {:<name_w$} {:>6} {:<spark_w$} {:>9} {:>17} {:>17} {:>5}",
+        "{:<node_w$} {:<6} {:<name_w$} {:>6} {:<spark_w$} {:>9} {:>17} {:>17} {:>5}",
         "NODE", "KIND", "NAME", "CPU%", "HIST", "MEM", "IO R/W", "NET", "PIDS"
     );
     lines.push(Line::from(Span::styled(header, hdr_style)));
@@ -2641,6 +2693,7 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
                     select_idx == selected,
                     name_w,
                     spark_w,
+                    node_w,
                     state,
                 ));
             }

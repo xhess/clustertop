@@ -38,6 +38,21 @@ Rust, static musl binary. Cargo workspace in [`crates/`](crates): `ct-proto`, `c
 - Versions: `vYYYY.MM.major.minor` git tags, see [`docs/versioning.md`](docs/versioning.md). Releases tracked in [`RELEASES.md`](RELEASES.md), cut with `scripts/release.sh`.
 - Packaging (musl tarball, .deb, Arch PKGBUILD) and Ansible deployment live outside the program core (ADR 0008); see [`ansible/`](ansible).
 
+## Keys
+| Key | Action |
+|-----|--------|
+| `q` | quit |
+| `?` / `h` | help overlay |
+| `1`..`9`, `Tab`, arrows | switch tabs |
+| `c` | toggle CPU stacked / normalized |
+| `t` | cycle theme |
+| `p` | toggle merged process table |
+| `s` / `r` | cycle / reverse process sort |
+| `/` | filter processes (Enter accepts, Esc clears) |
+| `T` | toggle per-node process tree |
+| `x` | show/hide kernel threads in the process tree (hidden by default) |
+| `g`, `↑↓`, `Enter` | Containers tab: group, select, drill down to processes |
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Keep the [NOTICE](NOTICE) file when redistributing.
