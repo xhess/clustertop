@@ -1,5 +1,12 @@
 # Releases
 
+## v2026.11.0.8 (2026-11-23)
+
+### Features
+- feat(tui): stack the single-node CPU chart by mode
+- feat(theme): CPU mode colour slots for every built-in theme
+- feat(proto): per-mode CPU percentages in CpuSample
+
 ## v2026.11.0.7 (2026-11-23)
 
 ### Features
