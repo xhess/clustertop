@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use ct_proto::{
-    CgroupId, CgroupKind, CgroupNet, CgroupSample, DiskSample, DownReason, MemSample, NodeId,
-    NodeSample, NodeState, ProcessSample, Tier,
+    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, DiskSample, DownReason, MemSample,
+    NodeId, NodeSample, NodeState, ProcessSample, Tier,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -758,6 +758,28 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
+    if visible.len() == 1 {
+        let (_, _, view) = visible[0];
+        let cores = view
+            .latest
+            .as_ref()
+            .and_then(|s| s.cpu.as_ref())
+            .map(|c| c.cores.as_slice())
+            .unwrap_or_default();
+        if cores.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "no core data",
+                    Style::default().fg(tc(theme.muted, truecolor)),
+                )),
+                inner,
+            );
+        } else {
+            render_single_node_cores(frame, inner, cores, theme, truecolor);
+        }
+        return;
+    }
+
     let max_label_len = visible
         .iter()
         .map(|(_, id, _)| id.as_str().chars().count())
@@ -834,6 +856,103 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
 
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Renders one text bar per core for a single node, in a column-major grid that uses as many
+/// columns as fit. Chooses the roomiest cell layout in which every core is visible; if none
+/// fits, shows as many as possible and a `+N more` marker.
+fn render_single_node_cores(
+    frame: &mut Frame,
+    inner: Rect,
+    cores: &[CoreSample],
+    theme: &Theme,
+    truecolor: bool,
+) {
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let id_w = cores
+        .iter()
+        .map(|c| c.id.to_string().len())
+        .max()
+        .unwrap_or(1)
+        .max(2);
+
+    // (bar width, show percentage)
+    let layouts: [(usize, bool); 4] = [(10, true), (6, true), (6, false), (3, false)];
+    let cell_w = |(bar_w, show_pct): (usize, bool)| id_w + 1 + bar_w + if show_pct { 5 } else { 0 };
+    let sep = 2usize;
+    let cols_for = |lay: (usize, bool)| ((width + sep) / (cell_w(lay) + sep)).max(1);
+
+    let fits = |lay: (usize, bool)| cores.len().div_ceil(cols_for(lay)) <= height;
+    let lay = layouts
+        .iter()
+        .copied()
+        .find(|&l| cell_w(l) <= width && fits(l))
+        .unwrap_or_else(|| {
+            layouts
+                .iter()
+                .copied()
+                .rfind(|&l| cell_w(l) <= width)
+                .unwrap_or((3, false))
+        });
+    let cols = cols_for(lay);
+    let full_rows = cores.len().div_ceil(cols);
+    let truncated = full_rows > height;
+    // When truncated, the last line is reserved for a `+N more` marker.
+    let rows = if truncated {
+        height.saturating_sub(1)
+    } else {
+        full_rows
+    };
+    let shown_rows = rows;
+    let (bar_w, show_pct) = lay;
+
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(shown_rows);
+    for r in 0..shown_rows {
+        let mut spans: Vec<Span<'_>> = Vec::new();
+        for c in 0..cols {
+            let Some(core) = cores.get(c * rows + r) else {
+                continue;
+            };
+            if c > 0 {
+                spans.push(Span::raw(" ".repeat(sep)));
+            }
+            let pct = clamp_pct(core.total_pct);
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let filled = (((pct / 100.0) * bar_w as f64).round() as usize).min(bar_w);
+            spans.push(Span::styled(
+                format!("{:>id_w$} ", core.id),
+                Style::default().fg(tc(theme.muted, truecolor)),
+            ));
+            spans.push(Span::styled(
+                "█".repeat(filled),
+                Style::default().fg(theme.gradient_color(pct, truecolor)),
+            ));
+            spans.push(Span::styled(
+                "░".repeat(bar_w - filled),
+                Style::default().fg(tc(theme.border, truecolor)),
+            ));
+            if show_pct {
+                spans.push(Span::styled(
+                    format!("{pct:>4.0}%"),
+                    Style::default().fg(tc(theme.fg, truecolor)),
+                ));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    if truncated && height > 0 {
+        let hidden = cores.len().saturating_sub(shown_rows * cols);
+        lines.push(Line::from(Span::styled(
+            format!("+{hidden} more cores (enlarge terminal)"),
+            Style::default().fg(tc(theme.muted, truecolor)),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

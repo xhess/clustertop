@@ -16,3 +16,7 @@ Two UX improvements in the single-node detail tab (`1..=N`):
 ## Notes
 - `CpuJiffies` in `crates/ct-proto/src/lib.rs` already captures `user`, `nice`, `system`, `idle`, `iowait`, `irq`, `softirq`, `steal`.
 - Only `NodeSample` + `ct_collect::delta` need to surface the per-mode percentages (with `#[serde(default)]` if needed for compatibility), and `ct-tui` renders them in the single-node tab.
+
+## Progress
+- Part 1 done: a single-node `Cores` panel renders one text bar per core in a column-major grid (compact layouts and a `+N more cores` marker when the terminal is too small).
+- Part 2 (CPU mode breakdown in the chart, per-mode percentages in `NodeSample`) is still open.

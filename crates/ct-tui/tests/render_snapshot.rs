@@ -2202,3 +2202,46 @@ fn non_container_rows_without_net_data_show_dash_not_na() {
     let screen = render_to_string(&state, 140, 12);
     assert!(!screen.contains("n/a"));
 }
+
+fn single_node_state_with_cores(n: u32) -> TuiState {
+    let node = NodeId::new("node-a");
+    let mut state = TuiState::new(vec![node.clone()], Theme::btop_default());
+    state.apply_event(NodeEvent::StateChanged {
+        node: node.clone(),
+        state: NodeState::Up { tier: Tier::Tier0 },
+    });
+    let mut sample = synthetic_sample();
+    if let Some(cpu) = sample.cpu.as_mut() {
+        cpu.cores = (0..n)
+            .map(|id| ct_proto::CoreSample {
+                id,
+                total_pct: f64::from(id % 4) * 30.0,
+            })
+            .collect();
+    }
+    state.apply_event(NodeEvent::Sample { node, sample });
+    state
+}
+
+#[test]
+fn single_node_cores_panel_shows_a_bar_for_every_core() {
+    let state = single_node_state_with_cores(16);
+    let screen = render_to_string(&state, 120, 40);
+    for id in 0..16 {
+        assert!(
+            screen
+                .lines()
+                .any(|l| l.contains(&format!("{id:>2} █")) || l.contains(&format!("{id:>2} ░"))),
+            "core {id} bar missing:\n{screen}"
+        );
+    }
+    assert!(screen.contains('░'));
+    assert!(!screen.contains("more cores"));
+}
+
+#[test]
+fn single_node_cores_panel_marks_truncation_instead_of_dropping_silently() {
+    let state = single_node_state_with_cores(256);
+    let screen = render_to_string(&state, 60, 16);
+    assert!(screen.contains("more cores"), "{screen}");
+}
