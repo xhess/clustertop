@@ -23,7 +23,7 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 - **Version skew**: a newer client talks to an older agent via the protocol range (ADR 0009). If there is no overlap, fall back to Tier 0 and show a badge "agent too old/new".
 
 ## Steps
-- [ ] `ct-proto`: frames, `Msg`, handshake, round-trip tests, `PROTOCOL_VERSION = 1`.
+- [x] `ct-proto`: frames, `Msg`, handshake, round-trip tests, `PROTOCOL_VERSION = 1`.
 - [ ] Local collector in `ct-agent` using `ct-collect` parsers.
 - [ ] `agent --stdio`.
 - [ ] Client side: tier detection prelude + `CTAGENT` / `CTNEEDPROBE` dispatch.

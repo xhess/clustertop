@@ -4,6 +4,9 @@
 
 use std::fmt;
 
+mod wire;
+pub use wire::*;
+
 use serde::{Deserialize, Serialize};
 
 /// Version of the Tier 0 POSIX `sh` probe script output format.
