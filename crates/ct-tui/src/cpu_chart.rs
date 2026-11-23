@@ -9,6 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 
 use crate::app::CpuViewMode;
+use crate::net_chart::{latest_in_bucket, NET_BUCKET_MS};
 
 /// One node's time-series input for [`CpuChartWidget`].
 #[derive(Debug, Clone)]
@@ -105,13 +106,15 @@ impl CpuChartWidget<'_> {
         // Per-column owner: `None` = empty dot, `Some(series_idx)` = owned by that node.
         let mut column_owners: Vec<Vec<Option<usize>>> = vec![vec![None; dot_height]; num_cols];
 
+        let aligned = aligned_pct_columns(&self.series, num_cols);
+
         for (col_idx, col_dots) in column_owners.iter_mut().enumerate() {
             let mut cursor = 0usize;
             for (series_idx, s) in self.series.iter().enumerate() {
                 if cursor >= dot_height {
                     break;
                 }
-                let Some(pct) = sample_pct_at_col(s.history, num_cols, col_idx) else {
+                let Some(pct) = aligned[series_idx][col_idx] else {
                     continue;
                 };
                 if pct <= 0.0 || s.cores == 0 {
@@ -239,6 +242,60 @@ fn split_axis_and_plot(area: Rect, label_w: usize, min_plot_w: usize) -> (Rect, 
     }
 }
 
+fn cpu_pct(sample: &NodeSample) -> Option<f64> {
+    let cpu = sample.cpu.as_ref()?;
+    if cpu.total_pct.is_nan() {
+        Some(0.0)
+    } else {
+        Some(cpu.total_pct.clamp(0.0, 100.0))
+    }
+}
+
+/// Builds `[series][column]` CPU percentages for the stacked chart.
+///
+/// When samples carry timestamps, columns are time buckets shared by all nodes
+/// (newest at the right edge) and a node with no sample in a bucket is empty
+/// there. Without timestamps it falls back to index alignment.
+fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Option<f64>>> {
+    let has_ts = series
+        .iter()
+        .any(|s| s.history.iter().any(|x| x.timestamp_ms > 0));
+    if !has_ts {
+        return series
+            .iter()
+            .map(|s| {
+                (0..num_cols)
+                    .map(|c| sample_pct_at_col(s.history, num_cols, c))
+                    .collect()
+            })
+            .collect();
+    }
+    let mut buckets: Vec<u64> = series
+        .iter()
+        .flat_map(|s| s.history.iter())
+        .filter(|x| x.timestamp_ms > 0)
+        .map(|x| x.timestamp_ms / NET_BUCKET_MS)
+        .collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+    let visible = if buckets.len() > num_cols {
+        &buckets[buckets.len() - num_cols..]
+    } else {
+        &buckets[..]
+    };
+    let offset = num_cols - visible.len();
+    series
+        .iter()
+        .map(|s| {
+            let mut cols = vec![None; num_cols];
+            for (i, &b) in visible.iter().enumerate() {
+                cols[offset + i] = latest_in_bucket(s.history, b).and_then(cpu_pct);
+            }
+            cols
+        })
+        .collect()
+}
+
 fn sample_pct_at_col(
     history: &VecDeque<NodeSample>,
     num_cols: usize,
@@ -254,12 +311,7 @@ fn sample_pct_at_col(
         }
         history.get(col_idx - offset)?
     };
-    let cpu = sample.cpu.as_ref()?;
-    if cpu.total_pct.is_nan() {
-        Some(0.0)
-    } else {
-        Some(cpu.total_pct.clamp(0.0, 100.0))
-    }
+    cpu_pct(sample)
 }
 
 fn blit_braille_cells(
@@ -355,7 +407,60 @@ fn draw_left_aligned(buf: &mut Buffer, x: u16, y: u16, width: usize, text: &str,
 
 #[cfg(test)]
 mod tests {
-    use super::{braille_bit, braille_char};
+    use super::{aligned_pct_columns, braille_bit, braille_char, CpuSeries};
+    use ct_proto::{CpuSample, NodeSample};
+    use ratatui::style::Color;
+    use std::collections::VecDeque;
+
+    fn sample(ts: u64, pct: f64) -> NodeSample {
+        NodeSample {
+            timestamp_ms: ts,
+            uptime_secs: 1.0,
+            interval_secs: 2.0,
+            rebooted: false,
+            cpu: Some(CpuSample {
+                total_pct: pct,
+                user_pct: pct,
+                system_pct: 0.0,
+                iowait_pct: 0.0,
+                cores: Vec::new(),
+            }),
+            mem: None,
+            loadavg: None,
+            net: Vec::new(),
+            disks: Vec::new(),
+            kernel: None,
+        }
+    }
+
+    #[test]
+    fn stacked_columns_align_by_timestamp_not_index() {
+        // node-a has samples at t=0,2,4s buckets; node-b only at t=4s bucket.
+        let a: VecDeque<_> = [
+            sample(2_000, 10.0),
+            sample(4_000, 20.0),
+            sample(6_000, 30.0),
+        ]
+        .into();
+        let b: VecDeque<_> = [sample(6_000, 90.0)].into();
+        let series = [
+            CpuSeries {
+                id: "node-a",
+                color: Color::Red,
+                cores: 1,
+                history: &a,
+            },
+            CpuSeries {
+                id: "node-b",
+                color: Color::Blue,
+                cores: 1,
+                history: &b,
+            },
+        ];
+        let cols = aligned_pct_columns(&series, 4);
+        assert_eq!(cols[0], vec![None, Some(10.0), Some(20.0), Some(30.0)]);
+        assert_eq!(cols[1], vec![None, None, None, Some(90.0)]);
+    }
 
     #[test]
     fn braille_dots_map_to_unicode_braille_patterns() {

@@ -1926,6 +1926,27 @@ fn build_process_rows<'a>(
                 &mut rows,
             );
         }
+
+        // Processes in a ppid cycle have no root; surface them as extra roots.
+        let mut leftover: Vec<&ProcessSample> = filtered
+            .iter()
+            .copied()
+            .filter(|p| !visited.contains(&p.pid))
+            .collect();
+        leftover.sort_by(|a, b| cmp_proc_sample(a, b, state.proc_sort, state.proc_sort_desc));
+        for proc in leftover {
+            append_tree_rows(
+                node_idx,
+                node,
+                proc,
+                "",
+                true,
+                true,
+                &children,
+                &mut visited,
+                &mut rows,
+            );
+        }
     }
     rows
 }
@@ -2427,9 +2448,37 @@ fn build_cgroup_display_items(
     (items, selectable)
 }
 
-pub(crate) fn cgroup_row_count(state: &TuiState) -> usize {
-    let (_, selectable) = build_cgroup_display_items(state);
-    selectable.len()
+/// Resolves the selected row index from the stored container identity,
+/// falling back to the clamped index when it is unset or no longer visible.
+fn resolve_cgroup_selected(state: &TuiState, selectable: &[CgroupRow<'_>]) -> usize {
+    if selectable.is_empty() {
+        return 0;
+    }
+    if let Some((node, id)) = &state.cgroup_selected_key {
+        if let Some(pos) = selectable
+            .iter()
+            .position(|r| *r.node == *node && r.cg.id == *id)
+        {
+            return pos;
+        }
+    }
+    state.cgroup_selected.min(selectable.len() - 1)
+}
+
+/// Moves the Containers selection by `delta` rows and records its identity.
+pub(crate) fn move_cgroup_selection(state: &mut TuiState, delta: isize) {
+    let (new_idx, key) = {
+        let (_, selectable) = build_cgroup_display_items(state);
+        if selectable.is_empty() {
+            return;
+        }
+        let cur = resolve_cgroup_selected(state, &selectable);
+        let new_idx = cur.saturating_add_signed(delta).min(selectable.len() - 1);
+        let row = &selectable[new_idx];
+        (new_idx, (row.node.clone(), row.cg.id.clone()))
+    };
+    state.cgroup_selected = new_idx;
+    state.cgroup_selected_key = Some(key);
 }
 
 pub(crate) fn selected_cgroup_target(state: &TuiState) -> Option<(NodeId, CgroupId)> {
@@ -2437,7 +2486,7 @@ pub(crate) fn selected_cgroup_target(state: &TuiState) -> Option<(NodeId, Cgroup
     if selectable.is_empty() {
         return None;
     }
-    let idx = state.cgroup_selected.min(selectable.len() - 1);
+    let idx = resolve_cgroup_selected(state, &selectable);
     let row = &selectable[idx];
     Some((row.node.clone(), row.cg.id.clone()))
 }
@@ -2570,11 +2619,7 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let selected = if selectable.is_empty() {
-        0
-    } else {
-        state.cgroup_selected.min(selectable.len() - 1)
-    };
+    let selected = resolve_cgroup_selected(state, &selectable);
     let selected_item_pos = items
         .iter()
         .position(|item| matches!(item, ContainerDisplayItem::Row { select_idx, .. } if *select_idx == selected))

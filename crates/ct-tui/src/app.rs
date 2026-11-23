@@ -307,6 +307,9 @@ pub struct TuiState {
     pub cgroup_filter_active: bool,
     /// Currently highlighted row index in the Containers table.
     pub cgroup_selected: usize,
+    /// Identity of the selected container; the row index is re-resolved from this
+    /// on every render/keypress so re-sorting keeps the same container selected.
+    pub cgroup_selected_key: Option<(NodeId, CgroupId)>,
     /// Optional watch channel notifying the on-demand process scan manager.
     proc_visible_tx: Option<watch::Sender<bool>>,
     /// Optional watch channel notifying the on-demand cgroup scan manager.
@@ -391,6 +394,7 @@ impl TuiState {
             cgroup_filter: String::new(),
             cgroup_filter_active: false,
             cgroup_selected: 0,
+            cgroup_selected_key: None,
             proc_visible_tx: None,
             cgroup_visible_tx: None,
             config_ui,
@@ -502,10 +506,18 @@ impl TuiState {
         self.proc_tree = !self.proc_tree;
     }
 
+    /// Currently selected container identity (test/inspection helper).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_cgroup_target_for_test(&self) -> Option<(NodeId, CgroupId)> {
+        crate::view::selected_cgroup_target(self)
+    }
+
     /// Cycles the Containers tab grouping mode (`g`).
     pub fn cycle_cgroup_group(&mut self) {
         self.cgroup_group = self.cgroup_group.cycle();
         self.cgroup_selected = 0;
+        self.cgroup_selected_key = None;
     }
 
     /// Cycles the Containers tab sort column (`s`).
@@ -722,6 +734,7 @@ impl TuiState {
     pub fn cycle_theme(&mut self) {
         if self.themes.is_empty() {
             self.theme = Theme::next(&self.theme.name);
+            self.config_ui.snapshot.theme = Some(self.theme.name.clone());
             return;
         }
         let idx = self
@@ -730,6 +743,7 @@ impl TuiState {
             .position(|t| t.name.eq_ignore_ascii_case(&self.theme.name))
             .map_or(0, |i| (i + 1) % self.themes.len());
         self.theme = self.themes[idx].clone();
+        self.config_ui.snapshot.theme = Some(self.theme.name.clone());
     }
 
     /// Toggles [`CpuViewMode`] between stacked cores and normalized per-node stripes.
@@ -780,6 +794,7 @@ impl TuiState {
                 &mut self.cgroup_filter_active,
             ) {
                 self.cgroup_selected = 0;
+                self.cgroup_selected_key = None;
             }
             return;
         }
@@ -868,32 +883,10 @@ impl TuiState {
             KeyCode::Char('s' | 'S') => self.cycle_cgroup_sort(),
             KeyCode::Char('r' | 'R') => self.reverse_cgroup_sort(),
             KeyCode::Char('/') => self.cgroup_filter_active = true,
-            KeyCode::Up | KeyCode::Char('k') => {
-                let count = crate::view::cgroup_row_count(self);
-                self.cgroup_selected = self
-                    .cgroup_selected
-                    .min(count.saturating_sub(1))
-                    .saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let count = crate::view::cgroup_row_count(self);
-                if count > 0 {
-                    self.cgroup_selected = (self.cgroup_selected + 1).min(count - 1);
-                }
-            }
-            KeyCode::PageUp => {
-                let count = crate::view::cgroup_row_count(self);
-                self.cgroup_selected = self
-                    .cgroup_selected
-                    .min(count.saturating_sub(1))
-                    .saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                let count = crate::view::cgroup_row_count(self);
-                if count > 0 {
-                    self.cgroup_selected = self.cgroup_selected.saturating_add(10).min(count - 1);
-                }
-            }
+            KeyCode::Up | KeyCode::Char('k') => crate::view::move_cgroup_selection(self, -1),
+            KeyCode::Down | KeyCode::Char('j') => crate::view::move_cgroup_selection(self, 1),
+            KeyCode::PageUp => crate::view::move_cgroup_selection(self, -10),
+            KeyCode::PageDown => crate::view::move_cgroup_selection(self, 10),
             KeyCode::Enter => self.drill_down_selected_cgroup(),
             _ => return false,
         }

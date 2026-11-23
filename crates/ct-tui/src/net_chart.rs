@@ -32,7 +32,7 @@ fn has_timestamps(histories: &[&VecDeque<NodeSample>]) -> bool {
         .any(|h| h.iter().any(|s| s.timestamp_ms > 0))
 }
 
-fn latest_in_bucket(history: &VecDeque<NodeSample>, bucket: u64) -> Option<&NodeSample> {
+pub(crate) fn latest_in_bucket(history: &VecDeque<NodeSample>, bucket: u64) -> Option<&NodeSample> {
     history
         .iter()
         .rev()

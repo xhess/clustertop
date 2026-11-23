@@ -953,6 +953,31 @@ fn sample_processes_state() -> TuiState {
 }
 
 #[test]
+fn tree_mode_shows_processes_in_ppid_cycle() {
+    let mut state = sample_processes_state();
+    let mk = |pid: u32, ppid: u32, cmd: &str| ct_proto::ProcessSample {
+        pid,
+        ppid,
+        uid: 0,
+        user: "root".to_owned(),
+        cpu_pct: 1.0,
+        mem_bytes: 1024 * 1024,
+        state: 'S',
+        command: cmd.to_owned(),
+        cgroup: None,
+    };
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-b"),
+        processes: vec![mk(500, 501, "cycle-alpha"), mk(501, 500, "cycle-beta")],
+    });
+    state.show_processes = true;
+    state.toggle_proc_tree();
+    let screen = render_to_string(&state, 160, 50);
+    assert!(screen.contains("cycle-alpha"), "{screen}");
+    assert!(screen.contains("cycle-beta"), "{screen}");
+}
+
+#[test]
 fn process_toggle_notifies_watch_and_clears_when_hidden() {
     let (vis_tx, vis_rx) = tokio::sync::watch::channel(false);
     let mut state = sample_processes_state();
@@ -1540,6 +1565,38 @@ fn containers_tab_page_up_and_page_down_navigation() {
     assert_eq!(state.cgroup_selected, 4);
     state.handle_key(KeyEvent::from(KeyCode::PageUp));
     assert_eq!(state.cgroup_selected, 0);
+}
+
+#[test]
+fn containers_selection_follows_container_across_resort() {
+    let mut state = TuiState::new(vec![NodeId::new("node-a")], Theme::btop_default());
+    let cgroups: Vec<ct_proto::CgroupSample> = (0..5)
+        .map(|i| {
+            make_cgroup_sample(
+                &format!("/lxc.payload.app-{i:02}"),
+                ct_proto::CgroupKind::IncusLxc,
+                &format!("app-{i:02}"),
+                None,
+                None,
+                f64::from(5 - i),
+                64,
+                (0.0, 0.0),
+                2,
+                ct_proto::CgroupNet::Host,
+            )
+        })
+        .collect();
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups,
+    });
+    state.handle_key(KeyEvent::from(KeyCode::Char('3')));
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    let before = state.selected_cgroup_target_for_test();
+    assert!(before.is_some());
+    state.handle_key(KeyEvent::from(KeyCode::Char('r')));
+    assert_eq!(state.selected_cgroup_target_for_test(), before);
 }
 
 fn two_node_state(truecolor: bool) -> TuiState {
