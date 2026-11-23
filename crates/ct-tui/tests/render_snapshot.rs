@@ -885,6 +885,7 @@ fn net_chart_and_aggregate_align_by_timestamp_bucket() {
                 histories: histories.clone(),
                 tx_color: Color::Yellow,
                 rx_color: Color::Blue,
+                axis_style: Style::default(),
                 bg_style: Style::default(),
             }
             .render(Rect::new(0, 0, 10, 4), frame.buffer_mut());
@@ -1883,11 +1884,18 @@ fn config_tab_blocks_process_keys_and_help_overlay_blocks_config_keys() {
     state.handle_key(KeyEvent::from(KeyCode::Char('/')));
     assert!(!state.proc_filter_active);
 
-    // 'c' and 't' must not cycle CPU mode or theme on the Config tab.
+    // 'c' must not cycle the CPU mode on the Config tab; 't' cycles the theme (no text input
+    // exists outside modals, which swallow every key).
     state.handle_key(KeyEvent::from(KeyCode::Char('c')));
-    state.handle_key(KeyEvent::from(KeyCode::Char('t')));
     assert_eq!(state.cpu_mode, initial_cpu_mode);
-    assert_eq!(state.theme.name, initial_theme);
+    state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    assert_ne!(state.theme.name, initial_theme);
+    // Inside a modal, 't' is typed text and must not change the theme.
+    let themed = state.theme.name.clone();
+    state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    assert_eq!(state.theme.name, themed);
+    state.handle_key(KeyEvent::from(KeyCode::Esc));
 
     // '?' opens help; 'Space' behind help must not toggle node enabled state.
     state.handle_key(KeyEvent::from(KeyCode::Char('?')));
@@ -2287,4 +2295,26 @@ fn narrow_all_view_disk_rows_keep_utilisation_visible() {
         screen.lines().any(|l| l.contains("37.5%")),
         "disk utilisation clipped:\n{screen}"
     );
+}
+
+#[test]
+fn small_overview_keeps_every_node_visible_in_cores_panel() {
+    let mut state = two_node_state(true);
+    for id in ["node-a", "node-b"] {
+        state.apply_event(NodeEvent::Sample {
+            node: NodeId::new(id),
+            sample: sample_with_cores(32, 55.0),
+        });
+    }
+    for (w, h) in [(100u16, 30u16), (80, 24), (120, 30)] {
+        let screen = render_to_string(&state, w, h);
+        let rows: Vec<&str> = screen.lines().collect();
+        for id in ["node-a", "node-b"] {
+            // The label shows up in the Cores panel (a row with a core bar) for every node.
+            assert!(
+                rows.iter().any(|l| l.contains(id) && l.contains('[')),
+                "{id} missing from Cores panel at {w}x{h}:\n{screen}"
+            );
+        }
+    }
 }

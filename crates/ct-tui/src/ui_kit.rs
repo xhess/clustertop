@@ -144,6 +144,12 @@ pub fn pct(value: f64) -> String {
     format!("{:.1}%", clamp_pct(value))
 }
 
+/// Formats a percentage without decimals, e.g. `42%` (compact cells and chart axes).
+#[must_use]
+pub fn pct0(value: f64) -> String {
+    format!("{:.0}%", clamp_pct(value))
+}
+
 /// Like [`pct`], right-aligned to `width` columns.
 #[must_use]
 pub fn pct_w(value: f64, width: usize) -> String {
@@ -514,7 +520,7 @@ const HINTS: &[Hint] = &[
         modes: P,
         needs_cg_filter: true,
     },
-    h("t", "theme", D | P | C),
+    h("t", "theme", D | P | C | G),
 ];
 
 /// Footer `(key, label)` pairs for `mode`; `cg_filter` adds the `Esc clear cg` hint.

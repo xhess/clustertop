@@ -1,17 +1,18 @@
 ---
 source: crates/ct-tui/tests/view_snapshots.rs
+assertion_line: 272
 ---
  [All] ■ node-a  Containers   Config  │ UP (Tier0) │ up 3d 4h 15m │ load 1.25 / 0.90 / 0.50 │ 6.12.…
 ╭─┐CPU┌────────────────────────────────────────────────────────────────────────────────────────────╮
 │total  45.3%  user  27.2%  sys  13.6%  iowait   2.3%                                              │
-│12c                                                                                               │
+│100%                                                                                              │
 │                                                                                                  │
 │                  ╭─┐Help┌─────────────────────────────────────────────────────╮                  │
-│    ⢀⡀   ⣀   ⢀⡀   │Tab / →      Next tab (All / node)                          │ ⢀⡀   ⣀    ⡀   ⢀⡀ │
-│ 6c ⣿⣿⣷⣴⣿⣿⣿⣦⣾⣿⣿⣷⣴⣿│BackTab / ←  Previous tab                                   │⣾⣿⣿⣷⣴⣾⣿⣿⣦⣶⣿⣿⣷⣦⣾⣿⣿⣶│
-│    ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│1..9         Jump to tab 1..9                               │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
-│    ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│c            Toggle CPU stacked / normalized                │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
-│ 0c ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│p            Toggle merged process table                    │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
+│     ⡀   ⣀   ⢀⡀   │Tab / →      Next tab (All / node)                          │ ⢀⡀   ⣀    ⡀   ⢀⡀ │
+│ 50% ⣿⣷⣴⣿⣿⣿⣦⣾⣿⣿⣷⣴⣿│BackTab / ←  Previous tab                                   │⣾⣿⣿⣷⣴⣾⣿⣿⣦⣶⣿⣿⣷⣦⣾⣿⣿⣶│
+│     ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│1..9         Jump to tab 1..9                               │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
+│     ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│c            Toggle CPU stacked / normalized                │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
+│  0% ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│p            Toggle merged process table                    │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
 ╰──────────────────│s / r        Cycle / reverse process sort                   │──────────────────╯
 ╭─┐Cores┌──────────│/            Filter processes (Enter/Esc)                   │──────────────────╮
 │ 0 [■■□□□□□□□□□]  │T            Toggle per-node process tree                   │ 23.3GiB / 64.0GiB│
@@ -23,11 +24,11 @@ source: crates/ct-tui/tests/view_snapshots.rs
 ╰──────────────────│t            Cycle color theme                              │──────────────────╯
 ╭─┐Net┌────────────│? / h        Toggle this help overlay                       │──────────────────╮
 │▲ 257.8KiB/s ▼ 0B/│Esc          Close help overlay                             │8MiB/s  30.0%     │
-│                  │q / Ctrl-C   Quit clustertop                                │                  │
+│   2.8MiB/s       │q / Ctrl-C   Quit clustertop                                │                  │
 │                  │Press Esc or ? to close                                     │2KiB/s   3.0%     │
-│⣀⢀⣠⣤⣄⣀⣀⣤⣤⣀⣀⣀⣤⣄⣀⣀⣠⣤╰────────────────────────────────────────────────────────────╯                  │
-│⣿⡿⠘⣿⣿⣿⠏⢻⣿⣿⡿⠙⣿⣿⣿⠏⢻⣿⣿⣿⠉⣿⣿⣿⡏⢹⣿⣿⣿⠉⣿⣿⣿⡟⠹⣿⣿⣿⠋⢿⣿⣿⡟⠹⣿⣿⣿⠃││                                                │
-│⣿⠁ ⢹⣿⡟ ⠈⣿⣿⠃ ⠹⣿⡟  ⢿⣿⠃ ⠸⣿⡿  ⢿⣿⠇ ⠘⣿⡿  ⢻⣿⠏ ⠘⣿⣿⠁ ⢻⣿⡏ ││                                                │
-│⠇   ⠿   ⠘⠏   ⢻⠁  ⠘⡏   ⢻⠁  ⠈⡟   ⢹⠃  ⠈⡟   ⠹⠃   ⠿  ││                                                │
+│            ⣤⣄⣀⣀⣠⣤╰────────────────────────────────────────────────────────────╯                  │
+│       0B/s ⣿⣿⣿⠏⢻⣿⣿⣿⠉⣿⣿⣿⡏⢹⣿⣿⣿⠉⣿⣿⣿⡟⠹⣿⣿⣿⠋⢿⣿⣿⡟⠹⣿⣿⣿⠃││                                                │
+│            ⠹⣿⡟  ⢿⣿⠃ ⠸⣿⡿  ⢿⣿⠇ ⠘⣿⡿  ⢻⣿⠏ ⠘⣿⣿⠁ ⢻⣿⡏ ││                                                │
+│   2.8MiB/s  ⢻⠁  ⠘⡏   ⢻⠁  ⠈⡟   ⢹⠃  ⠈⡟   ⠹⠃   ⠿  ││                                                │
 ╰────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
  q quit  ? help  Tab/1-9 tabs  c cpu  p procs  t theme │ theme: btop-default

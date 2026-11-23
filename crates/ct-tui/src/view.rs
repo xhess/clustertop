@@ -712,18 +712,36 @@ fn render_cpu_chart(
         state.cpu_mode
     };
 
+    let skin = Skin::new(theme, truecolor);
     let widget = CpuChartWidget {
         series,
         mode,
         total_cores: total_cores.max(1),
-        axis_style: Style::default().fg(tc(theme.muted, truecolor)),
+        axis_style: skin.muted(),
         bg_style: Style::default().bg(tc(theme.bg, truecolor)),
     };
     frame.render_widget(widget, area);
 }
 
 /// Columns of a core cell besides the id and the bar interior: ` [` + `]` + ` 100.0%`.
-const CELL_FIXED_W: usize = 2 + 1 + 1 + 6;
+/// How much of a core cell is drawn: `id [bar] 42.5%`, `id [bar]  42%`, or `id [bar]`.
+#[derive(Clone, Copy)]
+enum CoreCell {
+    Full,
+    Whole,
+    Bare,
+}
+
+impl CoreCell {
+    /// Columns of a cell besides the id and the bar interior.
+    const fn fixed_w(self) -> usize {
+        match self {
+            Self::Full => 2 + 1 + 1 + 6,
+            Self::Whole => 2 + 1 + 1 + 4,
+            Self::Bare => 2 + 1,
+        }
+    }
+}
 
 struct CoreGroup<'a> {
     label: Option<(String, Color)>,
@@ -789,28 +807,39 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .max(2);
     let sep = 2usize;
     let grid_w = width.saturating_sub(label_w).max(1);
-    // Cell: `{id} [` + bar + `] {pct}` (the one shared bar, see `ui_kit`).
-    let cell_w = |bar_w: usize| id_w + CELL_FIXED_W + bar_w;
-    let cols_for = |bar_w: usize| ((grid_w + sep) / (cell_w(bar_w) + sep)).max(1);
-    let rows_for = |bar_w: usize| -> usize {
-        let cols = cols_for(bar_w);
-        groups
-            .iter()
-            .map(|g| {
-                if g.cores.is_empty() {
-                    1
-                } else {
-                    g.cores.len().div_ceil(cols)
-                }
-            })
-            .sum()
+    // Cell: `{id} [` + bar + `]` and, depending on the mode, ` {pct}`.
+    let cell_w = |mode: CoreCell, bar_w: usize| id_w + mode.fixed_w() + bar_w;
+    let cols_for =
+        |mode: CoreCell, bar_w: usize| ((grid_w + sep) / (cell_w(mode, bar_w) + sep)).max(1);
+    let group_rows = |g: &CoreGroup<'_>, cols: usize| {
+        if g.cores.is_empty() {
+            1
+        } else {
+            g.cores.len().div_ceil(cols)
+        }
     };
-    // Largest bar width in which everything fits; otherwise the smallest (and truncate).
-    let mut bar_w = [12usize, 10, 8, 6, 4, 3]
+    let rows_for = |mode: CoreCell, bar_w: usize| -> usize {
+        let cols = cols_for(mode, bar_w);
+        groups.iter().map(|g| group_rows(g, cols)).sum()
+    };
+    // Roomiest cell that fits everything: full percent, then whole percent, then bar only.
+    let fits = |mode: CoreCell, b: usize| cell_w(mode, b) <= grid_w && rows_for(mode, b) <= height;
+    let (mode, mut bar_w) = [CoreCell::Full, CoreCell::Whole]
         .into_iter()
-        .find(|&b| cell_w(b) <= grid_w && rows_for(b) <= height)
-        .unwrap_or(3);
-    let cols = cols_for(bar_w);
+        .find_map(|m| {
+            [12usize, 10, 8, 6, 4]
+                .into_iter()
+                .find(|&b| fits(m, b))
+                .map(|b| (m, b))
+        })
+        .or_else(|| {
+            [12usize, 10, 8, 6, 4, 3]
+                .into_iter()
+                .find(|&b| fits(CoreCell::Bare, b))
+                .map(|b| (CoreCell::Bare, b))
+        })
+        .unwrap_or((CoreCell::Bare, 3));
+    let cols = cols_for(mode, bar_w);
     // Spread leftover width over the bars so the cells fill the panel.
     let max_cols_used = groups
         .iter()
@@ -818,14 +847,31 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .max()
         .unwrap_or(1)
         .max(1);
-    let fill = (grid_w + sep) / max_cols_used.max(1);
-    if fill > sep + id_w + CELL_FIXED_W {
-        bar_w = (fill - sep - id_w - CELL_FIXED_W).clamp(bar_w, ui::BAR_MAX);
+    let fill = (grid_w + sep) / max_cols_used;
+    if fill > sep + id_w + mode.fixed_w() {
+        bar_w = (fill - sep - id_w - mode.fixed_w()).clamp(bar_w, ui::BAR_MAX);
     }
 
-    // (line, number of cores on that line)
-    let mut rows: Vec<(Line<'_>, usize)> = Vec::new();
-    for g in &groups {
+    // Row budget per node: every node keeps at least one row, the rest is shared round-robin.
+    let needed: Vec<usize> = groups.iter().map(|g| group_rows(g, cols)).collect();
+    let mut budget = vec![1usize; groups.len()];
+    let mut spare = height.saturating_sub(groups.len());
+    while spare > 0 {
+        let mut gave = false;
+        for (b, n) in budget.iter_mut().zip(&needed) {
+            if spare > 0 && *b < *n {
+                *b += 1;
+                spare -= 1;
+                gave = true;
+            }
+        }
+        if !gave {
+            break;
+        }
+    }
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    for (g, &rows_allowed) in groups.iter().zip(&budget) {
         let prefix = |first: bool| -> Vec<Span<'static>> {
             match (&g.label, first) {
                 (Some((text, color)), true) => vec![
@@ -841,36 +887,48 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         if g.cores.is_empty() {
             let mut spans = prefix(true);
             spans.push(Span::styled("--", muted));
-            rows.push((Line::from(spans), 0));
+            lines.push(Line::from(spans));
             continue;
         }
-        for (ci, chunk) in g.cores.chunks(cols).enumerate() {
+        let truncated = rows_allowed < group_rows(g, cols);
+        for (ci, chunk) in g.cores.chunks(cols).take(rows_allowed).enumerate() {
+            let last = truncated && ci + 1 == rows_allowed;
+            let hidden = g.cores.len() - (ci * cols + chunk.len()).min(g.cores.len());
+            // The last visible row gives up one cell (if it has two or more) for `+N more`.
+            let drop_cell = last && chunk.len() > 1;
+            let shown = if drop_cell {
+                chunk.len() - 1
+            } else {
+                chunk.len()
+            };
+            let n_more = hidden + usize::from(drop_cell);
             let mut spans = prefix(ci == 0);
-            for (i, core) in chunk.iter().enumerate() {
+            for (i, core) in chunk.iter().take(shown).enumerate() {
                 if i > 0 {
                     spans.push(Span::raw(" ".repeat(sep)));
                 }
                 let pct = ui::clamp_pct(core.total_pct);
-                let color = skin.gradient(pct);
                 spans.push(Span::styled(format!("{:>id_w$} ", core.id), muted));
                 spans.extend(ui::bar(&skin, pct, bar_w));
+                let color = Style::default().fg(skin.gradient(pct));
+                match mode {
+                    CoreCell::Full => {
+                        spans.push(Span::styled(format!(" {}", ui::pct_w(pct, 6)), color));
+                    }
+                    CoreCell::Whole => {
+                        spans.push(Span::styled(format!(" {pct:>3.0}%"), color));
+                    }
+                    CoreCell::Bare => {}
+                }
+            }
+            if last {
                 spans.push(Span::styled(
-                    format!(" {}", ui::pct_w(pct, 6)),
-                    Style::default().fg(color),
+                    format!("{}+{n_more} more", " ".repeat(sep)),
+                    muted,
                 ));
             }
-            rows.push((Line::from(spans), chunk.len()));
+            lines.push(Line::from(spans));
         }
-    }
-
-    let mut lines: Vec<Line<'_>> = Vec::new();
-    if rows.len() > height {
-        let keep = height.saturating_sub(1);
-        let hidden: usize = rows[keep..].iter().map(|(_, n)| n).sum();
-        lines.extend(rows.into_iter().take(keep).map(|(l, _)| l));
-        lines.push(Line::from(Span::styled(format!("+{hidden} more"), muted)));
-    } else {
-        lines.extend(rows.into_iter().map(|(l, _)| l));
     }
     ui::render_lines(frame, inner, lines);
 }
@@ -1133,6 +1191,7 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             histories,
             tx_color,
             rx_color,
+            axis_style: skin.muted(),
             bg_style: Style::default().bg(tc(theme.bg, truecolor)),
         },
         chunks[1],

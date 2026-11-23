@@ -43,4 +43,4 @@ source: crates/ct-tui/tests/view_snapshots.rs
 │                                                                                                                                                                                            │
 │                                                                                                                                                                                            │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- q quit  ? help  Tab/1-9 tabs  j/k sel  Space toggle  J/K move  a add  e edit  g glob  d del  s save │ theme: btop-default
+ q quit  ? help  Tab/1-9 tabs  j/k sel  Space toggle  J/K move  a add  e edit  g glob  d del  s save  t theme │ theme: btop-default

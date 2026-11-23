@@ -8,6 +8,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 
+use crate::ui_kit as ui;
+
 use crate::app::CpuViewMode;
 use crate::net_chart::{sample_at, TimeGrid};
 
@@ -61,8 +63,9 @@ impl Widget for CpuChartWidget<'_> {
 impl CpuChartWidget<'_> {
     fn render_stacked(&self, area: Rect, buf: &mut Buffer) {
         let total_cores = self.total_cores.max(1);
-        let top_label = format!("{total_cores}c");
-        let bot_label = "0c";
+        // Axis spans the summed capacity of all nodes: 100% = every core busy.
+        let top_label = ui::pct0(100.0);
+        let bot_label = ui::pct0(0.0);
         let label_w = top_label.len().max(bot_label.len());
 
         let (plot_area, draw_axis) = split_axis_and_plot(area, label_w, 2);
@@ -70,7 +73,7 @@ impl CpuChartWidget<'_> {
         if draw_axis {
             draw_right_aligned(buf, area.x, area.y, label_w, &top_label, self.axis_style);
             if area.height >= 3 {
-                let mid_label = format!("{}c", total_cores / 2);
+                let mid_label = ui::pct0(50.0);
                 draw_right_aligned(
                     buf,
                     area.x,
@@ -86,7 +89,7 @@ impl CpuChartWidget<'_> {
                     area.x,
                     area.y + area.height - 1,
                     label_w,
-                    bot_label,
+                    &bot_label,
                     self.axis_style,
                 );
             }

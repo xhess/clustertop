@@ -8,6 +8,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 
+use crate::ui_kit as ui;
+
 use crate::cpu_chart::{braille_bit, braille_char};
 
 /// Fallback time bucket size (ms) when no sample reports a usable interval.
@@ -191,6 +193,8 @@ pub struct NetChartWidget<'a> {
     pub tx_color: Color,
     /// Foreground color for RX-dominant cells.
     pub rx_color: Color,
+    /// Style for the rate axis labels (`Skin::muted`).
+    pub axis_style: Style,
     /// Background style for plot cells.
     pub bg_style: Style,
 }
@@ -254,6 +258,19 @@ impl Widget for NetChartWidget<'_> {
             return;
         }
 
+        // Rate axis on the left (peak up/down, zero at the baseline) when there is room.
+        let axis_w = ui::rate(0.0).len().max(ui::rate(1023.0 * 1024.0).len());
+        let full_area = area;
+        let (area, draw_axis) = if usize::from(area.width) > axis_w + 1 + 10 {
+            let off = u16::try_from(axis_w + 1).unwrap_or(0);
+            (
+                Rect::new(area.x + off, area.y, area.width - off, area.height),
+                true,
+            )
+        } else {
+            (area, false)
+        };
+
         let num_cols = usize::from(area.width) * 2;
         let dot_height = usize::from(area.height) * 4;
         let mid_dot = dot_height / 2;
@@ -263,6 +280,30 @@ impl Widget for NetChartWidget<'_> {
         let (col_rates, max_rate) = compute_col_rates(&self.histories, num_cols);
         if col_rates.is_empty() {
             return;
+        }
+
+        if draw_axis {
+            let peak = ui::rate(max_rate);
+            let zero = ui::rate(0.0);
+            let rows = [
+                (full_area.y, peak.as_str()),
+                (full_area.y + full_area.height / 2, zero.as_str()),
+                (full_area.y + full_area.height - 1, peak.as_str()),
+            ];
+            let last = if full_area.height >= 3 {
+                3
+            } else {
+                full_area.height.min(2) as usize
+            };
+            for &(y, text) in rows.iter().take(last) {
+                let pad = axis_w.saturating_sub(text.chars().count());
+                for (i, ch) in text.chars().take(axis_w).enumerate() {
+                    let cx = full_area.x + u16::try_from(pad + i).unwrap_or(0);
+                    if let Some(cell) = buf.cell_mut((cx, y)) {
+                        cell.set_char(ch).set_style(self.axis_style);
+                    }
+                }
+            }
         }
 
         for cell_y in 0..area.height {

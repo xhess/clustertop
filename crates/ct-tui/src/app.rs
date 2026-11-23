@@ -1063,6 +1063,9 @@ impl TuiState {
             KeyCode::Char('s' | 'S') => {
                 self.emit_config_save();
             }
+            // Safe here: the Config tab has no free-text input outside modals, and modals
+            // swallow every key above, so `t` can never clash with typing.
+            KeyCode::Char('t') => self.cycle_theme(),
             _ => return false,
         }
         true
