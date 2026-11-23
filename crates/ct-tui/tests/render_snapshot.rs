@@ -77,6 +77,7 @@ fn synthetic_sample() -> NodeSample {
             writes_per_sec: 4.0,
             util_pct: 1.5,
         }],
+        kernel: Some("6.12.0-amd64".to_owned()),
     }
 }
 
@@ -1420,4 +1421,118 @@ fn containers_tab_renders_panic_free_at_20x5_and_tiny_sizes() {
     for (w, h) in [(0, 0), (1, 1), (20, 5), (80, 24), (100, 30)] {
         let _ = render_to_string(&state, w, h);
     }
+}
+
+#[test]
+fn all_view_renders_nodes_panel_uptime_load_kernel_and_version_label() {
+    let mut state = TuiState::new(
+        vec![NodeId::new("node-a"), NodeId::new("node-b")],
+        Theme::btop_default(),
+    );
+    state.apply_event(NodeEvent::StateChanged {
+        node: NodeId::new("node-a"),
+        state: NodeState::Up { tier: Tier::Tier0 },
+    });
+    state.apply_event(NodeEvent::StateChanged {
+        node: NodeId::new("node-b"),
+        state: NodeState::Stale,
+    });
+
+    let mut sample_a = synthetic_sample();
+    sample_a.uptime_secs = 90061.0; // 1d 1h 1m
+    sample_a.kernel = Some("6.12.17-amd64".to_owned());
+    state.apply_event(NodeEvent::Sample {
+        node: NodeId::new("node-a"),
+        sample: sample_a,
+    });
+
+    let mut sample_b = synthetic_sample();
+    sample_b.uptime_secs = 3665.0; // 1h 1m
+    sample_b.loadavg = Some(LoadAvg {
+        one: 1.25,
+        five: 0.90,
+        fifteen: 0.70,
+    });
+    sample_b.kernel = Some("6.14.2-arch1-1".to_owned());
+    state.apply_event(NodeEvent::Sample {
+        node: NodeId::new("node-b"),
+        sample: sample_b,
+    });
+
+    // All view at 100x30 and 80x24 shows Nodes panel, uptime, load, kernel, and version label.
+    for (w, h) in [(100, 30), (80, 24)] {
+        let screen = render_to_string(&state, w, h);
+        assert!(screen.contains("Nodes"), "expected Nodes panel at {w}x{h}");
+        assert!(screen.contains("UP"), "expected UP status");
+        assert!(screen.contains("STALE"), "expected STALE status");
+        assert!(screen.contains("up 1d 1h 1m"), "expected node-a uptime");
+        assert!(screen.contains("up 1h 1m"), "expected node-b uptime");
+        assert!(
+            screen.contains("load 0.75 0.50 0.35"),
+            "expected node-a load"
+        );
+        assert!(
+            screen.contains("load 1.25 0.90 0.70"),
+            "expected node-b load"
+        );
+        assert!(screen.contains("6.12.17-amd64"), "expected node-a kernel");
+        assert!(screen.contains("6.14.2-arch1-1"), "expected node-b kernel");
+        assert!(
+            screen.contains(&format!("clustertop v{}", env!("CARGO_PKG_VERSION"))),
+            "expected version label at {w}x{h}"
+        );
+    }
+
+    // Tiny terminal 20x5 degrades gracefully without panicking.
+    let _ = render_to_string(&state, 20, 5);
+
+    // Single-node tab shows kernel in header.
+    state.handle_key(KeyEvent::from(KeyCode::Char('2')));
+    let single_screen = render_to_string(&state, 120, 30);
+    assert!(single_screen.contains("6.12.17-amd64"));
+}
+
+#[test]
+fn containers_tab_page_up_and_page_down_navigation() {
+    let mut state = TuiState::new(vec![NodeId::new("node-a")], Theme::btop_default());
+    let cgroups: Vec<ct_proto::CgroupSample> = (0..25)
+        .map(|i| {
+            make_cgroup_sample(
+                &format!("/lxc.payload.app-{i:02}"),
+                ct_proto::CgroupKind::IncusLxc,
+                &format!("app-{i:02}"),
+                None,
+                None,
+                f64::from(25 - i),
+                64,
+                (0.0, 0.0),
+                2,
+                ct_proto::CgroupNet::Host,
+            )
+        })
+        .collect();
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups,
+    });
+    // Switch to Containers tab (index 2 for 1 node).
+    state.handle_key(KeyEvent::from(KeyCode::Char('3')));
+    assert!(state.is_containers_tab());
+    assert_eq!(state.cgroup_selected, 0);
+
+    // PageDown moves by 10, clamped to count - 1 (24).
+    state.handle_key(KeyEvent::from(KeyCode::PageDown));
+    assert_eq!(state.cgroup_selected, 10);
+    state.handle_key(KeyEvent::from(KeyCode::PageDown));
+    assert_eq!(state.cgroup_selected, 20);
+    state.handle_key(KeyEvent::from(KeyCode::PageDown));
+    assert_eq!(state.cgroup_selected, 24);
+
+    // PageUp moves by 10, saturating at 0.
+    state.handle_key(KeyEvent::from(KeyCode::PageUp));
+    assert_eq!(state.cgroup_selected, 14);
+    state.handle_key(KeyEvent::from(KeyCode::PageUp));
+    assert_eq!(state.cgroup_selected, 4);
+    state.handle_key(KeyEvent::from(KeyCode::PageUp));
+    assert_eq!(state.cgroup_selected, 0);
 }

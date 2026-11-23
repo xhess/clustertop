@@ -88,6 +88,7 @@ pub fn delta(prev: &RawTick, cur: &RawTick) -> NodeSample {
         loadavg: cur.loadavg,
         net,
         disks,
+        kernel: cur.kernel.clone(),
     }
 }
 

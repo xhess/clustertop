@@ -267,6 +267,37 @@ fn check_shell_syntax(bin: &str, args: &[&str]) {
 }
 
 #[test]
+fn parses_osrelease_into_raw_tick_and_propagates_to_sample() {
+    let raw = "\
+CTPROBE 1
+@T 100.0 200.0
+==> /proc/uptime <==
+100.0 200.0
+==> /proc/sys/kernel/osrelease <==
+6.12.17-amd64
+@E
+";
+    let prev = parse_tick(raw).expect("tick with osrelease should parse");
+    assert_eq!(prev.kernel.as_deref(), Some("6.12.17-amd64"));
+
+    let mut cur = prev.clone();
+    cur.uptime_secs = 102.0;
+    let sample = delta(&prev, &cur);
+    assert_eq!(sample.kernel.as_deref(), Some("6.12.17-amd64"));
+
+    let empty_raw = "\
+@T 100.0 200.0
+==> /proc/uptime <==
+100.0 200.0
+==> /proc/sys/kernel/osrelease <==
+
+@E
+";
+    let empty_tick = parse_tick(empty_raw).expect("empty osrelease should parse as None");
+    assert_eq!(empty_tick.kernel, None);
+}
+
+#[test]
 fn probe_script_passes_shell_syntax_checks() {
     check_shell_syntax("sh", &["-n", "-s"]);
     check_shell_syntax("dash", &["-n", "-s"]);

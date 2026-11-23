@@ -12,7 +12,7 @@
     while :; do
         read -r ct_uptime </proc/uptime 2>/dev/null || ct_uptime=""
         printf '@T %s\n' "$ct_uptime"
-        head -c 65536 /proc/uptime /proc/stat /proc/meminfo /proc/loadavg /proc/net/dev /proc/diskstats 2>/dev/null
+        head -c 65536 /proc/uptime /proc/stat /proc/meminfo /proc/loadavg /proc/net/dev /proc/diskstats /proc/sys/kernel/osrelease 2>/dev/null
         printf '\n@E\n'
         sleep "$CT_INTERVAL" || exit 0
     done

@@ -733,6 +733,19 @@ impl TuiState {
                     self.cgroup_selected = (self.cgroup_selected + 1).min(count - 1);
                 }
             }
+            KeyCode::PageUp => {
+                let count = crate::view::cgroup_row_count(self);
+                self.cgroup_selected = self
+                    .cgroup_selected
+                    .min(count.saturating_sub(1))
+                    .saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                let count = crate::view::cgroup_row_count(self);
+                if count > 0 {
+                    self.cgroup_selected = self.cgroup_selected.saturating_add(10).min(count - 1);
+                }
+            }
             KeyCode::Enter => self.drill_down_selected_cgroup(),
             _ => return false,
         }

@@ -68,6 +68,7 @@ enum Section {
     Loadavg,
     NetDev,
     Diskstats,
+    Osrelease,
     Other,
 }
 
@@ -80,6 +81,7 @@ impl Section {
             "/proc/loadavg" => Self::Loadavg,
             "/proc/net/dev" => Self::NetDev,
             "/proc/diskstats" => Self::Diskstats,
+            "/proc/sys/kernel/osrelease" => Self::Osrelease,
             _ => Self::Other,
         }
     }
@@ -106,6 +108,7 @@ pub fn parse_tick(input: &str) -> Result<RawTick, ParseError> {
     let mut loadavg_line: Option<&str> = None;
     let mut net_lines = Vec::new();
     let mut disk_lines = Vec::new();
+    let mut kernel: Option<String> = None;
 
     for raw_line in input.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -161,6 +164,14 @@ pub fn parse_tick(input: &str) -> Result<RawTick, ParseError> {
             }
             Section::NetDev => net_lines.push(line),
             Section::Diskstats => disk_lines.push(line),
+            Section::Osrelease => {
+                if kernel.is_none() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        kernel = Some(trimmed.to_owned());
+                    }
+                }
+            }
             Section::Other => {}
         }
     }
@@ -181,6 +192,7 @@ pub fn parse_tick(input: &str) -> Result<RawTick, ParseError> {
         loadavg: loadavg_line.and_then(parse_loadavg),
         net: parse_net_dev(&net_lines),
         disks: parse_diskstats(&disk_lines),
+        kernel,
     })
 }
 

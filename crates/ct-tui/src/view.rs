@@ -137,10 +137,31 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     let line = Line::from(spans);
+    let left_width = line.width();
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(tc(theme.bg, truecolor))),
         area,
     );
+
+    let version_text = format!("clustertop v{} ", env!("CARGO_PKG_VERSION"));
+    let ver_width = version_text.len();
+    let total_width = usize::from(area.width);
+    if total_width >= left_width + ver_width + 2 {
+        if let (Ok(offset), Ok(w)) = (
+            u16::try_from(total_width - ver_width),
+            u16::try_from(ver_width),
+        ) {
+            let ver_rect = Rect::new(area.x + offset, area.y, w, 1);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    version_text,
+                    Style::default().fg(tc(theme.muted, truecolor)),
+                ))
+                .style(Style::default().bg(tc(theme.bg, truecolor))),
+                ver_rect,
+            );
+        }
+    }
 }
 
 fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState) {
@@ -225,6 +246,16 @@ fn append_node_status_spans(
                 Style::default().fg(tc(theme.fg, truecolor)),
             ));
         }
+        if let Some(kernel) = &sample.kernel {
+            spans.push(Span::styled(
+                " │ ",
+                Style::default().fg(tc(theme.border, truecolor)),
+            ));
+            spans.push(Span::styled(
+                kernel.clone(),
+                Style::default().fg(tc(theme.muted, truecolor)),
+            ));
+        }
     }
 }
 
@@ -243,10 +274,26 @@ fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
+    let body_area = if state.active_tab == 0 && state.node_order.len() > 1 && area.height >= 14 {
+        let desired_h = u16::try_from(state.node_order.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(2);
+        let max_nodes_h = (area.height / 3).max(4);
+        let nodes_h = desired_h.min(max_nodes_h);
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(nodes_h), Constraint::Min(3)])
+            .split(area);
+        render_nodes_panel(frame, split[0], state);
+        split[1]
+    } else {
+        area
+    };
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-        .split(area);
+        .split(body_area);
 
     render_cpu_panel(frame, rows[0], state);
 
@@ -290,6 +337,90 @@ fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         render_cores_panel(frame, bottom, state);
     }
+}
+
+fn format_node_short_status(
+    state: &NodeState,
+    theme: &Theme,
+    truecolor: bool,
+) -> (&'static str, Color) {
+    match state {
+        NodeState::Up { .. } => ("UP   ", tc(theme.status_up, truecolor)),
+        NodeState::Down { .. } => ("DOWN ", tc(theme.status_down, truecolor)),
+        NodeState::Stale => ("STALE", tc(theme.status_stale, truecolor)),
+        NodeState::Connecting => ("INIT ", tc(theme.muted, truecolor)),
+    }
+}
+
+fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let block = theme.block_for("Nodes", truecolor);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 8 || inner.height == 0 {
+        return;
+    }
+
+    let max_name_w = state
+        .node_order
+        .iter()
+        .map(|id| id.as_str().chars().count())
+        .max()
+        .unwrap_or(6)
+        .clamp(6, 16);
+
+    let max_rows = usize::from(inner.height);
+    let mut lines = Vec::with_capacity(max_rows);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+
+    for (idx, node_id) in state.node_order.iter().enumerate().take(max_rows) {
+        let Some(view) = state.nodes.get(node_id) else {
+            continue;
+        };
+        let node_color = okabe_ito_color(idx, truecolor);
+        let (status_str, status_color) = format_node_short_status(&view.state, theme, truecolor);
+
+        let mut spans = vec![
+            Span::styled("■ ", Style::default().fg(node_color)),
+            Span::styled(
+                format!("{} ", truncate_pad(node_id.as_str(), max_name_w)),
+                fg_style.add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{status_str} "),
+                Style::default()
+                    .fg(status_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+
+        if let Some(sample) = &view.latest {
+            let up_str = format!("up {:<11}", format_uptime(sample.uptime_secs));
+            spans.push(Span::styled(up_str, fg_style));
+
+            if let Some(load) = &sample.loadavg {
+                spans.push(Span::styled(
+                    format!(" load {:.2} {:.2} {:.2}", load.one, load.five, load.fifteen),
+                    fg_style,
+                ));
+            } else {
+                spans.push(Span::styled(" load --", muted_style));
+            }
+
+            if let Some(kernel) = &sample.kernel {
+                spans.push(Span::styled(format!("  {kernel}"), muted_style));
+            }
+        } else {
+            spans.push(Span::styled("up --", muted_style));
+        }
+
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_body_with_processes(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -1267,7 +1398,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             Span::styled(" rev  ", label_style),
             Span::styled("/", key_style),
             Span::styled(" filter  ", label_style),
-            Span::styled("↑↓", key_style),
+            Span::styled("↑↓/PgUpDn", key_style),
             Span::styled(" sel  ", label_style),
             Span::styled("Enter", key_style),
             Span::styled(" procs  ", label_style),
@@ -1400,6 +1531,10 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
         Line::from(vec![
             Span::styled("g / ↑↓ / ⏎   ", key_style),
             Span::styled("Containers: group / select / procs", desc_style),
+        ]),
+        Line::from(vec![
+            Span::styled("PgUp / PgDn  ", key_style),
+            Span::styled("Containers: page up / down (10 rows)", desc_style),
         ]),
         Line::from(vec![
             Span::styled("t            ", key_style),

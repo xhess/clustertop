@@ -252,6 +252,9 @@ pub struct RawTick {
     pub net: Vec<NetIfaceRaw>,
     /// Block device counters from `/proc/diskstats`.
     pub disks: Vec<DiskRaw>,
+    /// Kernel release string from `/proc/sys/kernel/osrelease`, if readable.
+    #[serde(default)]
+    pub kernel: Option<String>,
 }
 
 /// Computed per-core CPU utilization percentage.
@@ -351,6 +354,9 @@ pub struct NodeSample {
     pub net: Vec<NetIfaceSample>,
     /// Computed per-device disk rates.
     pub disks: Vec<DiskSample>,
+    /// Kernel release string from `/proc/sys/kernel/osrelease`, if available.
+    #[serde(default)]
+    pub kernel: Option<String>,
 }
 
 /// Computed resource usage and metadata for a single OS process on a node.
@@ -586,6 +592,7 @@ mod tests {
                 writes_per_sec: 4.0,
                 util_pct: 1.5,
             }],
+            kernel: Some("6.12.0-amd64".to_owned()),
         };
         let json = serde_json::to_string(&sample).expect("serialize NodeSample");
         let back: NodeSample = serde_json::from_str(&json).expect("deserialize NodeSample");
