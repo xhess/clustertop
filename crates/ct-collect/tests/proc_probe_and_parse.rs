@@ -261,3 +261,83 @@ G 420\t/lxc.payload.app-01/system.slice/worker.service
         ))
     );
 }
+
+#[test]
+fn diff_handles_comm_with_spaces_parens_and_fractional_dt() {
+    let a = "\
+CTPROCPROBE 1
+@T 100.00 100 4096
+U 1000 alice
+P 1000\t77 (my (odd) job) R 1 77 77 0 -1 4194304 0 0 0 0 100 20 0 0 20 0 1 0 500 8388608 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0
+@C
+@E
+";
+    let b = a
+        .replace("@T 100.00", "@T 100.50")
+        .replace(" 100 20 0 0 20", " 130 30 0 0 20");
+    let t1 = parse_proc_tick(a).unwrap();
+    let t2 = parse_proc_tick(&b).unwrap();
+    let p = &diff_processes(&t1, &t2)[0];
+    assert_eq!(p.command, "[my (odd) job]");
+    // +40 ticks over 0.5s * 100 Hz = 80%
+    assert!((p.cpu_pct - 80.0).abs() < 1e-6, "got {}", p.cpu_pct);
+}
+
+#[test]
+fn proc_probe_yields_cpu_delta_quickly_even_with_long_interval() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut busy = Command::new("sh")
+        .args(["-c", "while :; do :; done"])
+        .spawn()
+        .expect("spawn busy loop");
+    let busy_pid = busy.id();
+
+    let mut child = Command::new("sh")
+        .arg("-s")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn sh");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(b"CT_INTERVAL=30\n")
+            .and_then(|()| stdin.write_all(PROC_PROBE_SCRIPT.as_bytes()))
+            .expect("write script");
+    }
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let started = Instant::now();
+    let mut header = String::new();
+    reader.read_line(&mut header).expect("header");
+
+    let mut ticks = Vec::new();
+    let mut buf = String::new();
+    let mut line = String::new();
+    while ticks.len() < 2 {
+        line.clear();
+        assert!(reader.read_line(&mut line).expect("read") > 0, "EOF");
+        buf.push_str(&line);
+        if line.trim_end() == "@E" {
+            ticks.push(parse_proc_tick(&buf).expect("parse tick"));
+            buf.clear();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = busy.kill();
+    let _ = busy.wait();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "second tick must not wait for the full interval"
+    );
+    let samples = diff_processes(&ticks[0], &ticks[1]);
+    let p = samples
+        .iter()
+        .find(|p| p.pid == busy_pid)
+        .expect("busy process present");
+    assert!(p.cpu_pct > 20.0, "busy loop cpu_pct = {}", p.cpu_pct);
+}

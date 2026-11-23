@@ -16,6 +16,12 @@
         ct_val=$(getconf CLK_TCK 2>/dev/null) && [ -n "$ct_val" ] && ct_hz="$ct_val"
         ct_val=$(getconf PAGESIZE 2>/dev/null) && [ -n "$ct_val" ] && ct_pg="$ct_val"
     fi
+    # Short first gap so the consumer gets a CPU delta quickly after the scan starts.
+    ct_gap="$CT_INTERVAL"
+    case "$CT_INTERVAL" in
+        0* | 1 | 1.*) ;;
+        *) ct_gap=1 ;;
+    esac
     printf 'CTPROCPROBE 1\n'
     while :; do
         printf '%s\n' /proc/[0-9]* | LC_ALL=C awk -v hz="$ct_hz" -v pg="$ct_pg" '
@@ -74,6 +80,7 @@
         printf '@C\n'
         head -c 256 /dev/null /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' '
         printf '\n@E\n'
-        sleep "$CT_INTERVAL" || exit 0
+        sleep "$ct_gap" || exit 0
+        ct_gap="$CT_INTERVAL"
     done
 }
