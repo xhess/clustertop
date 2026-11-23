@@ -56,6 +56,23 @@ struct Cli {
     /// Color theme name (built-in or custom from config).
     #[arg(long, value_name = "NAME")]
     theme: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Read-only agent for Tier 1/2 (run on the monitored node).
+    Agent(AgentArgs),
+}
+
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+struct AgentArgs {
+    /// Tier 1: serve one client on stdin/stdout (use over `ssh -T`).
+    #[arg(long)]
+    stdio: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -128,9 +145,32 @@ fn parse_positive_interval(raw: &str) -> Result<f64, String> {
     Ok(val)
 }
 
+async fn run_agent(args: &AgentArgs) -> ExitCode {
+    let result = if args.stdio {
+        tokio::task::spawn_blocking(ct_agent::run_stdio).await
+    } else {
+        return ExitCode::from(2);
+    };
+    match result {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(err)) => {
+            eprintln!("clustertop agent: {err}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("clustertop agent: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    if let Some(Command::Agent(args)) = cli.command {
+        return run_agent(&args).await;
+    }
 
     let cfg = match load_config(cli.config.as_deref()) {
         Ok(cfg) => cfg,

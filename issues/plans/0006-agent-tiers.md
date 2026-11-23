@@ -24,8 +24,8 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 
 ## Steps
 - [x] `ct-proto`: frames, `Msg`, handshake, round-trip tests, `PROTOCOL_VERSION = 1`.
-- [ ] Local collector in `ct-agent` using `ct-collect` parsers.
-- [ ] `agent --stdio`.
+- [x] Local collector in `ct-agent` using `ct-collect` parsers.
+- [x] `agent --stdio`.
 - [ ] Client side: tier detection prelude + `CTAGENT` / `CTNEEDPROBE` dispatch.
 - [ ] `agent --serve` with socket activation, multi-client.
 - [ ] `agent --connect` / `--auto` bridge.

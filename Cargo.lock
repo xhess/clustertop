@@ -136,6 +136,7 @@ name = "clustertop"
 version = "2026.11.9"
 dependencies = [
  "clap",
+ "ct-agent",
  "ct-collect",
  "ct-proto",
  "ct-tui",
@@ -214,6 +215,10 @@ dependencies = [
 [[package]]
 name = "ct-agent"
 version = "2026.11.9"
+dependencies = [
+ "ct-collect",
+ "ct-proto",
+]
 
 [[package]]
 name = "ct-collect"

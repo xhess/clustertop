@@ -6,6 +6,11 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 authors.workspace = true
+description = "Read-only local collector and wire-protocol server for clustertop agent tiers"
+
+[dependencies]
+ct-collect.workspace = true
+ct-proto.workspace = true
 
 [lints]
 workspace = true
