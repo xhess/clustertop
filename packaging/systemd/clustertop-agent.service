@@ -1,0 +1,55 @@
+# Tier 2 daemon: `clustertop agent --serve`, started on demand by clustertop-agent.socket.
+# Read-only by construction (closed wire protocol, no write/kill/exec request), no network
+# listener, exits after 60 s without clients.
+[Unit]
+Description=clustertop agent (read-only node metrics)
+Requires=clustertop-agent.socket
+After=clustertop-agent.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/clustertop agent --serve
+User=clustertop
+Group=clustertop
+
+# Only what is needed to read /proc/<pid>/{io,cmdline,...} of other users.
+AmbientCapabilities=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+
+# Filesystem: nothing writable, no home directories.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+
+# Network: AF_UNIX only. PrivateNetwork=yes is deliberately NOT used: /proc/net/dev is
+# per network namespace, so a private namespace would report only "lo" instead of the
+# host's interfaces. Without AF_INET/AF_INET6 sockets (and with all IP traffic denied)
+# the daemon cannot open a network port or connect anywhere.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# The daemon must see the PIDs of all users.
+ProtectProc=default
+ProcSubset=all
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+# One thread per client (32) plus the acceptor, with headroom.
+MemoryMax=64M
+TasksMax=48

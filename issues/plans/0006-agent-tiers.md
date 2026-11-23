@@ -29,8 +29,9 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 - [x] Client side: tier detection prelude + `CTAGENT` / `CTNEEDPROBE` dispatch.
 - [x] `agent --serve` with socket activation, multi-client.
 - [x] `agent --connect` / `--auto` bridge.
-- [ ] systemd units + sysusers in `packaging/systemd/`, documented in README.
-- [ ] Tier badge in UI.
+- [x] systemd units + sysusers in `packaging/systemd/`, documented in README.
+- [ ] Tier badge in UI. `UP (TierN)` already shows the active tier; still open: the "agent too old/new" badge on fallback (`connect_node` returns the `FallbackReason`, nothing surfaces it in the UI yet).
+- [ ] Scans over the agent: `Subscribe.scans` and `Msg::Processes`/`Msg::Cgroups` exist in the protocol, but `Welcome.caps` announces `processes=false, cgroups=false` and the client keeps the separate Tier 0 scan sessions. Needs the agent-side process/cgroup collectors and sharing one agent connection between the sample and scan managers.
 
 ## Testing
 Protocol round-trip and version-skew tests. Agent tests against the local `/proc`. A systemd unit test in a throwaway VM/container (manual checklist): non-member denied, member allowed, `systemd-analyze security clustertop-agent.service` score recorded.
@@ -38,3 +39,19 @@ Protocol round-trip and version-skew tests. Agent tests against the local `/proc
 ## Risks / open points
 - `CAP_SYS_PTRACE` is powerful. Consider dropping it if `CAP_DAC_READ_SEARCH` plus `ProtectProc=default` suffices for `/proc/<pid>/io` (needs PTRACE_MODE_READ, so probably not). Verify and record in the plan.
 - `ProtectSystem=strict` with `ProtectProc`: make sure `/proc/<pid>` of other users stays visible.
+
+## Implementation notes (2026-11-23)
+Deviations from the design above, all recorded here because the ADRs do not cover them:
+- **`PrivateNetwork=` is not set** in `clustertop-agent.service`. `/proc/net/dev` is per network namespace, so a private namespace would make Tier 2 report only `lo`. The same guarantee ("no network port, no outgoing connections") comes from `RestrictAddressFamilies=AF_UNIX` + `IPAddressDeny=any`. Needs maintainer confirmation (ADR 0007 lists `PrivateNetwork`).
+- **`TasksMax=48`** instead of 16: the daemon uses one thread per client, up to 32 clients, plus the acceptor.
+- **Socket activation uses the `listenfd` crate.** `unsafe_code = forbid` rules out adopting fd 3 ourselves; `listenfd` parses `LISTEN_PID`/`LISTEN_FDS` and does not link libsystemd.
+- `agent --serve --socket PATH` binds its own socket (temp name, chmod 0660, atomic rename) for use without systemd and in tests; `--connect`/`--auto` take `--socket PATH` too (default `/run/clustertop/agent.sock`).
+- `agent --stdio` prints no marker line (pure frames); only `agent --auto` prints `CTAGENT <tier> <proto>`. A forced tier that is unavailable exits non-zero before printing, so the session goes Down instead of silently using another tier. A missing binary always falls back to Tier 0, also when a tier is forced.
+- `SessionConfig::new` keeps Tier 0 (existing tests and fakes); the CLI/TUI pass the configured tier (`Auto` by default).
+- `systemd-analyze security --offline=yes packaging/systemd/clustertop-agent.service`: exposure 1.5 OK. `systemd-analyze verify` only complains that `/usr/bin/clustertop` is not installed on the build host.
+- `systemd-socket-activate -l <path> clustertop agent --serve` was used locally to confirm the `LISTEN_FDS` path (Welcome with `privileged=true`).
+
+## Manual remote checklist (not done)
+- Real ssh node with `clustertop` installed: `UP (Tier1)`; node without it: `UP (Tier0)`; node with a fish login shell.
+- Throwaway VM/container with systemd: install units + sysusers, `systemctl enable --now clustertop-agent.socket`; non-member of `clustertop` is denied and falls back to Tier 1; member gets `UP (Tier2)`; check no `SIGSYS` under `SystemCallFilter` (journal), `/proc/net/dev` shows real NICs, and `/proc/<pid>/io` of other users is readable (decides whether `CAP_SYS_PTRACE` can be dropped, see Risks).
+- Record the on-host `systemd-analyze security clustertop-agent.service` score.

@@ -20,10 +20,24 @@ Combined CPU/memory/disk/network graphs, a merged process table and a per-contai
 | Tier | Remote needs | Mechanism |
 |---|---|---|
 | 0 | `sh` + `/proc` | embedded probe script streamed via `ssh -T` |
-| 1 | `clustertop` in `$PATH` | `ssh node clustertop agent --stdio` |
+| 1 | `clustertop` in `$PATH` | `ssh node` runs `clustertop agent --auto` (`agent --stdio` serves the same protocol directly) |
 | 2 | `clustertop` + systemd units | read-only daemon (user `clustertop`) on a unix socket for group `clustertop` (ADR 0007), bridged by `clustertop agent --connect` |
 
-The TUI auto-detects the best tier per node. Root SSH users get full visibility already with Tier 1.
+The TUI auto-detects the best tier per node in one ssh round trip (`CTAGENT <tier> <proto>` or `CTNEEDPROBE`, falling back to Tier 0 on a missing, refusing or incompatible agent). Root SSH users get full visibility already with Tier 1.
+
+### Tier 2 setup (optional, per node)
+
+Units live in [`packaging/systemd/`](packaging/systemd). Install `clustertop` as `/usr/bin/clustertop`, then:
+
+```sh
+install -m 644 packaging/systemd/sysusers.d/clustertop.conf /usr/lib/sysusers.d/
+install -m 644 packaging/systemd/clustertop-agent.socket packaging/systemd/clustertop-agent.service /etc/systemd/system/
+systemd-sysusers
+systemctl enable --now clustertop-agent.socket
+usermod -aG clustertop <ssh-user>      # group membership = may read all process metadata (ADR 0007)
+```
+
+The daemon runs as user `clustertop` with only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`, serves a closed read-only protocol on `/run/clustertop/agent.sock` (mode 0660, group `clustertop`), has no network listener and exits after 60 s without clients.
 
 The binary is installed as `clustertop`; `ct` is an optional symlink (ADR 0008).
 
