@@ -5,6 +5,7 @@ pub mod config_ui;
 pub mod cpu_chart;
 pub mod net_chart;
 pub mod theme;
+pub mod ui_kit;
 pub mod view;
 
 pub use app::{

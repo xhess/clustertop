@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use ct_proto::{
-    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, DiskSample, DownReason, MemSample,
-    NodeId, NodeSample, NodeState, ProcessSample, Tier,
+    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, DiskSample, MemSample, NodeId,
+    NodeSample, NodeState, ProcessSample,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -19,6 +19,7 @@ use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditN
 use crate::cpu_chart::{CpuChartWidget, CpuSeries};
 use crate::net_chart::{aggregate_net_stats, NetChartWidget};
 use crate::theme::{Theme, ThemeColor};
+use crate::ui_kit::{self as ui, Skin};
 
 #[inline]
 fn tc(color: ThemeColor, truecolor: bool) -> Color {
@@ -135,7 +136,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         ));
     }
 
-    let line = Line::from(spans);
+    let line = ui::clip_line(Line::from(spans), usize::from(area.width));
     let left_width = line.width();
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(tc(theme.bg, truecolor))),
@@ -190,7 +191,7 @@ fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState) {
         if is_active {
             spans.push(Span::styled(format!("[{node_id}]"), active_style));
         } else {
-            spans.push(Span::styled("■ ", Style::default().fg(node_color)));
+            spans.push(ui::marker(node_color));
             spans.push(Span::styled(
                 node_id.as_str(),
                 inactive_style.add_modifier(Modifier::BOLD),
@@ -225,11 +226,11 @@ fn append_node_status_spans(
     theme: &Theme,
     truecolor: bool,
 ) {
-    let (status_text, status_color) = format_node_state(&view.state, theme, truecolor);
+    let skin = Skin::new(theme, truecolor);
     spans.push(Span::styled(
-        status_text,
+        ui::state_label(&view.state),
         Style::default()
-            .fg(status_color)
+            .fg(ui::state_color(&skin, &view.state))
             .add_modifier(Modifier::BOLD),
     ));
 
@@ -239,7 +240,7 @@ fn append_node_status_spans(
             Style::default().fg(tc(theme.border, truecolor)),
         ));
         spans.push(Span::styled(
-            format!("up {}", format_uptime(sample.uptime_secs)),
+            format!("up {}", ui::uptime(sample.uptime_secs)),
             Style::default().fg(tc(theme.fg, truecolor)),
         ));
         if let Some(load) = &sample.loadavg {
@@ -353,23 +354,11 @@ fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
-fn format_node_short_status(
-    state: &NodeState,
-    theme: &Theme,
-    truecolor: bool,
-) -> (&'static str, Color) {
-    match state {
-        NodeState::Up { .. } => ("UP   ", tc(theme.status_up, truecolor)),
-        NodeState::Down { .. } => ("DOWN ", tc(theme.status_down, truecolor)),
-        NodeState::Stale => ("STALE", tc(theme.status_stale, truecolor)),
-        NodeState::Connecting => ("INIT ", tc(theme.muted, truecolor)),
-    }
-}
-
 fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let block = theme.block_for("Nodes", truecolor);
+    let skin = Skin::new(theme, truecolor);
+    let block = ui::panel(&skin, "Nodes");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -384,35 +373,42 @@ fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .max()
         .unwrap_or(6)
         .clamp(6, 16);
+    let max_state_w = state
+        .node_order
+        .iter()
+        .filter_map(|id| state.nodes.get(id))
+        .map(|v| ui::state_label(&v.state).chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(5, 24);
 
     let max_rows = usize::from(inner.height);
     let mut lines = Vec::with_capacity(max_rows);
-    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
-    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let fg_style = skin.fg();
+    let muted_style = skin.muted();
 
     for (idx, node_id) in state.node_order.iter().enumerate().take(max_rows) {
         let Some(view) = state.nodes.get(node_id) else {
             continue;
         };
         let node_color = state.node_color(node_id, idx);
-        let (status_str, status_color) = format_node_short_status(&view.state, theme, truecolor);
 
         let mut spans = vec![
-            Span::styled("■ ", Style::default().fg(node_color)),
+            ui::marker(node_color),
             Span::styled(
-                format!("{} ", truncate_pad(node_id.as_str(), max_name_w)),
-                fg_style.add_modifier(Modifier::BOLD),
+                format!("{} ", ui::fit(node_id.as_str(), max_name_w)),
+                skin.bold(),
             ),
             Span::styled(
-                format!("{status_str} "),
+                format!("{} ", ui::fit(&ui::state_label(&view.state), max_state_w)),
                 Style::default()
-                    .fg(status_color)
+                    .fg(ui::state_color(&skin, &view.state))
                     .add_modifier(Modifier::BOLD),
             ),
         ];
 
         if let Some(sample) = &view.latest {
-            let up_str = format!("up {:<11}", format_uptime(sample.uptime_secs));
+            let up_str = format!("up {:<11}", ui::uptime(sample.uptime_secs));
             spans.push(Span::styled(up_str, fg_style));
 
             if let Some(load) = &sample.loadavg {
@@ -434,7 +430,7 @@ fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         lines.push(Line::from(spans));
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
 fn render_body_with_processes(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -496,7 +492,7 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         "CPU".to_owned()
     };
-    let block = theme.block_for(&title, truecolor);
+    let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -532,14 +528,6 @@ fn node_core_count(view: &NodeView) -> usize {
         .rev()
         .find_map(|s| s.cpu.as_ref())
         .map_or(0, |c| c.cores.len().max(1))
-}
-
-fn clamp_pct(pct: f64) -> f64 {
-    if pct.is_nan() {
-        0.0
-    } else {
-        pct.clamp(0.0, 100.0)
-    }
 }
 
 struct LegendEntry<'a> {
@@ -578,7 +566,7 @@ fn build_cpu_legend<'a>(
             .latest
             .as_ref()
             .and_then(|s| s.cpu.as_ref())
-            .map(|c| clamp_pct(c.total_pct));
+            .map(|c| ui::clamp_pct(c.total_pct));
         total_cores += cores;
         let metrics = pct.map(|p| {
             #[allow(clippy::cast_precision_loss)]
@@ -613,7 +601,7 @@ fn build_cpu_legend<'a>(
         if i > 0 {
             spans.push(Span::raw("  "));
         }
-        spans.push(Span::styled("■ ", Style::default().fg(entry.color)));
+        spans.push(ui::marker(entry.color));
         spans.push(Span::styled(
             entry.node_id.as_str(),
             Style::default()
@@ -631,13 +619,13 @@ fn build_cpu_legend<'a>(
                 #[allow(clippy::cast_precision_loss)]
                 let used = (pct / 100.0) * (cores as f64);
                 spans.push(Span::styled(
-                    format!(" {used:.1}c ({pct:.0}%)"),
+                    format!(" {used:.1}c ({})", ui::pct(pct)),
                     Style::default().fg(tc(theme.muted, truecolor)),
                 ));
             }
             (CpuViewMode::NormalizedPerNode, Some((pct, _))) => {
                 spans.push(Span::styled(
-                    format!(" {pct:.1}%"),
+                    format!(" {}", ui::pct(pct)),
                     Style::default().fg(tc(theme.muted, truecolor)),
                 ));
             }
@@ -662,24 +650,24 @@ fn build_single_cpu_summary<'a>(
     Line::from(vec![
         Span::styled("total ", Style::default().fg(tc(theme.muted, truecolor))),
         Span::styled(
-            format!("{:5.1}%", cpu.total_pct),
+            ui::pct_w(cpu.total_pct, 6),
             Style::default()
                 .fg(theme.gradient_color(cpu.total_pct, truecolor))
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("  user ", Style::default().fg(tc(theme.muted, truecolor))),
         Span::styled(
-            format!("{:5.1}%", cpu.user_pct),
+            ui::pct_w(cpu.user_pct, 6),
             Style::default().fg(tc(theme.fg, truecolor)),
         ),
         Span::styled("  sys ", Style::default().fg(tc(theme.muted, truecolor))),
         Span::styled(
-            format!("{:5.1}%", cpu.system_pct),
+            ui::pct_w(cpu.system_pct, 6),
             Style::default().fg(tc(theme.fg, truecolor)),
         ),
         Span::styled("  iowait ", Style::default().fg(tc(theme.muted, truecolor))),
         Span::styled(
-            format!("{:5.1}%", cpu.iowait_pct),
+            ui::pct_w(cpu.iowait_pct, 6),
             Style::default().fg(tc(theme.fg, truecolor)),
         ),
     ])
@@ -734,6 +722,9 @@ fn render_cpu_chart(
     frame.render_widget(widget, area);
 }
 
+/// Columns of a core cell besides the id and the bar interior: ` [` + `]` + ` 100.0%`.
+const CELL_FIXED_W: usize = 2 + 1 + 1 + 6;
+
 struct CoreGroup<'a> {
     label: Option<(String, Color)>,
     cores: &'a [CoreSample],
@@ -745,7 +736,8 @@ struct CoreGroup<'a> {
 fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let block = theme.block_for("Cores", truecolor);
+    let skin = Skin::new(theme, truecolor);
+    let block = ui::panel(&skin, "Cores");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -763,7 +755,7 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             .max()
             .unwrap_or(1)
             .min(12)
-            + 1
+            + 3
     } else {
         0
     };
@@ -771,12 +763,7 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let groups: Vec<CoreGroup<'_>> = visible
         .iter()
         .map(|(idx, id, view)| CoreGroup {
-            label: multi.then(|| {
-                (
-                    id.as_str().chars().take(label_w - 1).collect(),
-                    state.node_color(id, *idx),
-                )
-            }),
+            label: multi.then(|| (id.as_str().to_owned(), state.node_color(id, *idx))),
             cores: view
                 .latest
                 .as_ref()
@@ -802,8 +789,8 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .max(2);
     let sep = 2usize;
     let grid_w = width.saturating_sub(label_w).max(1);
-    // Cell: `{id} [` + bar + `] {pct}%` (same bar as the IO panel).
-    let cell_w = |bar_w: usize| id_w + 8 + bar_w;
+    // Cell: `{id} [` + bar + `] {pct}` (the one shared bar, see `ui_kit`).
+    let cell_w = |bar_w: usize| id_w + CELL_FIXED_W + bar_w;
     let cols_for = |bar_w: usize| ((grid_w + sep) / (cell_w(bar_w) + sep)).max(1);
     let rows_for = |bar_w: usize| -> usize {
         let cols = cols_for(bar_w);
@@ -832,46 +819,43 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .unwrap_or(1)
         .max(1);
     let fill = (grid_w + sep) / max_cols_used.max(1);
-    if fill > sep + id_w + 8 {
-        bar_w = (fill - sep - id_w - 8).clamp(bar_w, 24);
+    if fill > sep + id_w + CELL_FIXED_W {
+        bar_w = (fill - sep - id_w - CELL_FIXED_W).clamp(bar_w, ui::BAR_MAX);
     }
 
-    let empty_color = tc(theme.border, truecolor);
-    let bracket_color = tc(theme.muted, truecolor);
     // (line, number of cores on that line)
     let mut rows: Vec<(Line<'_>, usize)> = Vec::new();
     for g in &groups {
-        let prefix = |first: bool| -> Span<'static> {
+        let prefix = |first: bool| -> Vec<Span<'static>> {
             match (&g.label, first) {
-                (Some((text, color)), true) => Span::styled(
-                    format!("{text:<w$} ", w = label_w - 1),
-                    Style::default().fg(*color).add_modifier(Modifier::BOLD),
-                ),
-                _ => Span::raw(" ".repeat(label_w)),
+                (Some((text, color)), true) => vec![
+                    ui::marker(*color),
+                    Span::styled(
+                        format!("{} ", ui::fit(text, label_w - 3)),
+                        Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                    ),
+                ],
+                _ => vec![Span::raw(" ".repeat(label_w))],
             }
         };
         if g.cores.is_empty() {
-            rows.push((Line::from(vec![prefix(true), Span::styled("--", muted)]), 0));
+            let mut spans = prefix(true);
+            spans.push(Span::styled("--", muted));
+            rows.push((Line::from(spans), 0));
             continue;
         }
         for (ci, chunk) in g.cores.chunks(cols).enumerate() {
-            let mut spans = vec![prefix(ci == 0)];
+            let mut spans = prefix(ci == 0);
             for (i, core) in chunk.iter().enumerate() {
                 if i > 0 {
                     spans.push(Span::raw(" ".repeat(sep)));
                 }
-                let pct = clamp_pct(core.total_pct);
-                let color = theme.gradient_color(pct, truecolor);
-                spans.push(Span::styled(format!("{:>id_w$}", core.id), muted));
-                spans.extend(inline_bar_spans(
-                    pct / 100.0,
-                    bar_w,
-                    color,
-                    empty_color,
-                    bracket_color,
-                ));
+                let pct = ui::clamp_pct(core.total_pct);
+                let color = skin.gradient(pct);
+                spans.push(Span::styled(format!("{:>id_w$} ", core.id), muted));
+                spans.extend(ui::bar(&skin, pct, bar_w));
                 spans.push(Span::styled(
-                    format!(" {pct:>3.0}%"),
+                    format!(" {}", ui::pct_w(pct, 6)),
                     Style::default().fg(color),
                 ));
             }
@@ -888,13 +872,14 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         lines.extend(rows.into_iter().map(|(l, _)| l));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
 fn render_memory_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let block = theme.block_for("Memory", truecolor);
+    let skin = Skin::new(theme, truecolor);
+    let block = ui::panel(&skin, "Memory");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -905,10 +890,7 @@ fn render_memory_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let visible = visible_nodes(state);
     if visible.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                "no memory data",
-                Style::default().fg(tc(theme.muted, truecolor)),
-            )),
+            Paragraph::new(Span::styled("no memory data", skin.muted())),
             inner,
         );
         return;
@@ -918,79 +900,91 @@ fn render_memory_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         let (_, _, view) = visible[0];
         let Some(mem) = view.latest.as_ref().and_then(|s| s.mem.as_ref()) else {
             frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "no memory data",
-                    Style::default().fg(tc(theme.muted, truecolor)),
-                )),
+                Paragraph::new(Span::styled("no memory data", skin.muted())),
                 inner,
             );
             return;
         };
-        render_single_node_memory(frame, inner, mem, theme, truecolor);
+        render_single_node_memory(frame, inner, mem, &skin);
         return;
     }
 
     render_multi_node_memory(frame, inner, &visible, state);
 }
 
-fn render_single_node_memory(
-    frame: &mut Frame,
-    inner: Rect,
-    mem: &MemSample,
-    theme: &Theme,
-    truecolor: bool,
-) {
+/// One memory row: `{label}[bar] {pct}  {sizes}`. The bar is dropped (and then the optional
+/// `extra` text) when the row is too narrow.
+fn memory_row(
+    skin: &Skin<'_>,
+    mut label: Vec<Span<'static>>,
+    label_w: usize,
+    used: u64,
+    total: u64,
+    extra: Option<&str>,
+    width: usize,
+) -> Line<'static> {
+    let (_, pct_value) = ui::ratio(used, total);
+    let pct_s = ui::pct_w(pct_value, 6);
+    let sizes = format!("{} / {}", ui::bytes(used), ui::bytes(total));
+    let mut bar_w = None;
+    let mut tail = sizes.clone();
+    for candidate in extra
+        .iter()
+        .map(|e| format!("{sizes}{e}"))
+        .chain(std::iter::once(sizes.clone()))
+    {
+        // `{label}[bar] {pct}  {tail}`
+        let avail = width.saturating_sub(label_w + 1 + pct_s.len() + 2 + candidate.chars().count());
+        bar_w = ui::bar_width(avail);
+        tail = candidate;
+        if bar_w.is_some() {
+            break;
+        }
+    }
+    if let Some(bw) = bar_w {
+        label.extend(ui::bar(skin, pct_value, bw));
+        label.push(Span::raw(" "));
+    }
+    label.push(Span::styled(
+        pct_s,
+        Style::default().fg(skin.gradient(pct_value)),
+    ));
+    label.push(Span::styled(format!("  {tail}"), skin.fg()));
+    Line::from(label)
+}
+
+fn render_single_node_memory(frame: &mut Frame, inner: Rect, mem: &MemSample, skin: &Skin<'_>) {
     let max_rows = usize::from(inner.height);
-    let bar_w = usize::from(inner.width);
+    let w = usize::from(inner.width);
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(max_rows);
 
-    let (ram_ratio, ram_pct) = mem_ratio(mem.used_bytes, mem.total_bytes);
-    lines.push(Line::from(Span::styled(
-        format!(
-            "RAM  {} / {} ({ram_pct:.1}%)",
-            format_bytes(mem.used_bytes),
-            format_bytes(mem.total_bytes),
-        ),
-        Style::default().fg(tc(theme.fg, truecolor)),
-    )));
-
-    if lines.len() < max_rows {
-        lines.push(dense_bar_line(
-            ram_ratio,
-            bar_w,
-            tc(theme.mem_bar, truecolor),
-            tc(theme.border, truecolor),
-        ));
-    }
+    lines.push(memory_row(
+        skin,
+        vec![Span::styled("RAM  ", skin.bold())],
+        5,
+        mem.used_bytes,
+        mem.total_bytes,
+        None,
+        w,
+    ));
 
     if lines.len() < max_rows {
         if mem.swap_total_bytes == 0 {
-            lines.push(Line::from(Span::styled(
-                "Swap none",
-                Style::default().fg(tc(theme.muted, truecolor)),
-            )));
+            lines.push(Line::from(Span::styled("Swap none", skin.muted())));
         } else {
-            let (swap_ratio, swap_pct) = mem_ratio(mem.swap_used_bytes, mem.swap_total_bytes);
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "Swap {} / {} ({swap_pct:.1}%)",
-                    format_bytes(mem.swap_used_bytes),
-                    format_bytes(mem.swap_total_bytes),
-                ),
-                Style::default().fg(tc(theme.fg, truecolor)),
-            )));
-            if lines.len() < max_rows {
-                lines.push(dense_bar_line(
-                    swap_ratio,
-                    bar_w,
-                    tc(theme.swap_bar, truecolor),
-                    tc(theme.border, truecolor),
-                ));
-            }
+            lines.push(memory_row(
+                skin,
+                vec![Span::styled("Swap ", skin.bold())],
+                5,
+                mem.swap_used_bytes,
+                mem.swap_total_bytes,
+                None,
+                w,
+            ));
         }
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
 fn render_multi_node_memory(
@@ -999,118 +993,56 @@ fn render_multi_node_memory(
     visible: &[(usize, &NodeId, &NodeView)],
     state: &TuiState,
 ) {
-    let theme = &state.theme;
-    let truecolor = state.truecolor;
+    let skin = Skin::new(&state.theme, state.truecolor);
     let max_rows = usize::from(inner.height);
     let w = usize::from(inner.width);
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(max_rows);
-    let show_bars = max_rows >= visible.len() * 2;
+    let name_w = visible
+        .iter()
+        .map(|(_, id, _)| id.as_str().chars().count())
+        .max()
+        .unwrap_or(1)
+        .min(12);
 
     for &(idx, node_id, view) in visible {
         if lines.len() >= max_rows {
             break;
         }
         let node_color = state.node_color(node_id, idx);
-        let Some(mem) = view.latest.as_ref().and_then(|s| s.mem.as_ref()) else {
-            lines.push(Line::from(vec![
-                Span::styled("■ ", Style::default().fg(node_color)),
-                Span::styled(
-                    node_id.as_str(),
-                    Style::default()
-                        .fg(tc(theme.fg, truecolor))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" --", Style::default().fg(tc(theme.muted, truecolor))),
-            ]));
-            continue;
-        };
-
-        let (ram_ratio, ram_pct) = mem_ratio(mem.used_bytes, mem.total_bytes);
-        let mut row = vec![
-            Span::styled("■ ", Style::default().fg(node_color)),
+        let label = vec![
+            ui::marker(node_color),
             Span::styled(
-                node_id.as_str(),
-                Style::default()
-                    .fg(tc(theme.fg, truecolor))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    " {} / {} ({ram_pct:.1}%)",
-                    format_bytes(mem.used_bytes),
-                    format_bytes(mem.total_bytes)
-                ),
-                Style::default().fg(tc(theme.fg, truecolor)),
+                format!("{} ", ui::fit(node_id.as_str(), name_w)),
+                skin.bold(),
             ),
         ];
-        if mem.swap_total_bytes > 0 {
-            row.push(Span::styled(
-                format!(" swp {}", format_bytes(mem.swap_used_bytes)),
-                Style::default().fg(tc(theme.muted, truecolor)),
-            ));
-        }
-        lines.push(Line::from(row));
-
-        if show_bars && lines.len() < max_rows {
-            lines.push(dense_bar_line(
-                ram_ratio,
-                w,
-                tc(theme.mem_bar, truecolor),
-                tc(theme.border, truecolor),
-            ));
-        }
+        let Some(mem) = view.latest.as_ref().and_then(|s| s.mem.as_ref()) else {
+            let mut spans = label;
+            spans.push(Span::styled("--", skin.muted()));
+            lines.push(Line::from(spans));
+            continue;
+        };
+        let extra =
+            (mem.swap_total_bytes > 0).then(|| format!("  swp {}", ui::bytes(mem.swap_used_bytes)));
+        lines.push(memory_row(
+            &skin,
+            label,
+            2 + name_w + 1,
+            mem.used_bytes,
+            mem.total_bytes,
+            extra.as_deref(),
+            w,
+        ));
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn bar_counts(ratio: f64, width: usize) -> (usize, usize) {
-    let clamped = ratio.clamp(0.0, 1.0);
-    let filled = ((clamped * (width as f64)).round() as usize).min(width);
-    (filled, width - filled)
-}
-
-fn dense_bar_line(
-    ratio: f64,
-    width: usize,
-    fill_color: Color,
-    empty_color: Color,
-) -> Line<'static> {
-    if width == 0 {
-        return Line::default();
-    }
-    let (filled, empty) = bar_counts(ratio, width);
-    Line::from(vec![
-        Span::styled("■".repeat(filled), Style::default().fg(fill_color)),
-        Span::styled("□".repeat(empty), Style::default().fg(empty_color)),
-    ])
-}
-
-fn inline_bar_spans(
-    ratio: f64,
-    width: usize,
-    fill_color: Color,
-    empty_color: Color,
-    bracket_color: Color,
-) -> Vec<Span<'static>> {
-    let (filled, empty) = bar_counts(ratio, width);
-    vec![
-        Span::styled(" [", Style::default().fg(bracket_color)),
-        Span::styled("■".repeat(filled), Style::default().fg(fill_color)),
-        Span::styled("□".repeat(empty), Style::default().fg(empty_color)),
-        Span::styled("]", Style::default().fg(bracket_color)),
-    ]
+    ui::render_lines(frame, inner, lines);
 }
 
 fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let block = theme.block_for("Net", truecolor);
+    let skin = Skin::new(theme, truecolor);
+    let block = ui::panel(&skin, "Net");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1123,10 +1055,7 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         visible.iter().map(|(_, _, v)| &v.history).collect();
     if histories.is_empty() || histories.iter().all(|h| h.is_empty()) {
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                "no net data",
-                Style::default().fg(tc(theme.muted, truecolor)),
-            )),
+            Paragraph::new(Span::styled("no net data", skin.muted())),
             inner,
         );
         return;
@@ -1138,24 +1067,15 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let summary = Line::from(vec![
         Span::styled("▲", Style::default().fg(tx_color)),
-        Span::styled(
-            format!(" {}/s ", format_bytes_rate(agg.cur_tx)),
-            Style::default().fg(tc(theme.fg, truecolor)),
-        ),
+        Span::styled(format!(" {} ", ui::rate(agg.cur_tx)), skin.fg()),
         Span::styled("▼", Style::default().fg(rx_color)),
+        Span::styled(format!(" {}", ui::rate(agg.cur_rx)), skin.fg()),
         Span::styled(
-            format!(" {}/s", format_bytes_rate(agg.cur_rx)),
-            Style::default().fg(tc(theme.fg, truecolor)),
-        ),
-        Span::styled(
-            format!(
-                "  pk ▲{} ▼{}",
-                format_bytes_rate(agg.peak_tx),
-                format_bytes_rate(agg.peak_rx)
-            ),
-            Style::default().fg(tc(theme.muted, truecolor)),
+            format!("  pk ▲{} ▼{}", ui::rate(agg.peak_tx), ui::rate(agg.peak_rx)),
+            skin.muted(),
         ),
     ]);
+    let summary = ui::clip_line(summary, usize::from(inner.width));
 
     if inner.height == 1 {
         frame.render_widget(Paragraph::new(summary), inner);
@@ -1223,9 +1143,8 @@ fn select_disks(disks: &[DiskSample]) -> Vec<&DiskSample> {
 }
 
 fn render_disk_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let theme = &state.theme;
-    let truecolor = state.truecolor;
-    let block = theme.block_for("Disk", truecolor);
+    let skin = Skin::new(&state.theme, state.truecolor);
+    let block = ui::panel(&skin, "Disk");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1234,45 +1153,96 @@ fn render_disk_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     let visible = visible_nodes(state);
-    let lines = if visible.len() > 1 {
-        build_multi_node_disk_lines(inner, &visible, state)
-    } else if let Some((_, _, view)) = visible.first() {
-        build_single_node_disk_lines(inner, view, theme, truecolor)
-    } else {
-        Vec::new()
-    };
+    let lines = build_disk_lines(inner, &visible, state);
 
     if lines.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                "no disk data",
-                Style::default().fg(tc(theme.muted, truecolor)),
-            )),
+            Paragraph::new(Span::styled("no disk data", skin.muted())),
             inner,
         );
         return;
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
-fn build_multi_node_disk_lines<'a>(
+/// One disk row: `■ {name}{tag} R:{rate} W:{rate} {pct} [bar]`; shared by the overview (one row
+/// per node, hottest disk) and the node tab (one row per disk).
+#[allow(clippy::too_many_arguments)]
+fn disk_row(
+    skin: &Skin<'_>,
+    marker_color: Color,
+    name: &str,
+    name_w: usize,
+    tag: Option<&str>,
+    read: f64,
+    write: f64,
+    util: f64,
+    width: usize,
+) -> (Line<'static>, bool) {
+    let util_color = skin.gradient(util);
+    let read_s = ui::rate(read);
+    let write_s = ui::rate(write);
+    let tag_s = tag
+        .map(|t| format!(" {}", ui::fit(t, 7)))
+        .unwrap_or_default();
+    let fixed = 2 + name_w + tag_s.chars().count();
+    let mut metrics_s = format!(" R:{read_s:>10} W:{write_s:>10} ");
+    let mut pct_s = ui::pct_w(util, 6);
+    if fixed + metrics_s.len() + pct_s.len() > width {
+        // Narrow panel: drop the column padding so the utilisation still fits.
+        metrics_s = format!(" R:{read_s} W:{write_s} ");
+        pct_s = ui::pct(util);
+    }
+    let used = fixed + metrics_s.len() + pct_s.chars().count();
+    let rem = width.saturating_sub(used);
+
+    let mut spans = vec![
+        ui::marker(marker_color),
+        Span::styled(ui::fit(name, name_w), skin.bold()),
+    ];
+    if !tag_s.is_empty() {
+        spans.push(Span::styled(tag_s, skin.muted()));
+    }
+    spans.push(Span::styled(metrics_s, skin.fg()));
+    spans.push(Span::styled(pct_s, Style::default().fg(util_color)));
+
+    let bar_w = ui::bar_width(rem.saturating_sub(1));
+    if let Some(bw) = bar_w {
+        spans.push(Span::raw(" "));
+        spans.extend(ui::bar(skin, util, bw));
+    }
+    (Line::from(spans), bar_w.is_some())
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_disk_lines(
     inner: Rect,
-    visible: &[(usize, &'a NodeId, &'a NodeView)],
+    visible: &[(usize, &NodeId, &NodeView)],
     state: &TuiState,
-) -> Vec<Line<'a>> {
-    let theme = &state.theme;
-    let truecolor = state.truecolor;
+) -> Vec<Line<'static>> {
+    let skin = Skin::new(&state.theme, state.truecolor);
     let max_rows = usize::from(inner.height);
     let w = usize::from(inner.width);
-    let show_bars = max_rows >= visible.len() * 2;
+    let multi = visible.len() > 1;
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(max_rows);
     let node_w = visible
         .iter()
-        .map(|(_, id, _)| id.as_str().len())
+        .map(|(_, id, _)| id.as_str().chars().count())
         .max()
         .unwrap_or(1)
         .min(12);
-    let mut lines: Vec<Line<'a>> = Vec::with_capacity(max_rows);
+
+    // Overview: one row per node (hottest disk). Node tab: one row per disk.
+    let rows_wanted: usize = if multi {
+        visible.len()
+    } else {
+        visible
+            .first()
+            .and_then(|(_, _, v)| v.latest.as_ref())
+            .map_or(0, |s| select_disks(&s.disks).len())
+    };
+    let show_bars = max_rows >= rows_wanted * 2;
 
     for &(idx, node_id, view) in visible {
         if lines.len() >= max_rows {
@@ -1284,16 +1254,42 @@ fn build_multi_node_disk_lines<'a>(
             .as_ref()
             .map(|s| select_disks(&s.disks))
             .unwrap_or_default();
+
+        if !multi {
+            for disk in disks {
+                if lines.len() >= max_rows {
+                    break;
+                }
+                let util = ui::clamp_pct(disk.util_pct);
+                let (line, inline_bar) = disk_row(
+                    &skin,
+                    node_color,
+                    &disk.name,
+                    8,
+                    None,
+                    disk.read_bytes_per_sec,
+                    disk.write_bytes_per_sec,
+                    util,
+                    w,
+                );
+                lines.push(line);
+                push_bar_line_if_needed(
+                    &mut lines,
+                    &skin,
+                    util,
+                    w,
+                    max_rows,
+                    show_bars && !inline_bar,
+                );
+            }
+            continue;
+        }
+
         if disks.is_empty() {
             lines.push(Line::from(vec![
-                Span::styled("■ ", Style::default().fg(node_color)),
-                Span::styled(
-                    format!("{:<node_w$}", node_id.as_str()),
-                    Style::default()
-                        .fg(tc(theme.fg, truecolor))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" --", Style::default().fg(tc(theme.muted, truecolor))),
+                ui::marker(node_color),
+                Span::styled(ui::fit(node_id.as_str(), node_w), skin.bold()),
+                Span::styled(" --", skin.muted()),
             ]));
             continue;
         }
@@ -1301,7 +1297,7 @@ fn build_multi_node_disk_lines<'a>(
         let mut total_read = 0.0f64;
         let mut total_write = 0.0f64;
         let mut hottest = disks[0];
-        let mut max_util = clamp_pct(hottest.util_pct);
+        let mut max_util = ui::clamp_pct(hottest.util_pct);
         for d in &disks {
             if d.read_bytes_per_sec.is_finite() && d.read_bytes_per_sec > 0.0 {
                 total_read += d.read_bytes_per_sec;
@@ -1309,167 +1305,52 @@ fn build_multi_node_disk_lines<'a>(
             if d.write_bytes_per_sec.is_finite() && d.write_bytes_per_sec > 0.0 {
                 total_write += d.write_bytes_per_sec;
             }
-            let u = clamp_pct(d.util_pct);
+            let u = ui::clamp_pct(d.util_pct);
             if u > max_util {
                 max_util = u;
                 hottest = d;
             }
         }
-
-        let util_color = theme.gradient_color(max_util, truecolor);
-        let read_s = format_bytes_rate(total_read);
-        let write_s = format_bytes_rate(total_write);
-        let disk_tag = format!(" {:<7}", hottest.name);
-        let fixed = 2 + node_w.max(node_id.as_str().len()) + disk_tag.len();
-        let mut metrics_s = format!(" R:{read_s:>8}/s W:{write_s:>8}/s ");
-        let mut pct_s = format!("{max_util:4.1}%");
-        if fixed + metrics_s.len() + pct_s.len() > w {
-            // Narrow panel: drop the column padding so the utilisation still fits.
-            metrics_s = format!(" R:{read_s}/s W:{write_s}/s ");
-            pct_s = format!("{max_util:.1}%");
-        }
-        let used = fixed + metrics_s.len() + pct_s.len();
-        let rem = w.saturating_sub(used);
-
-        let mut spans = vec![
-            Span::styled("■ ", Style::default().fg(node_color)),
-            Span::styled(
-                format!("{:<node_w$}", node_id.as_str()),
-                Style::default()
-                    .fg(tc(theme.fg, truecolor))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(disk_tag, Style::default().fg(tc(theme.muted, truecolor))),
-            Span::styled(metrics_s, Style::default().fg(tc(theme.fg, truecolor))),
-            Span::styled(pct_s, Style::default().fg(util_color)),
-        ];
-
-        let mut inline_bar = false;
-        if rem >= 4 {
-            let bar_w = (rem - 3).min(12);
-            spans.extend(inline_bar_spans(
-                max_util / 100.0,
-                bar_w,
-                util_color,
-                tc(theme.border, truecolor),
-                tc(theme.muted, truecolor),
-            ));
-            inline_bar = true;
-        }
-        lines.push(Line::from(spans));
-
-        if !inline_bar && show_bars && lines.len() < max_rows {
-            lines.push(dense_bar_line(
-                max_util / 100.0,
-                w,
-                util_color,
-                tc(theme.border, truecolor),
-            ));
-        }
+        let (line, inline_bar) = disk_row(
+            &skin,
+            node_color,
+            node_id.as_str(),
+            node_w,
+            Some(&hottest.name),
+            total_read,
+            total_write,
+            max_util,
+            w,
+        );
+        lines.push(line);
+        push_bar_line_if_needed(
+            &mut lines,
+            &skin,
+            max_util,
+            w,
+            max_rows,
+            show_bars && !inline_bar,
+        );
     }
 
     lines
 }
 
-fn build_single_node_disk_lines(
-    inner: Rect,
-    view: &NodeView,
-    theme: &Theme,
-    truecolor: bool,
-) -> Vec<Line<'static>> {
-    let max_rows = usize::from(inner.height);
-    let w = usize::from(inner.width);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(max_rows);
-
-    let Some(sample) = &view.latest else {
-        return lines;
-    };
-    let disks = select_disks(&sample.disks);
-    let show_bars = max_rows >= disks.len() * 2;
-
-    for disk in disks {
-        if lines.len() >= max_rows {
-            break;
-        }
-        let util = clamp_pct(disk.util_pct);
-        let util_color = theme.gradient_color(util, truecolor);
-        let read_s = format_bytes_rate(disk.read_bytes_per_sec);
-        let write_s = format_bytes_rate(disk.write_bytes_per_sec);
-        let name_s = format!("{:<8}", disk.name);
-        let mut metrics_s = format!(" R:{read_s:>8}/s W:{write_s:>8}/s ");
-        let mut pct_s = format!("{util:4.1}%");
-        if name_s.len() + metrics_s.len() + pct_s.len() > w {
-            metrics_s = format!(" R:{read_s}/s W:{write_s}/s ");
-            pct_s = format!("{util:.1}%");
-        }
-        let used = name_s.len() + metrics_s.len() + pct_s.len();
-        let rem = w.saturating_sub(used);
-
-        let mut spans = vec![
-            Span::styled(
-                name_s,
-                Style::default()
-                    .fg(tc(theme.fg, truecolor))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(metrics_s, Style::default().fg(tc(theme.fg, truecolor))),
-            Span::styled(pct_s, Style::default().fg(util_color)),
-        ];
-
-        let mut inline_bar = false;
-        if rem >= 4 {
-            let bar_w = (rem - 3).min(16);
-            spans.extend(inline_bar_spans(
-                util / 100.0,
-                bar_w,
-                util_color,
-                tc(theme.border, truecolor),
-                tc(theme.muted, truecolor),
-            ));
-            inline_bar = true;
-        }
-        lines.push(Line::from(spans));
-
-        if !inline_bar && show_bars && lines.len() < max_rows {
-            lines.push(dense_bar_line(
-                util / 100.0,
-                w,
-                util_color,
-                tc(theme.border, truecolor),
-            ));
-        }
+/// Full-width fallback bar on its own row when the row itself had no room for an inline bar.
+fn push_bar_line_if_needed(
+    lines: &mut Vec<Line<'static>>,
+    skin: &Skin<'_>,
+    util: f64,
+    width: usize,
+    max_rows: usize,
+    wanted: bool,
+) {
+    if !wanted || lines.len() >= max_rows {
+        return;
     }
-
-    lines
-}
-
-fn footer_hints<'a>(
-    pairs: &[(&'a str, &'a str)],
-    key_style: Style,
-    label_style: Style,
-) -> Line<'a> {
-    let mut spans = Vec::with_capacity(pairs.len() * 2);
-    for &(key, label) in pairs {
-        spans.push(Span::styled(key, key_style));
-        spans.push(Span::styled(label, label_style));
+    if let Some(bw) = ui::bar_width(width) {
+        lines.push(Line::from(ui::bar(skin, util, bw)));
     }
-    Line::from(spans)
-}
-
-fn footer_filter_line<'a>(
-    filter: &str,
-    key_style: Style,
-    label_style: Style,
-    fg_style: Style,
-) -> Line<'a> {
-    Line::from(vec![
-        Span::styled(" /", key_style),
-        Span::styled(format!("{filter}_  "), fg_style),
-        Span::styled("Enter", key_style),
-        Span::styled(" apply  ", label_style),
-        Span::styled("Esc", key_style),
-        Span::styled(" clear", label_style),
-    ])
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -1478,105 +1359,36 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let key_style = Style::default()
-        .fg(tc(theme.title_accent, truecolor))
-        .add_modifier(Modifier::BOLD);
-    let label_style = Style::default().fg(tc(theme.muted, truecolor));
-    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let skin = Skin::new(theme, truecolor);
 
     let line = if state.cgroup_filter_active {
-        footer_filter_line(&state.cgroup_filter, key_style, label_style, fg_style)
-    } else if state.is_config_tab() {
-        footer_hints(
-            &[
-                (" q", " quit  "),
-                ("?", " help  "),
-                ("Tab/1-9", " tabs  "),
-                ("j/k", " sel  "),
-                ("Space", " toggle  "),
-                ("J/K", " move  "),
-                ("a", " add  "),
-                ("e", " edit  "),
-                ("g", " glob  "),
-                ("d", " del  "),
-                ("s", " save"),
-            ],
-            key_style,
-            label_style,
-        )
-    } else if state.is_containers_tab() {
-        footer_hints(
-            &[
-                (" q", " quit  "),
-                ("?", " help  "),
-                ("Tab/1-9", " tabs  "),
-                ("g", " grp  "),
-                ("s", " sort  "),
-                ("r", " rev  "),
-                ("/", " filter  "),
-                ("↑↓/PgUpDn", " sel  "),
-                ("Enter", " procs"),
-            ],
-            key_style,
-            label_style,
-        )
-    } else if state.proc_filter_active {
-        footer_filter_line(&state.proc_filter, key_style, label_style, fg_style)
-    } else if state.show_processes {
-        let mut line = footer_hints(
-            &[
-                (" q", " quit  "),
-                ("?", " help  "),
-                ("Tab/1-9", " tabs  "),
-                ("p", " procs  "),
-                ("s", " sort  "),
-                ("r", " rev  "),
-                ("/", " filter  "),
-                ("T", " tree  "),
-                ("x", " kthreads  "),
-            ],
-            key_style,
-            label_style,
-        );
-        if state.proc_cgroup_filter.is_some() {
-            line.spans.push(Span::styled("Esc", key_style));
-            line.spans.push(Span::styled(" clear cg  ", label_style));
-        }
-        line.spans.push(Span::styled("t", key_style));
-        line.spans.push(Span::styled(" theme", label_style));
-        line
+        ui::filter_line(&skin, &state.cgroup_filter)
+    } else if state.proc_filter_active && !state.is_config_tab() && !state.is_containers_tab() {
+        ui::filter_line(&skin, &state.proc_filter)
     } else {
-        let mut line = footer_hints(
-            &[
-                (" q", " quit  "),
-                ("?", " help  "),
-                ("Tab/1-9", " tabs  "),
-                ("c", " cpu  "),
-                ("p", " procs  "),
-                ("t", " theme"),
-            ],
-            key_style,
-            label_style,
-        );
-        line.spans.push(Span::styled(
-            " │ ",
-            Style::default().fg(tc(theme.border, truecolor)),
-        ));
-        line.spans
-            .push(Span::styled(format!("theme: {}", theme.name), label_style));
-        line
+        let mode = if state.is_config_tab() {
+            ui::KeyMode::Config
+        } else if state.is_containers_tab() {
+            ui::KeyMode::Containers
+        } else if state.show_processes {
+            ui::KeyMode::Processes
+        } else {
+            ui::KeyMode::Dashboard
+        };
+        ui::footer_line(&skin, mode, state.proc_cgroup_filter.is_some(), &theme.name)
     };
     frame.render_widget(
-        Paragraph::new(line).style(Style::default().bg(tc(theme.bg, truecolor))),
+        Paragraph::new(ui::clip_line(line, usize::from(area.width)))
+            .style(Style::default().bg(tc(theme.bg, truecolor))),
         area,
     );
 }
 
 fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let theme = &state.theme;
-    let truecolor = state.truecolor;
+    let skin = Skin::new(&state.theme, state.truecolor);
     let popup_w = area.width.min(62);
-    let popup_h = area.height.min(22);
+    let content_h = u16::try_from(ui::help_height()).unwrap_or(u16::MAX);
+    let popup_h = area.height.min(content_h.saturating_add(2));
     if popup_w < 6 || popup_h < 4 {
         return;
     }
@@ -1588,7 +1400,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
     );
 
     frame.render_widget(Clear, popup);
-    let block = theme.block_for("Help", truecolor);
+    let block = ui::panel(&skin, "Help");
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1596,190 +1408,18 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let key_style = Style::default()
-        .fg(tc(theme.title_accent, truecolor))
-        .add_modifier(Modifier::BOLD);
-    let desc_style = Style::default().fg(tc(theme.fg, truecolor));
-    let hint_style = Style::default().fg(tc(theme.muted, truecolor));
+    let mut lines: Vec<Line<'_>> = ui::HELP_ROWS
+        .iter()
+        .map(|(keys, desc)| {
+            Line::from(vec![
+                Span::styled(format!("{keys:<w$}", w = ui::HELP_KEY_W), skin.key()),
+                Span::styled(*desc, skin.fg()),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(Span::styled(ui::HELP_CLOSE, skin.muted())));
 
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("Tab / →      ", key_style),
-            Span::styled("Next tab (All / node)", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("BackTab / ←  ", key_style),
-            Span::styled("Previous tab", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("1..9         ", key_style),
-            Span::styled("Jump to tab 1..9", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("c            ", key_style),
-            Span::styled("Toggle CPU stacked / normalized", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("p            ", key_style),
-            Span::styled("Toggle merged process table", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("s / r        ", key_style),
-            Span::styled("Cycle / reverse process sort", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("/            ", key_style),
-            Span::styled("Filter processes (Enter/Esc)", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("T            ", key_style),
-            Span::styled("Toggle per-node process tree", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("x            ", key_style),
-            Span::styled("Show/hide kernel threads in tree (T)", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("g / ↑↓ / ⏎   ", key_style),
-            Span::styled("Containers: group / select / procs", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("PgUp / PgDn  ", key_style),
-            Span::styled("Containers: page up / down (10 rows)", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("Space / J/K  ", key_style),
-            Span::styled("Config: toggle / reorder node", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("a/e/g/d/s    ", key_style),
-            Span::styled("Config: add/edit/global/del/save", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("t            ", key_style),
-            Span::styled("Cycle color theme", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("? / h        ", key_style),
-            Span::styled("Toggle this help overlay", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("Esc          ", key_style),
-            Span::styled("Close help overlay", desc_style),
-        ]),
-        Line::from(vec![
-            Span::styled("q / Ctrl-C   ", key_style),
-            Span::styled("Quit clustertop", desc_style),
-        ]),
-        Line::from(Span::styled("Press Esc or ? to close", hint_style)),
-    ];
-
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn format_node_state(state: &NodeState, theme: &Theme, truecolor: bool) -> (String, Color) {
-    match state {
-        NodeState::Connecting => ("Connecting".to_owned(), tc(theme.muted, truecolor)),
-        NodeState::Up { tier } => (
-            format!("Up ({})", format_tier(*tier)),
-            tc(theme.status_up, truecolor),
-        ),
-        NodeState::Stale => ("Stale".to_owned(), tc(theme.status_stale, truecolor)),
-        NodeState::Down { reason, .. } => (
-            format!("Down: {}", format_down_reason(reason)),
-            tc(theme.status_down, truecolor),
-        ),
-    }
-}
-
-const fn format_tier(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Tier0 => "Tier0",
-        Tier::Tier1 => "Tier1",
-        Tier::Tier2 => "Tier2",
-    }
-}
-
-fn format_down_reason(reason: &DownReason) -> String {
-    match reason {
-        DownReason::AuthFailed => "auth failed".to_owned(),
-        DownReason::HostUnreachable => "unreachable".to_owned(),
-        DownReason::ProbeError(msg) | DownReason::Other(msg) => msg.clone(),
-        DownReason::Exited(Some(code)) => format!("exit {code}"),
-        DownReason::Exited(None) => "exited".to_owned(),
-    }
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn format_uptime(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "0s".to_owned();
-    }
-    let total = secs as u64;
-    let days = total / 86_400;
-    let hours = (total % 86_400) / 3_600;
-    let mins = (total % 3_600) / 60;
-    let rem_secs = total % 60;
-
-    if days > 0 {
-        format!("{days}d {hours}h {mins}m")
-    } else if hours > 0 {
-        format!("{hours}h {mins}m")
-    } else if mins > 0 {
-        format!("{mins}m {rem_secs}s")
-    } else {
-        format!("{rem_secs}s")
-    }
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn mem_ratio(used: u64, total: u64) -> (f64, f64) {
-    if total == 0 {
-        return (0.0, 0.0);
-    }
-    let ratio = (used as f64 / total as f64).clamp(0.0, 1.0);
-    (ratio, ratio * 100.0)
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * KIB;
-    const GIB: f64 = 1024.0 * MIB;
-    const TIB: f64 = 1024.0 * GIB;
-
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.1}TiB", b / TIB)
-    } else if b >= GIB {
-        format!("{:.1}GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1}MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1}KiB", b / KIB)
-    } else {
-        format!("{bytes}B")
-    }
-}
-
-fn format_bytes_rate(bytes_per_sec: f64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * KIB;
-    const GIB: f64 = 1024.0 * MIB;
-
-    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
-        return "0B".to_owned();
-    }
-
-    if bytes_per_sec >= GIB {
-        format!("{:.1}GiB", bytes_per_sec / GIB)
-    } else if bytes_per_sec >= MIB {
-        format!("{:.1}MiB", bytes_per_sec / MIB)
-    } else if bytes_per_sec >= KIB {
-        format!("{:.1}KiB", bytes_per_sec / KIB)
-    } else {
-        format!("{bytes_per_sec:.0}B")
-    }
+    ui::render_lines(frame, inner, lines);
 }
 
 struct ProcRow<'a> {
@@ -1818,7 +1458,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         let _ = write!(title, " [/{}]", state.proc_filter);
     }
 
-    let block = theme.block_for(&title, truecolor);
+    let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1859,21 +1499,16 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         for row in rows.into_iter().take(max_rows) {
             let p = row.proc;
-            let cpu_pct = if p.cpu_pct.is_finite() {
-                p.cpu_pct.clamp(0.0, 9999.9)
-            } else {
-                0.0
-            };
-            let cpu_s = format!("{cpu_pct:>5.1}%");
-            let mem_s = format!("{:>7}", format_bytes(p.mem_bytes));
-            let user_s = truncate_pad(&p.user, 8);
+            let cpu_s = ui::fit_right(&ui::pct_unbounded(p.cpu_pct), 6);
+            let mem_s = ui::fit_right(&ui::bytes(p.mem_bytes), 7);
+            let user_s = ui::fit(&p.user, 8);
             let cmd_s = format!("{}{}", row.prefix, p.command);
 
             let mut spans = Vec::with_capacity(6);
             if show_node_col {
                 let node_color = state.node_color(row.node, row.node_idx);
                 spans.push(Span::styled(
-                    format!("{} ", truncate_pad(row.node.as_str(), node_w)),
+                    format!("{} ", ui::fit(row.node.as_str(), node_w)),
                     Style::default().fg(node_color),
                 ));
             }
@@ -1886,7 +1521,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
 /// Width of the `NODE` column: the longest node name, clamped to `4..=16`.
@@ -1898,19 +1533,6 @@ fn node_col_width(state: &TuiState) -> usize {
         .max()
         .unwrap_or(4)
         .clamp(4, 16)
-}
-
-fn truncate_pad(s: &str, width: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count <= width {
-        format!("{s:<width$}")
-    } else if width > 1 {
-        let mut out: String = s.chars().take(width - 1).collect();
-        out.push('~');
-        out
-    } else {
-        s.chars().take(width).collect()
-    }
 }
 
 fn matches_proc_filter(node: &NodeId, proc: &ProcessSample, filter_lower: &str) -> bool {
@@ -2255,11 +1877,7 @@ fn format_cgroup_net(kind: CgroupKind, net: &CgroupNet) -> String {
             rx_bytes_per_sec,
             tx_bytes_per_sec,
             ..
-        } => format!(
-            "{}/{}",
-            format_bytes_rate(*rx_bytes_per_sec),
-            format_bytes_rate(*tx_bytes_per_sec)
-        ),
+        } => ui::rate_pair(*rx_bytes_per_sec, *tx_bytes_per_sec),
     }
 }
 
@@ -2618,6 +2236,9 @@ fn containers_panel_title(state: &TuiState, count: usize) -> String {
     title
 }
 
+/// Width of the `read/write/s` and `rx/tx/s` columns.
+const RATE_PAIR_W: usize = 19;
+
 fn render_container_row_line<'a>(
     row: &CgroupRow<'a>,
     is_selected: bool,
@@ -2638,24 +2259,20 @@ fn render_container_row_line<'a>(
     } else {
         0.0
     };
-    let cpu_s = format!("{cpu_pct:>5.1}%");
+    let cpu_s = ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6);
     let spark_s = format_sparkline(
         state.cgroup_history.get(&(row.node.clone(), cg.id.clone())),
         spark_w,
     );
-    let mem_s = format!("{:>9}", format_bytes(cg.mem_bytes));
-    let io_s = format!(
-        "{:>17}",
-        format!(
-            "{}/{}",
-            format_bytes_rate(cg.io_read_bytes_per_sec),
-            format_bytes_rate(cg.io_write_bytes_per_sec)
-        )
+    let mem_s = ui::fit_right(&ui::bytes(cg.mem_bytes), 9);
+    let io_s = ui::fit_right(
+        &ui::rate_pair(cg.io_read_bytes_per_sec, cg.io_write_bytes_per_sec),
+        RATE_PAIR_W,
     );
-    let net_s = format!("{:>17}", format_cgroup_net(cg.kind, &cg.net));
+    let net_s = ui::fit_right(&format_cgroup_net(cg.kind, &cg.net), RATE_PAIR_W);
     let pids_s = format!("{:>5}", cg.pids);
     let display_name = format!("{}{}", row.indent, cg.name);
-    let name_s = truncate_pad(&display_name, name_w);
+    let name_s = ui::fit(&display_name, name_w);
     let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
 
     let node_color = state.node_color(row.node, row.node_idx);
@@ -2671,7 +2288,7 @@ fn render_container_row_line<'a>(
 
     Line::from(vec![
         Span::styled(
-            format!("{} ", truncate_pad(row.node.as_str(), node_w)),
+            format!("{} ", ui::fit(row.node.as_str(), node_w)),
             apply_sel(Style::default().fg(node_color)),
         ),
         Span::styled(format!("{kind_s} "), apply_sel(muted_style)),
@@ -2697,7 +2314,7 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let (items, selectable) = build_cgroup_display_items(state);
     let title = containers_panel_title(state, selectable.len());
 
-    let block = theme.block_for(&title, truecolor);
+    let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -2713,13 +2330,22 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let spark_w = 8usize;
     let node_w = node_col_width(state);
     let name_w = usize::from(inner.width)
-        .saturating_sub(76 + node_w)
+        .saturating_sub(80 + node_w)
         .clamp(12, 64);
 
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = format!(
-        "{:<node_w$} {:<6} {:<name_w$} {:>6} {:<spark_w$} {:>9} {:>17} {:>17} {:>5}",
-        "NODE", "KIND", "NAME", "CPU%", "HIST", "MEM", "IO R/W", "NET", "PIDS"
+        "{:<node_w$} {:<6} {:<name_w$} {:>6} {:<spark_w$} {:>9} {:>rw$} {:>rw$} {:>5}",
+        "NODE",
+        "KIND",
+        "NAME",
+        "CPU%",
+        "HIST",
+        "MEM",
+        "IO R/W",
+        "NET RX/TX",
+        "PIDS",
+        rw = RATE_PAIR_W,
     );
     lines.push(Line::from(Span::styled(header, hdr_style)));
 
@@ -2731,7 +2357,7 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             " (no matching containers)"
         };
         lines.push(Line::from(Span::styled(msg, muted_style)));
-        frame.render_widget(Paragraph::new(lines), inner);
+        ui::render_lines(frame, inner, lines);
         return;
     }
 
@@ -2764,13 +2390,13 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
 fn render_config_tab(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let block = theme.block_for("Config", truecolor);
+    let block = ui::panel(&Skin::new(theme, truecolor), "Config");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -2857,7 +2483,7 @@ fn render_config_header(frame: &mut Frame, area: Rect, state: &TuiState) {
             Span::styled("COLOR", muted_style),
         ]));
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    ui::render_lines(frame, area, lines);
 }
 
 fn render_config_node_list(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -2918,14 +2544,8 @@ fn render_config_node_list(frame: &mut Frame, area: Rect, state: &TuiState) {
             lines.push(Line::from(vec![
                 Span::styled(if is_sel { "> " } else { "  " }, apply_sel(key_style)),
                 Span::styled(format!("{enabled_s}  "), enabled_style),
-                Span::styled(
-                    format!("{} ", truncate_pad(&node.name, 14)),
-                    apply_sel(fg_style),
-                ),
-                Span::styled(
-                    format!("{} ", truncate_pad(&node.host, 20)),
-                    apply_sel(fg_style),
-                ),
+                Span::styled(format!("{} ", ui::fit(&node.name, 14)), apply_sel(fg_style)),
+                Span::styled(format!("{} ", ui::fit(&node.host, 20)), apply_sel(fg_style)),
                 Span::styled(format!("{int_s:<8} "), apply_sel(muted_style)),
                 Span::styled(
                     format!("{:<5} ", node.tier.as_str()),
@@ -2936,21 +2556,7 @@ fn render_config_node_list(frame: &mut Frame, area: Rect, state: &TuiState) {
             ]));
         }
     }
-    frame.render_widget(Paragraph::new(lines), area);
-}
-
-fn centered_popup(area: Rect, max_w: u16, max_h: u16) -> Option<Rect> {
-    let w = area.width.min(max_w);
-    let h = area.height.min(max_h);
-    if w < 10 || h < 4 {
-        return None;
-    }
-    Some(Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    ))
+    ui::render_lines(frame, area, lines);
 }
 
 fn render_add_node_modal(
@@ -2959,13 +2565,13 @@ fn render_add_node_modal(
     state: &TuiState,
     modal: &crate::config_ui::AddNodeModalState,
 ) {
-    let Some(popup) = centered_popup(area, 64, 18) else {
+    let Some(popup) = ui::centered_popup(area, 64, 18) else {
         return;
     };
     let theme = &state.theme;
     let truecolor = state.truecolor;
     frame.render_widget(Clear, popup);
-    let block = theme.block_for("Add Node (SSH Suggestions)", truecolor);
+    let block = ui::panel(&Skin::new(theme, truecolor), "Add Node (SSH Suggestions)");
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width < 4 || inner.height < 2 {
@@ -3008,10 +2614,7 @@ fn render_add_node_modal(
             if let Some(item) = filtered.get(row_idx) {
                 lines.push(Line::from(vec![
                     Span::styled(if is_sel { "> " } else { "  " }, apply_sel(key_style)),
-                    Span::styled(
-                        format!("{} ", truncate_pad(&item.host, 28)),
-                        apply_sel(fg_style),
-                    ),
+                    Span::styled(format!("{} ", ui::fit(&item.host, 28)), apply_sel(fg_style)),
                     Span::styled(format!("({})", item.source_label), apply_sel(muted_style)),
                 ]));
             } else {
@@ -3052,7 +2655,7 @@ fn render_add_node_modal(
         ]));
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
 fn render_edit_node_modal(
@@ -3061,7 +2664,7 @@ fn render_edit_node_modal(
     state: &TuiState,
     form: &crate::config_ui::EditNodeFormState,
 ) {
-    let Some(popup) = centered_popup(area, 56, 13) else {
+    let Some(popup) = ui::centered_popup(area, 56, 13) else {
         return;
     };
     let theme = &state.theme;
@@ -3072,7 +2675,7 @@ fn render_edit_node_modal(
     } else {
         "Add Custom Node"
     };
-    let block = theme.block_for(title, truecolor);
+    let block = ui::panel(&Skin::new(theme, truecolor), title);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width < 4 || inner.height < 2 {
@@ -3158,7 +2761,7 @@ fn render_edit_node_modal(
         Span::styled(" cancel", muted_style),
     ]));
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
 fn render_edit_global_modal(
@@ -3167,13 +2770,13 @@ fn render_edit_global_modal(
     state: &TuiState,
     form: &crate::config_ui::EditGlobalFormState,
 ) {
-    let Some(popup) = centered_popup(area, 54, 9) else {
+    let Some(popup) = ui::centered_popup(area, 54, 9) else {
         return;
     };
     let theme = &state.theme;
     let truecolor = state.truecolor;
     frame.render_widget(Clear, popup);
-    let block = theme.block_for("Global Settings", truecolor);
+    let block = ui::panel(&Skin::new(theme, truecolor), "Global Settings");
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width < 4 || inner.height < 2 {
@@ -3236,7 +2839,7 @@ fn render_edit_global_modal(
         Span::styled(" cancel", muted_style),
     ]));
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }
 
 fn render_confirm_delete_modal(
@@ -3246,13 +2849,13 @@ fn render_confirm_delete_modal(
     name: &str,
     host: &str,
 ) {
-    let Some(popup) = centered_popup(area, 52, 6) else {
+    let Some(popup) = ui::centered_popup(area, 52, 6) else {
         return;
     };
     let theme = &state.theme;
     let truecolor = state.truecolor;
     frame.render_widget(Clear, popup);
-    let block = theme.block_for("Delete Node", truecolor);
+    let block = ui::panel(&Skin::new(theme, truecolor), "Delete Node");
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width < 4 || inner.height < 2 {
@@ -3277,5 +2880,5 @@ fn render_confirm_delete_modal(
             Span::styled(" cancel", muted_style),
         ]),
     ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    ui::render_lines(frame, inner, lines);
 }

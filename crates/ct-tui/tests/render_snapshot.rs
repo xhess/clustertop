@@ -188,7 +188,7 @@ fn render_100x30_and_80x24_and_theme_switch() {
         assert!(screen.contains("Cores"), "expected Cores panel title");
         assert!(screen.contains("Memory"), "expected Memory panel title");
         assert!(screen.contains("node-a"), "expected node-a in header");
-        assert!(screen.contains("Up (Tier0)"), "expected Up (Tier0) state");
+        assert!(screen.contains("UP (Tier0)"), "expected UP (Tier0) state");
         assert!(screen.contains("btop-default"), "expected theme name");
         assert!(screen.contains("42.5%"), "expected CPU total percentage");
         assert!(screen.contains("6.0GiB"), "expected RAM used");
@@ -619,7 +619,7 @@ fn per_core_heatmap_mem_net_disk_render_all_nodes() {
         "expected high-gradient core bar {grad_high:?}"
     );
     assert!(screen.contains("[■"), "expected IO-style core bars");
-    assert!(screen.contains(" 55%") && screen.contains(" 80%"));
+    assert!(screen.contains(" 55.0%") && screen.contains(" 80.0%"));
 
     // Memory dense bars + totals.
     assert!(screen.contains('■'));
@@ -651,7 +651,7 @@ fn tabs_and_help_overlay_keybindings_and_rendering() {
     assert_eq!(state.active_tab, 1);
     let tab_one_screen = render_to_string(&state, 100, 30);
     assert!(tab_one_screen.contains("[node-a]"));
-    assert!(tab_one_screen.contains("Up (Tier0)"));
+    assert!(tab_one_screen.contains("UP (Tier0)"));
     assert!(tab_one_screen.contains("sda"));
     assert!(!tab_one_screen.contains("nvme0n1"));
 
