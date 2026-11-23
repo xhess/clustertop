@@ -871,10 +871,10 @@ fn net_chart_and_aggregate_align_by_timestamp_bucket() {
     assert!((agg.peak_rx - 900.0).abs() < f64::EPSILON);
     assert!((agg.peak_tx - 500.0).abs() < f64::EPSILON);
 
-    // Bucket 3 (6_000ms) is the latest: only node-a has ticked into bucket 3 (150 rx, 75 tx),
-    // and node-b's bucket 2 sample is NOT shifted into bucket 3.
-    assert!((agg.cur_rx - 150.0).abs() < f64::EPSILON);
-    assert!((agg.cur_tx - 75.0).abs() < f64::EPSILON);
+    // The latest column (6_000ms): node-a ticked (150 rx, 75 tx) and node-b's 4_000ms sample is
+    // held (sample-and-hold, still within 2x its interval): 150+500 rx, 75+300 tx.
+    assert!((agg.cur_rx - 650.0).abs() < f64::EPSILON);
+    assert!((agg.cur_tx - 375.0).abs() < f64::EPSILON);
 
     // Render NetChartWidget into a TestBackend buffer and verify braille output is deterministic.
     let backend = TestBackend::new(10, 4);

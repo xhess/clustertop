@@ -9,7 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 
 use crate::app::CpuViewMode;
-use crate::net_chart::{bucket_ms, latest_in_bucket};
+use crate::net_chart::{sample_at, TimeGrid};
 
 /// One node's time-series input for [`CpuChartWidget`].
 #[derive(Debug, Clone)]
@@ -253,9 +253,9 @@ fn cpu_pct(sample: &NodeSample) -> Option<f64> {
 
 /// Builds `[series][column]` CPU percentages for the stacked chart.
 ///
-/// When samples carry timestamps, columns are time buckets shared by all nodes
-/// (newest at the right edge) and a node with no sample in a bucket is empty
-/// there. Without timestamps it falls back to index alignment.
+/// When samples carry timestamps, columns are equal time buckets shared by all nodes
+/// (newest at the right edge). Each node uses sample-and-hold, and is empty where its
+/// newest sample is stale (see `sample_at`). Without timestamps it falls back to index alignment.
 fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Option<f64>>> {
     let has_ts = series
         .iter()
@@ -270,29 +270,19 @@ fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Opt
             })
             .collect();
     }
-    let bms = bucket_ms(series.iter().map(|s| s.history));
-    let mut buckets: Vec<u64> = series
-        .iter()
-        .flat_map(|s| s.history.iter())
-        .filter(|x| x.timestamp_ms > 0)
-        .map(|x| x.timestamp_ms / bms)
-        .collect();
-    buckets.sort_unstable();
-    buckets.dedup();
-    let visible = if buckets.len() > num_cols {
-        &buckets[buckets.len() - num_cols..]
-    } else {
-        &buckets[..]
+    let Some(grid) = TimeGrid::new(series.iter().map(|s| s.history)) else {
+        return vec![vec![None; num_cols]; series.len()];
     };
-    let offset = num_cols - visible.len();
     series
         .iter()
         .map(|s| {
-            let mut cols = vec![None; num_cols];
-            for (i, &b) in visible.iter().enumerate() {
-                cols[offset + i] = latest_in_bucket(s.history, b, bms).and_then(cpu_pct);
-            }
-            cols
+            (0..num_cols)
+                .map(|col| {
+                    let age = (num_cols - 1 - col) as u64;
+                    let end = grid.end_ms(age)?;
+                    sample_at(s.history, end, grid.bucket_ms).and_then(cpu_pct)
+                })
+                .collect()
         })
         .collect()
 }
@@ -497,6 +487,79 @@ mod tests {
             assert_eq!(filled, 20, "step {step_ms}ms");
             assert!(cols[0][99].is_some());
         }
+    }
+
+    fn mixed_series<'a>(
+        a: &'a VecDeque<NodeSample>,
+        b: &'a VecDeque<NodeSample>,
+    ) -> [CpuSeries<'a>; 2] {
+        [
+            CpuSeries {
+                id: "node-a",
+                color: Color::Red,
+                cores: 1,
+                history: a,
+            },
+            CpuSeries {
+                id: "node-b",
+                color: Color::Blue,
+                cores: 1,
+                history: b,
+            },
+        ]
+    }
+
+    fn timed(ts: u64, pct: f64, interval: f64) -> NodeSample {
+        let mut s = sample(ts, pct);
+        s.interval_secs = interval;
+        s
+    }
+
+    const T0: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn mixed_intervals_have_no_gaps_and_fast_node_keeps_resolution() {
+        // node-a every 0.5s (value changes each sample), node-b every 5s with phase jitter.
+        let a: VecDeque<_> = (0..60u32)
+            .map(|i| timed(T0 + u64::from(i) * 500, f64::from(i), 0.5))
+            .collect();
+        let b: VecDeque<_> = (0..6u32)
+            .map(|i| timed(T0 + 123 + u64::from(i) * 5_000, 40.0 + f64::from(i), 5.0))
+            .collect();
+        let cols = aligned_pct_columns(&mixed_series(&a, &b), 40);
+        // Skip the leading columns before node-b's first sample.
+        let first_b = cols[1].iter().position(Option::is_some).unwrap();
+        assert!(first_b < 10);
+        for c in first_b..40 {
+            assert!(cols[0][c].is_some(), "node-a gap at {c}");
+            assert!(cols[1][c].is_some(), "node-b gap at {c}");
+        }
+        // node-a changes at every column (0.5s resolution).
+        for c in 1..40 {
+            assert_ne!(cols[0][c], cols[0][c - 1], "node-a flat at {c}");
+        }
+    }
+
+    #[test]
+    fn node_that_stopped_reporting_drops_out_after_twice_its_interval() {
+        // node-b (5s) stops at T0+10s; node-a (0.5s) continues for 30s.
+        let a: VecDeque<_> = (0..60).map(|i| timed(T0 + i * 500, 10.0, 0.5)).collect();
+        let b: VecDeque<_> = (0..3).map(|i| timed(T0 + i * 5_000, 50.0, 5.0)).collect();
+        let cols = aligned_pct_columns(&mixed_series(&a, &b), 60);
+        let last_a = T0 + 59 * 500;
+        // Column for age k ends around last_a - 500*k + (bucket slack).
+        let held: Vec<usize> = (0..60).filter(|&c| cols[1][c].is_some()).collect();
+        let newest_held = *held.last().unwrap();
+        let age_ms = (59 - newest_held) as u64 * 500;
+        let last_b = T0 + 10_000;
+        // Held up to 2x interval (10s) after its last sample, not beyond.
+        assert!(last_a - age_ms <= last_b + 10_000 + 500);
+        assert!(last_a - age_ms + 500 > last_b + 10_000 - 500);
+        assert!(
+            cols[1][59].is_none(),
+            "stale node must be empty at the right edge"
+        );
+        assert!(cols[0][59].is_some());
     }
 
     #[test]

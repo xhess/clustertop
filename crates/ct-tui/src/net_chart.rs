@@ -15,24 +15,80 @@ const DEFAULT_BUCKET_MS: u64 = 1000;
 /// Lower and upper clamp (ms) for the derived bucket size.
 const MIN_BUCKET_MS: u64 = 100;
 const MAX_BUCKET_MS: u64 = 10_000;
+/// Upper bound on the buckets scanned when computing peaks.
+const MAX_AGG_BUCKETS: u64 = 4096;
 
 /// Time bucket size in milliseconds used to align asynchronous node samples.
 ///
-/// Derived from the largest recent `interval_secs` so one sample maps to about
-/// one chart column regardless of the configured refresh interval.
+/// Derived from the smallest recent positive `interval_secs` among the nodes so the fastest
+/// node keeps its full resolution; slower nodes are sample-and-held (see [`sample_at`]).
 pub(crate) fn bucket_ms<'a>(histories: impl IntoIterator<Item = &'a VecDeque<NodeSample>>) -> u64 {
-    let max_interval = histories
+    let min_interval = histories
         .into_iter()
         .filter_map(|h| h.back())
         .map(|s| s.interval_secs)
         .filter(|i| i.is_finite() && *i > 0.0)
-        .fold(0.0f64, f64::max);
-    if max_interval <= 0.0 {
+        .fold(f64::INFINITY, f64::min);
+    if !min_interval.is_finite() {
         return DEFAULT_BUCKET_MS;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ms = (max_interval * 1000.0).round() as u64;
+    let ms = (min_interval * 1000.0).round() as u64;
     ms.clamp(MIN_BUCKET_MS, MAX_BUCKET_MS)
+}
+
+/// Shared time axis for charts: equal-width buckets ending at the newest sample.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TimeGrid {
+    pub bucket_ms: u64,
+    latest_bucket: u64,
+}
+
+impl TimeGrid {
+    /// Builds the grid, or `None` when no sample carries a timestamp.
+    pub(crate) fn new<'a>(
+        histories: impl IntoIterator<Item = &'a VecDeque<NodeSample>> + Clone,
+    ) -> Option<Self> {
+        let bucket_ms = bucket_ms(histories.clone());
+        let latest = histories
+            .into_iter()
+            .flat_map(|h| h.iter())
+            .filter(|s| s.timestamp_ms > 0)
+            .map(|s| s.timestamp_ms)
+            .max()?;
+        Some(Self {
+            bucket_ms,
+            latest_bucket: latest / bucket_ms,
+        })
+    }
+
+    /// Inclusive end time (ms) of the bucket `age` buckets before the newest one.
+    pub(crate) fn end_ms(&self, age: u64) -> Option<u64> {
+        let bucket = self.latest_bucket.checked_sub(age)?;
+        Some((bucket + 1) * self.bucket_ms - 1)
+    }
+}
+
+/// Sample-and-hold lookup: the newest sample with `timestamp <= end_ms`, unless it is older
+/// than twice the node's own interval (or twice the bucket, whichever is larger).
+pub(crate) fn sample_at(
+    history: &VecDeque<NodeSample>,
+    end_ms: u64,
+    bucket_ms: u64,
+) -> Option<&NodeSample> {
+    let s = history
+        .iter()
+        .rev()
+        .find(|s| s.timestamp_ms > 0 && s.timestamp_ms <= end_ms)?;
+    let own = if s.interval_secs.is_finite() && s.interval_secs > 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ms = (s.interval_secs * 1000.0).round() as u64;
+        ms
+    } else {
+        0
+    };
+    let max_age = (2 * own).max(2 * bucket_ms);
+    (end_ms - s.timestamp_ms <= max_age).then_some(s)
 }
 
 /// Aggregated current and peak network throughput (bytes/sec) across visible nodes.
@@ -54,40 +110,32 @@ fn has_timestamps(histories: &[&VecDeque<NodeSample>]) -> bool {
         .any(|h| h.iter().any(|s| s.timestamp_ms > 0))
 }
 
-pub(crate) fn latest_in_bucket(
-    history: &VecDeque<NodeSample>,
-    bucket: u64,
-    bucket_ms: u64,
-) -> Option<&NodeSample> {
-    history
-        .iter()
-        .rev()
-        .find(|s| s.timestamp_ms > 0 && s.timestamp_ms / bucket_ms == bucket)
-}
-
 /// Computes current and peak aggregate RX/TX rates across `histories`.
 #[must_use]
 pub fn aggregate_net_stats(histories: &[&VecDeque<NodeSample>]) -> NetAggregate {
     let mut agg = NetAggregate::default();
-    if has_timestamps(histories) {
-        let bms = bucket_ms(histories.iter().copied());
-        let mut buckets: Vec<u64> = histories
+    if let Some(grid) = has_timestamps(histories)
+        .then(|| TimeGrid::new(histories.iter().copied()))
+        .flatten()
+    {
+        let oldest = histories
             .iter()
             .flat_map(|h| h.iter())
             .filter(|s| s.timestamp_ms > 0)
-            .map(|s| s.timestamp_ms / bms)
-            .collect();
-        if buckets.is_empty() {
-            return agg;
-        }
-        buckets.sort_unstable();
-        buckets.dedup();
-        let last_idx = buckets.len() - 1;
-        for (idx, &bucket) in buckets.iter().enumerate() {
+            .map(|s| s.timestamp_ms)
+            .min()
+            .unwrap_or(0);
+        let span = grid.end_ms(0).map_or(0, |end| {
+            (end.saturating_sub(oldest) / grid.bucket_ms).min(MAX_AGG_BUCKETS)
+        });
+        for age in (0..=span).rev() {
+            let Some(end) = grid.end_ms(age) else {
+                continue;
+            };
             let mut rx_sum = 0.0f64;
             let mut tx_sum = 0.0f64;
             for h in histories {
-                if let Some(sample) = latest_in_bucket(h, bucket, bms) {
+                if let Some(sample) = sample_at(h, end, grid.bucket_ms) {
                     let (rx, tx) = sample_net_totals(sample);
                     rx_sum += rx;
                     tx_sum += tx;
@@ -95,7 +143,7 @@ pub fn aggregate_net_stats(histories: &[&VecDeque<NodeSample>]) -> NetAggregate 
             }
             agg.peak_rx = agg.peak_rx.max(rx_sum);
             agg.peak_tx = agg.peak_tx.max(tx_sum);
-            if idx == last_idx {
+            if age == 0 {
                 agg.cur_rx = rx_sum;
                 agg.cur_tx = tx_sum;
             }
@@ -154,25 +202,17 @@ fn compute_col_rates(
     let mut col_rates: Vec<(f64, f64)> = Vec::with_capacity(num_cols);
     let mut max_rate = 1.0f64;
 
-    if has_timestamps(histories) {
-        let bms = bucket_ms(histories.iter().copied());
-        let Some(latest_bucket) = histories
-            .iter()
-            .flat_map(|h| h.iter())
-            .filter(|s| s.timestamp_ms > 0)
-            .map(|s| s.timestamp_ms / bms)
-            .max()
-        else {
-            return (col_rates, max_rate);
-        };
-
+    if let Some(grid) = has_timestamps(histories)
+        .then(|| TimeGrid::new(histories.iter().copied()))
+        .flatten()
+    {
         for col_idx in 0..num_cols {
             let age = (num_cols - 1 - col_idx) as u64;
             let mut tx_sum = 0.0f64;
             let mut rx_sum = 0.0f64;
-            if let Some(target_bucket) = latest_bucket.checked_sub(age) {
+            if let Some(end) = grid.end_ms(age) {
                 for h in histories {
-                    if let Some(s) = latest_in_bucket(h, target_bucket, bms) {
+                    if let Some(s) = sample_at(h, end, grid.bucket_ms) {
                         let (rx, tx) = sample_net_totals(s);
                         rx_sum += rx;
                         tx_sum += tx;
