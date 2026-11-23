@@ -13,7 +13,7 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 - **Collection**: Tier 1/2 reuse the `ct-collect` parsers on local files (same code as Tier 0, without the shell). Deltas are computed agent-side to save bandwidth; samples carry the node uptime.
 - **Auto-detect in one round trip**: the ssh remote command is wrapped as `sh -c '<prelude>'`, because ssh runs it through the user's login shell, which may be non-POSIX (fish). Prelude:
   `if command -v clustertop >/dev/null 2>&1; then exec clustertop agent --auto; else echo CTNEEDPROBE; exec sh -s; fi`
-  The client waits for the first line. On `CTNEEDPROBE` it writes the Tier 0 probe to stdin; on `CTAGENT <tier> <proto>` it starts the binary handshake. It never sends probe text to an agent.
+  The client waits for the first line. `agent --auto` prints `CTAGENT <tier> <proto>` as its first line before any binary frames. When the binary is missing the shell prints `CTNEEDPROBE` instead; that is the only fallback marker (`CTPROBE 1` is the Tier 0 probe's own stream header, sent after the probe starts, not a dispatch marker). On `CTNEEDPROBE` it writes the Tier 0 probe to stdin; on `CTAGENT <tier> <proto>` it starts the binary handshake. It never sends probe text to an agent.
   `agent --auto`: if `/run/clustertop/agent.sock` is connectable, bridge to it (Tier 2), else serve stdio itself (Tier 1). The tier override from config forces a specific branch.
 - **`agent --serve`**: only via systemd socket activation (`LISTEN_FDS`/`LISTEN_PID` parsed manually, no libsystemd). Units:
   - `clustertop-agent.socket`: `ListenStream=/run/clustertop/agent.sock`, `SocketUser=root`, `SocketGroup=clustertop`, `SocketMode=0660`.
@@ -26,7 +26,7 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 - [ ] `ct-proto`: frames, `Msg`, handshake, round-trip tests, `PROTOCOL_VERSION = 1`.
 - [ ] Local collector in `ct-agent` using `ct-collect` parsers.
 - [ ] `agent --stdio`.
-- [ ] Client side: tier detection prelude + `CTAGENT` / `CTPROBE` dispatch.
+- [ ] Client side: tier detection prelude + `CTAGENT` / `CTNEEDPROBE` dispatch.
 - [ ] `agent --serve` with socket activation, multi-client.
 - [ ] `agent --connect` / `--auto` bridge.
 - [ ] systemd units + sysusers in `packaging/systemd/`, documented in README.
