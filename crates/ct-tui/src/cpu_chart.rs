@@ -11,7 +11,7 @@ use ratatui::widgets::Widget;
 use crate::ui_kit as ui;
 
 use crate::app::CpuViewMode;
-use crate::net_chart::{sample_at, TimeGrid};
+use crate::net_chart::{HistoryCursor, TimeGrid};
 
 /// One node's time-series input for [`CpuChartWidget`].
 #[derive(Debug, Clone)]
@@ -29,9 +29,10 @@ pub struct CpuSeries<'a> {
 /// Custom ratatui [`Widget`] rendering a 2×4 braille CPU chart.
 ///
 /// Supports two modes:
-/// - [`CpuViewMode::StackedCores`]: stacks nodes in config order up to `Σ cores`,
-///   coloring each 2×4 braille cell by the node covering the most dots in that cell,
-///   with a minimum 1-dot height for non-zero series.
+/// - [`CpuViewMode::StackedCores`]: stacks nodes in config order up to `Σ cores` using
+///   cumulative boundary rounding (with a stack-level 1-dot floor for any non-zero load,
+///   colored by the busiest node in the column), coloring each 2×4 braille cell by the
+///   node covering the most dots in that cell.
 /// - [`CpuViewMode::NormalizedPerNode`]: renders one `0..=100%` horizontal stripe per node.
 #[derive(Debug, Clone)]
 pub struct CpuChartWidget<'a> {
@@ -82,42 +83,53 @@ impl CpuChartWidget<'_> {
         let dot_height = usize::from(plot_area.height) * 4;
         #[allow(clippy::cast_precision_loss)]
         let total_cores_f = total_cores as f64;
-        #[allow(clippy::cast_precision_loss)]
-        let dot_height_f = dot_height as f64;
 
-        // Per-column owner: `None` = empty dot, `Some(series_idx)` = owned by that node.
-        let mut column_owners: Vec<Vec<Option<usize>>> = vec![vec![None; dot_height]; num_cols];
+        // Flat column-major grid: `col_idx * dot_height + y_from_bottom`.
+        // `None` = empty dot, `Some(series_idx)` = owned by that node.
+        let mut grid: Vec<Option<u16>> = vec![None; num_cols * dot_height];
 
-        let aligned = aligned_pct_columns(&self.series, num_cols);
-
-        for (col_idx, col_dots) in column_owners.iter_mut().enumerate() {
-            let mut cursor = 0usize;
-            for (series_idx, s) in self.series.iter().enumerate() {
-                if cursor >= dot_height {
+        if let Some(time_grid) = TimeGrid::new(self.series.iter().map(|s| s.history)) {
+            let mut cursors: Vec<HistoryCursor<'_>> = self
+                .series
+                .iter()
+                .map(|s| HistoryCursor::new(s.history))
+                .collect();
+            for col_idx in (0..num_cols).rev() {
+                let age = (num_cols - 1 - col_idx) as u64;
+                let Some(end) = time_grid.end_ms(age) else {
                     break;
-                }
-                let Some(pct) = aligned[series_idx][col_idx] else {
-                    continue;
                 };
-                if pct <= 0.0 || s.cores == 0 {
-                    continue;
-                }
-                #[allow(clippy::cast_precision_loss)]
-                let used_cores = (pct / 100.0) * (s.cores as f64);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let dots = ((used_cores / total_cores_f) * dot_height_f)
-                    .round()
-                    .max(1.0) as usize;
-                let end = (cursor + dots).min(dot_height);
-                for dot in col_dots.iter_mut().take(end).skip(cursor) {
-                    *dot = Some(series_idx);
-                }
-                cursor = end;
+                let col_dots = &mut grid[col_idx * dot_height..(col_idx + 1) * dot_height];
+                let samples = self
+                    .series
+                    .iter()
+                    .zip(cursors.iter_mut())
+                    .enumerate()
+                    .filter_map(|(series_idx, (s, h_cursor))| {
+                        let pct = h_cursor
+                            .sample_at(end, time_grid.bucket_ms)
+                            .and_then(cpu_pct)?;
+                        Some((series_idx, s.cores, pct))
+                    });
+                stack_column_cores(col_dots, samples, total_cores_f);
+            }
+        } else {
+            for col_idx in 0..num_cols {
+                let col_dots = &mut grid[col_idx * dot_height..(col_idx + 1) * dot_height];
+                let samples = self
+                    .series
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(series_idx, s)| {
+                        let pct = sample_pct_at_col(s.history, num_cols, col_idx)?;
+                        Some((series_idx, s.cores, pct))
+                    });
+                stack_column_cores(col_dots, samples, total_cores_f);
             }
         }
 
         let colors: Vec<Color> = self.series.iter().map(|s| s.color).collect();
-        blit_braille_cells(plot_area, buf, &column_owners, &colors, self.bg_style);
+        blit_braille_cells(plot_area, buf, &grid, dot_height, &colors, self.bg_style);
     }
 
     fn render_normalized(&self, area: Rect, buf: &mut Buffer) {
@@ -143,7 +155,7 @@ impl CpuChartWidget<'_> {
         let base_h = total_h / num_stripes;
         let rem_h = total_h % num_stripes;
         let mut y_cursor = area.y;
-        let colors: Vec<Color> = self.series.iter().map(|s| s.color).collect();
+        let mut col_dots: Vec<usize> = Vec::new();
 
         for (idx, s) in self.series[..num_stripes].iter().enumerate() {
             let stripe_h_usize = base_h + usize::from(idx < rem_h);
@@ -170,8 +182,9 @@ impl CpuChartWidget<'_> {
             #[allow(clippy::cast_precision_loss)]
             let dot_height_f = dot_height as f64;
 
-            let mut column_owners: Vec<Vec<Option<usize>>> = vec![vec![None; dot_height]; num_cols];
-            for (col_idx, col_dots) in column_owners.iter_mut().enumerate() {
+            col_dots.clear();
+            col_dots.resize(num_cols, 0);
+            for (col_idx, slot) in col_dots.iter_mut().enumerate() {
                 let Some(pct) = sample_pct_at_col(s.history, num_cols, col_idx) else {
                     continue;
                 };
@@ -180,15 +193,84 @@ impl CpuChartWidget<'_> {
                 }
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let dots = ((pct / 100.0) * dot_height_f).round().max(1.0) as usize;
-                let end = dots.min(dot_height);
-                for dot in col_dots.iter_mut().take(end) {
-                    *dot = Some(idx);
+                *slot = dots.min(dot_height);
+            }
+
+            for cell_y in 0..stripe_plot.height {
+                for cell_x in 0..stripe_plot.width {
+                    let mut mask = 0u8;
+                    for dx in 0..2 {
+                        let dots = col_dots[usize::from(cell_x) * 2 + dx];
+                        for dy_in_cell in 0..4 {
+                            let y_from_top = usize::from(cell_y) * 4 + dy_in_cell;
+                            if let Some(y_from_bottom) = dot_height.checked_sub(1 + y_from_top) {
+                                if y_from_bottom < dots {
+                                    mask |= braille_bit(dx, dy_in_cell);
+                                }
+                            }
+                        }
+                    }
+                    let bx = stripe_plot.x + cell_x;
+                    let by = stripe_plot.y + cell_y;
+                    if let Some(cell) = buf.cell_mut((bx, by)) {
+                        if mask == 0 {
+                            cell.set_char(' ').set_style(self.bg_style);
+                        } else {
+                            cell.set_char(braille_char(mask))
+                                .set_style(self.bg_style.fg(s.color));
+                        }
+                    }
                 }
             }
 
-            blit_braille_cells(stripe_plot, buf, &column_owners, &colors, self.bg_style);
-
             y_cursor = y_cursor.saturating_add(stripe_h);
+        }
+    }
+}
+
+/// Stacks one column's node CPU percentages into `col_dots` (bottom-up) using cumulative
+/// boundary rounding, with a stack-level 1-dot visibility floor colored by the busiest node.
+fn stack_column_cores(
+    col_dots: &mut [Option<u16>],
+    samples: impl IntoIterator<Item = (usize, usize, f64)>,
+    total_cores_f: f64,
+) {
+    let dot_height = col_dots.len();
+    #[allow(clippy::cast_precision_loss)]
+    let dot_height_f = dot_height as f64;
+    let mut cum_cores = 0.0f64;
+    let mut cursor = 0usize;
+    let mut max_used = 0.0f64;
+    let mut max_owner: Option<u16> = None;
+
+    for (series_idx, cores, pct) in samples {
+        if pct <= 0.0 || cores == 0 {
+            continue;
+        }
+        let Ok(owner) = u16::try_from(series_idx) else {
+            continue;
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let used_cores = (pct / 100.0) * (cores as f64);
+        if used_cores > max_used {
+            max_used = used_cores;
+            max_owner = Some(owner);
+        }
+        cum_cores += used_cores;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let edge = ((cum_cores / total_cores_f) * dot_height_f).round() as usize;
+        let end_y = edge.min(dot_height);
+        if end_y > cursor {
+            col_dots[cursor..end_y].fill(Some(owner));
+            cursor = end_y;
+        }
+    }
+
+    if cursor == 0 && cum_cores > 0.0 {
+        if let Some(owner) = max_owner {
+            if let Some(slot) = col_dots.first_mut() {
+                *slot = Some(owner);
+            }
         }
     }
 }
@@ -233,12 +315,10 @@ fn cpu_pct(sample: &NodeSample) -> Option<f64> {
 ///
 /// When samples carry timestamps, columns are equal time buckets shared by all nodes
 /// (newest at the right edge). Each node uses sample-and-hold, and is empty where its
-/// newest sample is stale (see `sample_at`). Without timestamps it falls back to index alignment.
+/// newest sample is stale. Without timestamps it falls back to index alignment.
+#[cfg_attr(not(test), allow(dead_code))]
 fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Option<f64>>> {
-    let has_ts = series
-        .iter()
-        .any(|s| s.history.iter().any(|x| x.timestamp_ms > 0));
-    if !has_ts {
+    let Some(grid) = TimeGrid::new(series.iter().map(|s| s.history)) else {
         return series
             .iter()
             .map(|s| {
@@ -247,22 +327,22 @@ fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Opt
                     .collect()
             })
             .collect();
-    }
-    let Some(grid) = TimeGrid::new(series.iter().map(|s| s.history)) else {
-        return vec![vec![None; num_cols]; series.len()];
     };
-    series
+    let mut out = vec![vec![None; num_cols]; series.len()];
+    let mut cursors: Vec<HistoryCursor<'_>> = series
         .iter()
-        .map(|s| {
-            (0..num_cols)
-                .map(|col| {
-                    let age = (num_cols - 1 - col) as u64;
-                    let end = grid.end_ms(age)?;
-                    sample_at(s.history, end, grid.bucket_ms).and_then(cpu_pct)
-                })
-                .collect()
-        })
-        .collect()
+        .map(|s| HistoryCursor::new(s.history))
+        .collect();
+    for col in (0..num_cols).rev() {
+        let age = (num_cols - 1 - col) as u64;
+        let Some(end) = grid.end_ms(age) else {
+            break;
+        };
+        for (row, h_cursor) in out.iter_mut().zip(cursors.iter_mut()) {
+            row[col] = h_cursor.sample_at(end, grid.bucket_ms).and_then(cpu_pct);
+        }
+    }
+    out
 }
 
 /// Index-aligned sample for column `col_idx` (newest at the right edge), for histories
@@ -295,11 +375,11 @@ fn sample_pct_at_col(
 fn blit_braille_cells(
     plot_area: Rect,
     buf: &mut Buffer,
-    column_owners: &[Vec<Option<usize>>],
+    grid: &[Option<u16>],
+    dot_height: usize,
     colors: &[Color],
     bg_style: Style,
 ) {
-    let dot_height = usize::from(plot_area.height) * 4;
     let mut counts = vec![0u8; colors.len()];
 
     for cell_y in 0..plot_area.height {
@@ -309,7 +389,8 @@ fn blit_braille_cells(
 
             for dx in 0..2 {
                 let col_idx = usize::from(cell_x) * 2 + dx;
-                let Some(col_dots) = column_owners.get(col_idx) else {
+                let start = col_idx * dot_height;
+                let Some(col_dots) = grid.get(start..start + dot_height) else {
                     continue;
                 };
                 for dy_in_cell in 0..4 {
@@ -319,7 +400,7 @@ fn blit_braille_cells(
                     };
                     if let Some(Some(owner)) = col_dots.get(y_from_bottom).copied() {
                         mask |= braille_bit(dx, dy_in_cell);
-                        if let Some(c) = counts.get_mut(owner) {
+                        if let Some(c) = counts.get_mut(usize::from(owner)) {
                             *c = c.saturating_add(1);
                         }
                     }
@@ -351,7 +432,7 @@ type ModeColumn = Option<[f64; CpuModes::COUNT]>;
 /// Builds one [`ModeColumn`] per chart column for a single node.
 ///
 /// With timestamps the columns are the same equal time buckets as the stacked chart
-/// ([`TimeGrid`]) with sample-and-hold ([`sample_at`]); without them it aligns by index.
+/// ([`TimeGrid`]) with sample-and-hold; without them it aligns by index.
 fn mode_columns(history: &VecDeque<NodeSample>, num_cols: usize) -> Vec<ModeColumn> {
     let modes_of = |s: &NodeSample| {
         s.cpu.as_ref().map(|c| {
@@ -364,22 +445,21 @@ fn mode_columns(history: &VecDeque<NodeSample>, num_cols: usize) -> Vec<ModeColu
             })
         })
     };
-    let has_ts = history.iter().any(|x| x.timestamp_ms > 0);
-    if !has_ts {
+    let Some(grid) = TimeGrid::new([history]) else {
         return (0..num_cols)
             .map(|c| sample_at_col(history, num_cols, c).and_then(modes_of))
             .collect();
-    }
-    let Some(grid) = TimeGrid::new([history]) else {
-        return vec![None; num_cols];
     };
-    (0..num_cols)
-        .map(|col| {
-            let age = (num_cols - 1 - col) as u64;
-            let end = grid.end_ms(age)?;
-            sample_at(history, end, grid.bucket_ms).and_then(modes_of)
-        })
-        .collect()
+    let mut out = vec![None; num_cols];
+    let mut cursor = HistoryCursor::new(history);
+    for col in (0..num_cols).rev() {
+        let age = (num_cols - 1 - col) as u64;
+        let Some(end) = grid.end_ms(age) else {
+            break;
+        };
+        out[col] = cursor.sample_at(end, grid.bucket_ms).and_then(modes_of);
+    }
+    out
 }
 
 /// Dots per mode for one column of `height` dots, in stacking order.
@@ -438,21 +518,27 @@ impl Widget for CpuModeChartWidget<'_> {
 
         let num_cols = usize::from(plot_area.width) * 2;
         let dot_height = usize::from(plot_area.height) * 4;
-        let mut column_owners: Vec<Vec<Option<usize>>> = vec![vec![None; dot_height]; num_cols];
-        for (col_dots, modes) in column_owners
-            .iter_mut()
-            .zip(mode_columns(self.history, num_cols))
-        {
+        let mut grid: Vec<Option<u16>> = vec![None; num_cols * dot_height];
+        for (col_idx, modes) in mode_columns(self.history, num_cols).into_iter().enumerate() {
             let Some(modes) = modes else { continue };
+            let col_dots = &mut grid[col_idx * dot_height..(col_idx + 1) * dot_height];
             let mut cursor = 0usize;
             for (mode_idx, dots) in stack_dots(&modes, dot_height).into_iter().enumerate() {
-                for dot in col_dots.iter_mut().skip(cursor).take(dots) {
-                    *dot = Some(mode_idx);
+                if let Ok(owner) = u16::try_from(mode_idx) {
+                    let end = (cursor + dots).min(dot_height);
+                    col_dots[cursor..end].fill(Some(owner));
                 }
                 cursor += dots;
             }
         }
-        blit_braille_cells(plot_area, buf, &column_owners, &self.colors, self.bg_style);
+        blit_braille_cells(
+            plot_area,
+            buf,
+            &grid,
+            dot_height,
+            &self.colors,
+            self.bg_style,
+        );
     }
 }
 
@@ -488,9 +574,9 @@ fn draw_pct_axis(buf: &mut Buffer, area: Rect, label_w: usize, style: Style) {
 }
 
 fn draw_right_aligned(buf: &mut Buffer, x: u16, y: u16, width: usize, text: &str, style: Style) {
-    let chars: Vec<char> = text.chars().collect();
-    let pad = width.saturating_sub(chars.len());
-    for (i, ch) in chars.into_iter().take(width).enumerate() {
+    let char_count = text.chars().count();
+    let pad = width.saturating_sub(char_count);
+    for (i, ch) in text.chars().take(width).enumerate() {
         let cx = x.saturating_add(u16::try_from(pad + i).unwrap_or(0));
         if let Some(cell) = buf.cell_mut((cx, y)) {
             cell.set_char(ch).set_style(style);
@@ -821,5 +907,86 @@ mod tests {
             })
             .count();
         assert!(nonempty >= 18, "only {nonempty} non-empty columns");
+    }
+
+    #[test]
+    fn stacked_cores_uses_cumulative_rounding_and_stack_floor() {
+        use super::{stack_column_cores, CpuChartWidget};
+        use crate::app::CpuViewMode;
+
+        // 7 idle nodes at 1% CPU on a 10-row (40-dot) chart must not inflate to 7 dots.
+        // Node 2 has 8 cores (used_cores = 0.08) vs 4 cores (0.04) on the others:
+        // sum = 0.32 / 32 * 40 = 0.4 -> rounds to 0, stack floor gives 1 dot owned by node 2.
+        let mut col = vec![None; 40];
+        let idle_samples = [
+            (0, 4, 1.0),
+            (1, 4, 1.0),
+            (2, 8, 1.0),
+            (3, 4, 1.0),
+            (4, 4, 1.0),
+            (5, 4, 1.0),
+            (6, 4, 1.0),
+        ];
+        stack_column_cores(&mut col, idle_samples, 32.0);
+        let filled: Vec<(usize, u16)> = col
+            .iter()
+            .enumerate()
+            .filter_map(|(y, owner)| owner.map(|o| (y, o)))
+            .collect();
+        assert_eq!(filled, vec![(0, 2)]);
+
+        // Also verify end-to-end widget rendering for 7 idle nodes on a 10-row area.
+        let colors = [
+            Color::Red,
+            Color::Green,
+            Color::Blue,
+            Color::Yellow,
+            Color::Magenta,
+            Color::Cyan,
+            Color::White,
+        ];
+        let histories: Vec<VecDeque<NodeSample>> = (0..7)
+            .map(|_| VecDeque::from([sample(2_000, 1.0), sample(4_000, 1.0)]))
+            .collect();
+        let cores_list = [4usize, 4, 8, 4, 4, 4, 4];
+        let series: Vec<CpuSeries<'_>> = histories
+            .iter()
+            .enumerate()
+            .map(|(i, h)| CpuSeries {
+                id: "node",
+                color: colors[i],
+                cores: cores_list[i],
+                history: h,
+            })
+            .collect();
+        let area = Rect::new(0, 0, 12, 10);
+        let mut buf = Buffer::empty(area);
+        CpuChartWidget {
+            series,
+            mode: CpuViewMode::StackedCores,
+            total_cores: 32,
+            axis_style: Style::default(),
+            bg_style: Style::default(),
+        }
+        .render(area, &mut buf);
+        // Rightmost cell (x = 11): rows 0..9 must be empty, bottom row (y = 9) has only
+        // bottom-row braille dots (`⣀`, both sub-columns have 1 dot) in node 2's color.
+        for y in 0..9 {
+            assert_eq!(buf[(11, y)].symbol(), " ", "row {y} should be empty");
+        }
+        assert_eq!(buf[(11, 9)].symbol(), "⣀");
+        assert_eq!(buf[(11, 9)].fg, Color::Blue);
+
+        // Multiple nodes summing to 50% of total cores stack to exactly round(0.5 * 40) = 20 dots.
+        let mut col50 = vec![None; 40];
+        let half_samples = [(0, 4, 50.0), (1, 4, 50.0), (2, 4, 50.0), (3, 4, 50.0)];
+        stack_column_cores(&mut col50, half_samples, 16.0);
+        let total_dots = col50.iter().filter(|d| d.is_some()).count();
+        assert_eq!(total_dots, 20);
+        assert_eq!(col50[0..5], [Some(0); 5]);
+        assert_eq!(col50[5..10], [Some(1); 5]);
+        assert_eq!(col50[10..15], [Some(2); 5]);
+        assert_eq!(col50[15..20], [Some(3); 5]);
+        assert!(col50[20..].iter().all(Option::is_none));
     }
 }
