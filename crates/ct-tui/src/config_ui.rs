@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::app::ViewStateSnapshot;
 use crate::theme::{Theme, ThemeColor};
 
 /// Minimum allowed sampling interval in seconds.
@@ -101,6 +102,8 @@ pub struct ConfigSnapshot {
     pub palette: String,
     /// Configured node entries in display order.
     pub nodes: Vec<ConfigNodeEntry>,
+    /// Current TUI view/layout settings persisted under `[view]`.
+    pub view: ViewStateSnapshot,
 }
 
 impl Default for ConfigSnapshot {
@@ -110,6 +113,7 @@ impl Default for ConfigSnapshot {
             theme: None,
             palette: "okabe-ito".to_owned(),
             nodes: Vec::new(),
+            view: ViewStateSnapshot::default(),
         }
     }
 }

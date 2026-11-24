@@ -1651,6 +1651,7 @@ fn config_tab_renders_cleanly_and_panic_free_on_tiny_terminal() {
                 color: None,
             },
         ],
+        ..ConfigSnapshot::default()
     };
     state = state.with_config_ui(ConfigUiState::new(
         snap,
@@ -1708,6 +1709,7 @@ fn config_tab_space_toggle_and_jk_reorder_emit_apply() {
                     color: None,
                 },
             ],
+            ..ConfigSnapshot::default()
         },
         Vec::new(),
         0,
@@ -1938,6 +1940,7 @@ fn config_tab_rejects_duplicate_node_names() {
                 color: None,
             },
         ],
+        ..ConfigSnapshot::default()
     };
     let suggestions = vec![SshSuggestionItem {
         host: "node-a".to_owned(),
@@ -2349,4 +2352,482 @@ fn tier_fallback_badge_renders_on_overview_and_node_tab() {
         node_a_tab.contains("UP (Tier0, agent too old)"),
         "missing too-old badge on node tab:\n{node_a_tab}"
     );
+}
+
+#[test]
+fn processes_seven_digit_pid_aligns_header_and_rows() {
+    let mut state = sample_processes_state();
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-a"),
+        processes: vec![
+            ct_proto::ProcessSample {
+                pid: 1,
+                ppid: 0,
+                uid: 0,
+                user: "root".to_owned(),
+                cpu_pct: 5.0,
+                mem_bytes: 16 * 1024 * 1024,
+                state: 'S',
+                command: "/sbin/init".to_owned(),
+                cgroup: None,
+            },
+            ct_proto::ProcessSample {
+                pid: 3_859_490,
+                ppid: 1,
+                uid: 1000,
+                user: "alice".to_owned(),
+                cpu_pct: 75.0,
+                mem_bytes: 128 * 1024 * 1024,
+                state: 'R',
+                command: "big-pid-worker".to_owned(),
+                cgroup: None,
+            },
+        ],
+    });
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    let screen = render_to_string(&state, 120, 30);
+
+    let header = screen
+        .lines()
+        .find(|l| l.contains("PID") && l.contains("USER") && l.contains("COMMAND"))
+        .expect("process header line missing");
+    let row_big = screen
+        .lines()
+        .find(|l| l.contains("big-pid-worker"))
+        .expect("7-digit PID row missing");
+    let row_init = screen
+        .lines()
+        .find(|l| l.contains("/sbin/init"))
+        .expect("PID 1 row missing");
+
+    let user_col_hdr = header.find("USER").unwrap();
+    let user_col_big = row_big.find("alice").unwrap();
+    let user_col_init = row_init.find("root").unwrap();
+    assert_eq!(user_col_hdr, user_col_big, "{header}\n{row_big}");
+    assert_eq!(user_col_hdr, user_col_init, "{header}\n{row_init}");
+
+    let cmd_col_hdr = header.find("COMMAND").unwrap();
+    let cmd_col_big = row_big.find("big-pid-worker").unwrap();
+    let cmd_col_init = row_init.find("/sbin/init").unwrap();
+    assert_eq!(cmd_col_hdr, cmd_col_big, "{header}\n{row_big}");
+    assert_eq!(cmd_col_hdr, cmd_col_init, "{header}\n{row_init}");
+}
+
+#[test]
+fn process_per_node_limit_n_key_limits_each_node_fairly() {
+    let mut state = TuiState::new(
+        vec![NodeId::new("node-a"), NodeId::new("node-b")],
+        Theme::btop_default(),
+    );
+    let mk = |pid: u32, cpu: f64, cmd: &str| ct_proto::ProcessSample {
+        pid,
+        ppid: 1,
+        uid: 0,
+        user: "root".to_owned(),
+        cpu_pct: cpu,
+        mem_bytes: 16 * 1024 * 1024,
+        state: 'S',
+        command: cmd.to_owned(),
+        cgroup: None,
+    };
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-a"),
+        processes: vec![
+            mk(101, 90.0, "a-top1"),
+            mk(102, 80.0, "a-top2"),
+            mk(103, 10.0, "a-low3"),
+            mk(104, 5.0, "a-low4"),
+        ],
+    });
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-b"),
+        processes: vec![
+            mk(201, 30.0, "b-top1"),
+            mk(202, 20.0, "b-top2"),
+            mk(203, 2.0, "b-low3"),
+        ],
+    });
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    assert_eq!(state.proc_per_node_limit, None);
+
+    // Cycle `n`: None -> 1 -> 2 -> 3 -> 5 -> None.
+    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(state.proc_per_node_limit, Some(1));
+    let s1 = render_to_string(&state, 120, 30);
+    assert!(s1.contains("Processes (2)"), "{s1}");
+    assert!(s1.contains("[top 1/node]"), "{s1}");
+    assert!(s1.contains("a-top1"));
+    assert!(s1.contains("b-top1"));
+    assert!(!s1.contains("a-top2"));
+    assert!(!s1.contains("b-top2"));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(state.proc_per_node_limit, Some(2));
+    let s2 = render_to_string(&state, 120, 30);
+    assert!(s2.contains("Processes (4)"), "{s2}");
+    assert!(s2.contains("[top 2/node]"), "{s2}");
+    assert!(s2.contains("a-top1") && s2.contains("a-top2"));
+    assert!(s2.contains("b-top1") && s2.contains("b-top2"));
+    assert!(!s2.contains("a-low3"));
+    assert!(!s2.contains("b-low3"));
+
+    // Also verify tree mode respects per-node limit.
+    state.handle_key(KeyEvent::from(KeyCode::Char('T')));
+    let s2_tree = render_to_string(&state, 120, 30);
+    assert!(s2_tree.contains("Processes (4)"), "{s2_tree}");
+    assert!(s2_tree.contains("a-top2") && s2_tree.contains("b-top2"));
+    assert!(!s2_tree.contains("a-low3"));
+    state.handle_key(KeyEvent::from(KeyCode::Char('T')));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(state.proc_per_node_limit, Some(3));
+    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(state.proc_per_node_limit, Some(5));
+    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(state.proc_per_node_limit, None);
+    let s_all = render_to_string(&state, 120, 30);
+    assert!(s_all.contains("Processes (7)"), "{s_all}");
+    assert!(!s_all.contains("[top "), "{s_all}");
+}
+
+#[test]
+fn process_basename_b_key_strips_exe_path_and_keeps_args_and_kthreads() {
+    let mut state = TuiState::new(vec![NodeId::new("node-a")], Theme::btop_default());
+    let mk = |pid: u32, ppid: u32, cpu: f64, mem: u64, cmd: &str| ct_proto::ProcessSample {
+        pid,
+        ppid,
+        uid: 0,
+        user: "root".to_owned(),
+        cpu_pct: cpu,
+        mem_bytes: mem,
+        state: 'S',
+        command: cmd.to_owned(),
+        cgroup: None,
+    };
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-a"),
+        processes: vec![
+            mk(
+                10,
+                1,
+                40.0,
+                64 * 1024 * 1024,
+                "/usr/lib/jvm/java-25/bin/java -Xmx4G -jar /opt/srv/app.jar",
+            ),
+            mk(20, 1, 15.0, 16 * 1024 * 1024, "/usr/bin/ceph-osd -n osd.0"),
+            mk(30, 2, 1.0, 0, "[kworker/0:1-events]"),
+            mk(40, 1, 0.5, 8 * 1024 * 1024, "python3 /srv/app/worker.py"),
+        ],
+    });
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    assert!(!state.proc_basename);
+
+    let full = render_to_string(&state, 140, 30);
+    assert!(full.contains("/usr/lib/jvm/java-25/bin/java -Xmx4G -jar /opt/srv/app.jar"));
+    assert!(full.contains("[kworker/0:1-events]"));
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('b')));
+    assert!(state.proc_basename);
+    let base = render_to_string(&state, 140, 30);
+    assert!(base.contains("[base]"), "{base}");
+    assert!(base.contains("java -Xmx4G -jar /opt/srv/app.jar"), "{base}");
+    assert!(!base.contains("/usr/lib/jvm/java-25/bin/java"), "{base}");
+    assert!(base.contains("ceph-osd -n osd.0"), "{base}");
+    assert!(!base.contains("/usr/bin/ceph-osd"), "{base}");
+    assert!(base.contains("[kworker/0:1-events]"), "{base}");
+    assert!(base.contains("python3 /srv/app/worker.py"), "{base}");
+
+    // Toggle off restores full paths.
+    state.handle_key(KeyEvent::from(KeyCode::Char('b')));
+    assert!(!state.proc_basename);
+    let restored = render_to_string(&state, 140, 30);
+    assert!(restored.contains("/usr/bin/ceph-osd -n osd.0"));
+}
+
+#[test]
+fn containers_kind_filter_f_key_filters_kinds_and_promotes_nested_children() {
+    let mut state = sample_cgroups_state();
+    assert_eq!(state.cgroup_kind_filter, ct_tui::CgroupKindFilter::All);
+
+    // Cycle `f` -> IncusLxc.
+    state.handle_key(KeyEvent::from(KeyCode::Char('f')));
+    assert_eq!(state.cgroup_kind_filter, ct_tui::CgroupKindFilter::IncusLxc);
+    let s_incus = render_to_string(&state, 120, 30);
+    assert!(
+        s_incus.contains("Containers (1) [grp:none] [cpu↓] [kind:incus]"),
+        "{s_incus}"
+    );
+    assert!(s_incus.contains("web-01"));
+    assert!(!s_incus.contains("api-proxy"));
+    assert!(!s_incus.contains("deadbeef1234"));
+    assert!(!s_incus.contains("ssh.service"));
+
+    // Cycle `f` -> Docker (nested under web-01; parent filtered out -> promoted to root).
+    state.handle_key(KeyEvent::from(KeyCode::Char('f')));
+    assert_eq!(state.cgroup_kind_filter, ct_tui::CgroupKindFilter::Docker);
+    let s_docker = render_to_string(&state, 120, 30);
+    assert!(
+        s_docker.contains("Containers (1) [grp:none] [cpu↓] [kind:docker]"),
+        "{s_docker}"
+    );
+    assert!(s_docker.contains("api-proxy"));
+    assert!(!s_docker.contains("└─ api-proxy"), "{s_docker}");
+    assert!(!s_docker.contains("web-01"));
+
+    // Cycle `f` -> Podman.
+    state.handle_key(KeyEvent::from(KeyCode::Char('f')));
+    assert_eq!(state.cgroup_kind_filter, ct_tui::CgroupKindFilter::Podman);
+    let s_podman = render_to_string(&state, 120, 30);
+    assert!(s_podman.contains("[kind:podman]"), "{s_podman}");
+    assert!(s_podman.contains("deadbeef1234"));
+    assert!(!s_podman.contains("web-01"));
+
+    // Cycle `f` -> Nspawn (0 matches) -> Kubernetes (0 matches): shows empty-match message.
+    state.handle_key(KeyEvent::from(KeyCode::Char('f')));
+    assert_eq!(state.cgroup_kind_filter, ct_tui::CgroupKindFilter::Nspawn);
+    let s_empty = render_to_string(&state, 120, 30);
+    assert!(s_empty.contains("(no matching containers)"), "{s_empty}");
+    assert!(!s_empty.contains("waiting for container scan"), "{s_empty}");
+
+    // Remaining cycles return to All.
+    for expected in [
+        ct_tui::CgroupKindFilter::Kubernetes,
+        ct_tui::CgroupKindFilter::SystemdUnit,
+        ct_tui::CgroupKindFilter::SystemdUser,
+        ct_tui::CgroupKindFilter::All,
+    ] {
+        state.handle_key(KeyEvent::from(KeyCode::Char('f')));
+        assert_eq!(state.cgroup_kind_filter, expected);
+    }
+}
+
+fn find_text_xy(buf: &Buffer, needle: &str) -> (usize, usize) {
+    let s = buffer_to_string(buf);
+    for (y, line) in s.lines().enumerate() {
+        if let Some(byte_idx) = line.find(needle) {
+            let col = line[..byte_idx].chars().count();
+            return (col, y);
+        }
+    }
+    panic!("missing {needle} in:\n{s}");
+}
+
+fn side_pane_sample_cgroups() -> Vec<ct_proto::CgroupSample> {
+    vec![
+        make_cgroup_sample(
+            "/lxc.payload.web-01",
+            ct_proto::CgroupKind::IncusLxc,
+            "web-01",
+            None,
+            None,
+            33.0,
+            256,
+            (0.0, 0.0),
+            10,
+            ct_proto::CgroupNet::Host,
+        ),
+        make_cgroup_sample(
+            "/system.slice/ssh.service",
+            ct_proto::CgroupKind::SystemdUnit,
+            "ssh.service",
+            None,
+            None,
+            1.0,
+            8,
+            (0.0, 0.0),
+            2,
+            ct_proto::CgroupNet::Host,
+        ),
+    ]
+}
+
+#[test]
+fn overview_side_pane_processes_layout_controls_and_tiny_sizes() {
+    let mut state = sample_processes_state();
+    state.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Processes);
+
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-a"),
+        processes: vec![
+            ct_proto::ProcessSample {
+                pid: 42,
+                ppid: 1,
+                uid: 1000,
+                user: "alice".to_owned(),
+                cpu_pct: 65.5,
+                mem_bytes: 128 * 1024 * 1024,
+                state: 'R',
+                command: "/usr/bin/python3 -m worker".to_owned(),
+                cgroup: None,
+            },
+            ct_proto::ProcessSample {
+                pid: 99,
+                ppid: 42,
+                uid: 1000,
+                user: "alice".to_owned(),
+                cpu_pct: 5.0,
+                mem_bytes: 32 * 1024 * 1024,
+                state: 'S',
+                command: "/usr/bin/helper".to_owned(),
+                cgroup: None,
+            },
+        ],
+    });
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-b"),
+        processes: vec![ct_proto::ProcessSample {
+            pid: 10,
+            ppid: 1,
+            uid: 0,
+            user: "root".to_owned(),
+            cpu_pct: 25.0,
+            mem_bytes: 512 * 1024 * 1024,
+            state: 'S',
+            command: "postgres: writer".to_owned(),
+            cgroup: None,
+        }],
+    });
+
+    let buf_procs = render_to_buffer(&state, 120, 36);
+    let screen_procs = buffer_to_string(&buf_procs);
+    let (cpu_col, cpu_row) = find_text_xy(&buf_procs, "CPU [stacked]");
+    let (pane_col, pane_row) = find_text_xy(&buf_procs, "Processes (3)");
+    let (mem_col, mem_row) = find_text_xy(&buf_procs, "Memory");
+    assert_eq!(cpu_row, pane_row, "{screen_procs}");
+    assert!(pane_col > cpu_col, "{screen_procs}");
+    assert!(pane_row < mem_row, "{screen_procs}");
+    assert!(mem_col >= pane_col.saturating_sub(2), "{screen_procs}");
+
+    // `n` and `b` controls work directly on Processes side pane.
+    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('b')));
+    let screen_procs_opts = render_to_string(&state, 120, 36);
+    assert!(
+        screen_procs_opts.contains("Processes (2)"),
+        "{screen_procs_opts}"
+    );
+    assert!(
+        screen_procs_opts.contains("python3 -m worker"),
+        "{screen_procs_opts}"
+    );
+    assert!(
+        !screen_procs_opts.contains("/usr/bin/python3"),
+        "{screen_procs_opts}"
+    );
+
+    // Tiny terminal sizes (including 20x5 and threshold 76x5) stay panic-free.
+    for (w, h) in [(0, 0), (1, 1), (20, 5), (75, 24), (76, 5), (76, 10)] {
+        let _ = render_to_string(&state, w, h);
+    }
+}
+
+#[test]
+fn overview_side_pane_containers_layout_kind_filter_and_tiny_sizes() {
+    let mut state = sample_processes_state();
+    state.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Containers);
+
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: side_pane_sample_cgroups(),
+    });
+
+    let buf_cg = render_to_buffer(&state, 120, 36);
+    let (cpu_left, cpu_top) = find_text_xy(&buf_cg, "CPU [stacked]");
+    let (pane_left, pane_top) = find_text_xy(&buf_cg, "Containers (2)");
+    let (_, mem_top) = find_text_xy(&buf_cg, "Memory");
+    assert_eq!(cpu_top, pane_top);
+    assert!(pane_left > cpu_left);
+    assert!(pane_top < mem_top);
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('f')));
+    assert_eq!(state.cgroup_kind_filter, ct_tui::CgroupKindFilter::IncusLxc);
+    let screen_cg_filtered = render_to_string(&state, 120, 36);
+    assert!(
+        screen_cg_filtered.contains("Containers (1)"),
+        "{screen_cg_filtered}"
+    );
+    assert!(
+        screen_cg_filtered.contains("[kind:incus]"),
+        "{screen_cg_filtered}"
+    );
+    assert!(screen_cg_filtered.contains("web-01"));
+    assert!(!screen_cg_filtered.contains("ssh.service"));
+
+    for (w, h) in [(0, 0), (1, 1), (20, 5), (75, 24), (76, 5), (76, 10)] {
+        let _ = render_to_string(&state, w, h);
+    }
+
+    state.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Off);
+}
+
+#[test]
+fn overview_side_pane_toggles_watch_channels_and_clears_caches() {
+    let (proc_tx, proc_rx) = tokio::sync::watch::channel(false);
+    let (cg_tx, cg_rx) = tokio::sync::watch::channel(false);
+
+    let mut state = sample_processes_state();
+    state.set_proc_visible_tx(proc_tx);
+    state.set_cgroup_visible_tx(cg_tx);
+    assert!(!*proc_rx.borrow());
+    assert!(!*cg_rx.borrow());
+
+    // `v`: Off -> Processes enables proc watch, keeps cgroup watch off.
+    state.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Processes);
+    assert!(*proc_rx.borrow());
+    assert!(!*cg_rx.borrow());
+
+    // `v`: Processes -> Containers disables proc watch, clears proc cache, enables cgroup watch.
+    state.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Containers);
+    assert!(!*proc_rx.borrow());
+    assert!(*cg_rx.borrow());
+    assert_eq!(state.nodes[&NodeId::new("node-a")].processes, []);
+
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: vec![make_cgroup_sample(
+            "/lxc.payload.web-01",
+            ct_proto::CgroupKind::IncusLxc,
+            "web-01",
+            None,
+            None,
+            33.0,
+            256,
+            (0.0, 0.0),
+            10,
+            ct_proto::CgroupNet::Host,
+        )],
+    });
+
+    // `p` while Containers side pane is active enables proc watch, stops cgroup watch, and blocks `v`.
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    assert!(state.show_processes);
+    assert!(*proc_rx.borrow());
+    assert!(!*cg_rx.borrow());
+    state.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Containers);
+
+    // Closing `p` restores Containers side pane cgroup watch.
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    assert!(!state.show_processes);
+    assert!(!*proc_rx.borrow());
+    assert!(*cg_rx.borrow());
+
+    // Switching to Config tab disables cgroup watch; returning to Overview re-enables it.
+    state.select_tab(state.config_tab_index());
+    assert!(!*cg_rx.borrow());
+    state.select_tab(0);
+    assert!(*cg_rx.borrow());
+
+    // `v`: Containers -> Off disables cgroup watch and clears cgroup cache.
+    state.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Off);
+    assert!(!*proc_rx.borrow());
+    assert!(!*cg_rx.borrow());
+    assert_eq!(state.nodes[&NodeId::new("node-a")].cgroups, []);
 }

@@ -1,34 +1,33 @@
 ---
 source: crates/ct-tui/tests/view_snapshots.rs
-assertion_line: 272
 ---
  [All] ■ node-a  Containers   Config  │ UP (Tier0) │ up 3d 4h 15m │ load 1.25 / 0.90 / 0.50 │ 6.12.…
 ╭─┐CPU┌────────────────────────────────────────────────────────────────────────────────────────────╮
 │total  45.3%  user  27.2%  sys  13.6%  iowait   2.3%                                              │
-│100%                                                                                              │
-│                                                                                                  │
-│                  ╭─┐Help┌─────────────────────────────────────────────────────╮                  │
-│     ⡀   ⣀   ⢀⡀   │Tab / →      Next tab (All / node)                          │ ⢀⡀   ⣀    ⡀   ⢀⡀ │
-│ 50% ⣿⣷⣴⣿⣿⣿⣦⣾⣿⣿⣷⣴⣿│BackTab / ←  Previous tab                                   │⣾⣿⣿⣷⣴⣾⣿⣿⣦⣶⣿⣿⣷⣦⣾⣿⣿⣶│
-│     ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│1..9         Jump to tab 1..9                               │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
-│     ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│c            Toggle CPU stacked / normalized                │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
-│  0% ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│p            Toggle merged process table                    │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
-╰──────────────────│s / r        Cycle / reverse process sort                   │──────────────────╯
+│100%              ╭─┐Help┌─────────────────────────────────────────────────────╮                  │
+│                  │Tab / →      Next tab (All / node)                          │                  │
+│                  │BackTab / ←  Previous tab                                   │                  │
+│     ⡀   ⣀   ⢀⡀   │1..9         Jump to tab 1..9                               │ ⢀⡀   ⣀    ⡀   ⢀⡀ │
+│ 50% ⣿⣷⣴⣿⣿⣿⣦⣾⣿⣿⣷⣴⣿│c            Toggle CPU stacked / normalized                │⣾⣿⣿⣷⣴⣾⣿⣿⣦⣶⣿⣿⣷⣦⣾⣿⣿⣶│
+│     ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│v            Cycle side pane (off/procs/containers)         │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
+│     ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│p            Toggle merged process table                    │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
+│  0% ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│n / b        Processes: top-N/node / basename               │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
+╰──────────────────│s / r        Cycle / reverse sort                           │──────────────────╯
 ╭─┐Cores┌──────────│/            Filter processes (Enter/Esc)                   │──────────────────╮
 │ 0 [■■□□□□□□□□□]  │T            Toggle per-node process tree                   │ 23.3GiB / 64.0GiB│
 │ 2 [■■■■■■■■□□□]  │x            Show/hide kernel threads in tree (T)           │ 512.0MiB / 8.0GiB│
-│ 4 [■■■■■■■■□□□]  │g / ↑↓ / ⏎   Containers: group / select / procs             │                  │
-│ 6 [■■□□□□□□□□□]  │PgUp / PgDn  Containers: page up / down (10 rows)           │                  │
-│ 8 [■■■□□□□□□□□]  │Space / J/K  Config: toggle / reorder node                  │                  │
-│10 [■■■■■■■■■□□]  │a/e/g/d/s    Config: add/edit/global/del/save               │                  │
-╰──────────────────│t            Cycle color theme                              │──────────────────╯
-╭─┐Net┌────────────│? / h        Toggle this help overlay                       │──────────────────╮
-│▲ 257.8KiB/s ▼ 0B/│Esc          Close help overlay                             │8MiB/s  30.0%     │
-│   2.8MiB/s       │q / Ctrl-C   Quit clustertop                                │                  │
-│                  │Press Esc or ? to close                                     │2KiB/s   3.0%     │
-│            ⣤⣄⣀⣀⣠⣤╰────────────────────────────────────────────────────────────╯                  │
-│       0B/s ⣿⣿⣿⠏⢻⣿⣿⣿⠉⣿⣿⣿⡏⢹⣿⣿⣿⠉⣿⣿⣿⡟⠹⣿⣿⣿⠋⢿⣿⣿⡟⠹⣿⣿⣿⠃││                                                │
-│            ⠹⣿⡟  ⢿⣿⠃ ⠸⣿⡿  ⢿⣿⠇ ⠘⣿⡿  ⢻⣿⠏ ⠘⣿⣿⠁ ⢻⣿⡏ ││                                                │
+│ 4 [■■■■■■■■□□□]  │f            Containers: filter by kind                     │                  │
+│ 6 [■■□□□□□□□□□]  │g / ↑↓ / ⏎   Containers: group / select / procs             │                  │
+│ 8 [■■■□□□□□□□□]  │PgUp / PgDn  Containers: page up / down (10 rows)           │                  │
+│10 [■■■■■■■■■□□]  │Space / J/K  Config: toggle / reorder node                  │                  │
+╰──────────────────│a/e/g/d/s    Config: add/edit/global/del/save               │──────────────────╯
+╭─┐Net┌────────────│t            Cycle color theme                              │──────────────────╮
+│▲ 257.8KiB/s ▼ 0B/│W            Save config and view layout                    │8MiB/s  30.0%     │
+│   2.8MiB/s       │? / h        Toggle this help overlay                       │                  │
+│                  │Esc          Close help overlay                             │2KiB/s   3.0%     │
+│            ⣤⣄⣀⣀⣠⣤│q / Ctrl-C   Quit clustertop                                │                  │
+│       0B/s ⣿⣿⣿⠏⢻⣿│Press Esc or ? to close                                     │                  │
+│            ⠹⣿⡟  ⢿╰────────────────────────────────────────────────────────────╯                  │
 │   2.8MiB/s  ⢻⠁  ⠘⡏   ⢻⠁  ⠈⡟   ⢹⠃  ⠈⡟   ⠹⠃   ⠿  ││                                                │
 ╰────────────────────────────────────────────────╯╰────────────────────────────────────────────────╯
  q quit  ? help  Tab/1-9 tabs  c cpu  p procs  t theme │ theme: btop-default

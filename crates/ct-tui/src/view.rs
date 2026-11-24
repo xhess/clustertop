@@ -1,5 +1,6 @@
 //! Pure ratatui rendering functions for the multi-node TUI.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -14,10 +15,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{CgroupGroup, CgroupSort, CpuViewMode, NodeView, ProcSort, TuiState};
+use crate::app::{
+    CgroupGroup, CgroupKey, CgroupKindFilter, CgroupSort, CpuViewMode, NodeView, ProcSort,
+    SidePaneMode, TuiState,
+};
 use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditNodeField};
 use crate::cpu_chart::{CpuChartWidget, CpuModeChartWidget, CpuSeries};
-use crate::net_chart::{aggregate_net_stats, NetChartWidget};
+use crate::net_chart::{compute_net, split_net_plot_area, PreparedNetChart};
 use crate::theme::{Theme, ThemeColor};
 use crate::ui_kit::{self as ui, Skin};
 
@@ -310,7 +314,20 @@ fn render_body(frame: &mut Frame, area: Rect, state: &TuiState) {
         .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(body_area);
 
-    render_cpu_panel(frame, rows[0], state);
+    if state.side_pane != SidePaneMode::Off && rows[0].width >= 76 {
+        let top_split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[0]);
+        render_cpu_panel(frame, top_split[0], state);
+        match state.side_pane {
+            SidePaneMode::Off => unreachable!(),
+            SidePaneMode::Processes => render_side_processes_panel(frame, top_split[1], state),
+            SidePaneMode::Containers => render_side_containers_panel(frame, top_split[1], state),
+        }
+    } else {
+        render_cpu_panel(frame, rows[0], state);
+    }
 
     let bottom = rows[1];
     if bottom.height < 3 {
@@ -1225,7 +1242,33 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let agg = aggregate_net_stats(&histories);
+    if inner.height == 1 {
+        let (agg, _, _) = compute_net(&histories, true, 0);
+        let tx_color = tc(theme.title_accent, truecolor);
+        let rx_color = tc(theme.mem_bar, truecolor);
+        let summary = Line::from(vec![
+            Span::styled("▲", Style::default().fg(tx_color)),
+            Span::styled(format!(" {} ", ui::rate(agg.cur_tx)), skin.fg()),
+            Span::styled("▼", Style::default().fg(rx_color)),
+            Span::styled(format!(" {}", ui::rate(agg.cur_rx)), skin.fg()),
+            Span::styled(
+                format!("  pk ▲{} ▼{}", ui::rate(agg.peak_tx), ui::rate(agg.peak_rx)),
+                skin.muted(),
+            ),
+        ]);
+        let summary = ui::clip_line(summary, usize::from(inner.width));
+        frame.render_widget(Paragraph::new(summary), inner);
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+
+    let (plot_area, draw_axis, axis_w) = split_net_plot_area(chunks[1]);
+    let num_cols = usize::from(plot_area.width) * 2;
+    let (agg, col_rates, max_rate) = compute_net(&histories, true, num_cols);
     let tx_color = tc(theme.title_accent, truecolor);
     let rx_color = tc(theme.mem_bar, truecolor);
 
@@ -1241,20 +1284,14 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     ]);
     let summary = ui::clip_line(summary, usize::from(inner.width));
 
-    if inner.height == 1 {
-        frame.render_widget(Paragraph::new(summary), inner);
-        return;
-    }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
-
     frame.render_widget(Paragraph::new(summary), chunks[0]);
     frame.render_widget(
-        NetChartWidget {
-            histories,
+        PreparedNetChart {
+            plot_area,
+            draw_axis,
+            axis_w,
+            col_rates: &col_rates,
+            max_rate,
             tx_color,
             rx_color,
             axis_style: skin.muted(),
@@ -1548,6 +1585,11 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         ui::filter_line(&skin, &state.cgroup_filter)
     } else if state.proc_filter_active && !state.is_config_tab() && !state.is_containers_tab() {
         ui::filter_line(&skin, &state.proc_filter)
+    } else if state.is_overview_or_node_tab()
+        && !state.show_processes
+        && state.side_pane != SidePaneMode::Off
+    {
+        side_pane_footer_line(&skin, state, usize::from(area.width))
     } else {
         let mode = if state.is_config_tab() {
             ui::KeyMode::Config
@@ -1571,6 +1613,50 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             .style(Style::default().bg(tc(theme.bg, truecolor))),
         area,
     );
+}
+
+fn side_pane_footer_line(skin: &Skin<'_>, state: &TuiState, width: usize) -> Line<'static> {
+    let mut pairs: Vec<(&'static str, &'static str)> = vec![
+        ("q", "quit"),
+        ("?", "help"),
+        ("Tab/1-9", "tabs"),
+        ("c", "cpu"),
+        ("p", "procs"),
+        ("v", "view"),
+    ];
+    match state.side_pane {
+        SidePaneMode::Processes => {
+            pairs.extend([
+                ("s", "sort"),
+                ("r", "rev"),
+                ("n", "top"),
+                ("b", "base"),
+                ("/", "filter"),
+            ]);
+            if state.proc_cgroup_filter.is_some() {
+                pairs.push(("Esc", "clear cg"));
+            }
+        }
+        SidePaneMode::Containers => {
+            pairs.extend([("f", "kind"), ("s", "sort"), ("r", "rev"), ("/", "filter")]);
+        }
+        SidePaneMode::Off => {}
+    }
+    pairs.push(("t", "theme"));
+
+    let mut spans = Vec::with_capacity(pairs.len() * 2 + 2);
+    for (i, (key, label)) in pairs.iter().enumerate() {
+        let lead = if i == 0 { " " } else { "  " };
+        spans.push(Span::styled(format!("{lead}{key}"), skin.key()));
+        spans.push(Span::styled(format!(" {label}"), skin.muted()));
+    }
+    let hints_w: usize = spans.iter().map(Span::width).sum();
+    let theme_text = format!("theme: {}", state.theme.name);
+    if hints_w + 3 + theme_text.chars().count() <= width {
+        spans.push(Span::styled(" │ ", skin.border()));
+        spans.push(Span::styled(theme_text, skin.muted()));
+    }
+    Line::from(spans)
 }
 
 fn render_help_overlay(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -1618,19 +1704,56 @@ struct ProcRow<'a> {
     prefix: String,
 }
 
-fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let theme = &state.theme;
-    let truecolor = state.truecolor;
-    let visible = visible_nodes(state);
-    let rows = build_process_rows(&visible, state);
+#[inline]
+const fn decimal_digits(mut n: u32) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut d = 0usize;
+    while n > 0 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
 
+fn shorten_command_basename(cmd: &str) -> Cow<'_, str> {
+    if cmd.is_empty() || (cmd.starts_with('[') && cmd.contains(']')) {
+        return Cow::Borrowed(cmd);
+    }
+    let split_at = cmd.find(char::is_whitespace);
+    let (exe, rest) = match split_at {
+        Some(0) => return Cow::Borrowed(cmd),
+        Some(idx) => (&cmd[..idx], &cmd[idx..]),
+        None => (cmd, ""),
+    };
+    let Some((_, base)) = exe.rsplit_once('/') else {
+        return Cow::Borrowed(cmd);
+    };
+    if base.is_empty() {
+        return Cow::Borrowed(cmd);
+    }
+    if rest.is_empty() {
+        Cow::Borrowed(base)
+    } else {
+        Cow::Owned(format!("{base}{rest}"))
+    }
+}
+
+fn process_panel_title(state: &TuiState, total_rows: usize) -> String {
     let dir_arrow = if state.proc_sort_desc { "↓" } else { "↑" };
     let mut title = format!(
         "Processes ({}) [{}{}]",
-        rows.len(),
+        total_rows,
         state.proc_sort.label(),
         dir_arrow
     );
+    if let Some(limit) = state.proc_per_node_limit {
+        let _ = write!(title, " [top {limit}/node]");
+    }
+    if state.proc_basename {
+        title.push_str(" [base]");
+    }
     if state.proc_tree {
         title.push_str(if state.proc_show_kthreads {
             " [tree +kthreads]"
@@ -1646,6 +1769,63 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else if !state.proc_filter.is_empty() {
         let _ = write!(title, " [/{}]", state.proc_filter);
     }
+    title
+}
+
+fn empty_processes_message(
+    state: &TuiState,
+    visible: &[(usize, &NodeId, &NodeView)],
+) -> &'static str {
+    let has_any_procs = visible.iter().any(|(_, _, v)| !v.processes.is_empty());
+    if state.proc_filter.is_empty() && state.proc_cgroup_filter.is_none() && !has_any_procs {
+        " (waiting for process scan...)"
+    } else {
+        " (no matching processes)"
+    }
+}
+
+fn empty_cgroups_message(
+    state: &TuiState,
+    visible: &[(usize, &NodeId, &NodeView)],
+) -> &'static str {
+    let has_any_cgroups = visible.iter().any(|(_, _, v)| !v.cgroups.is_empty());
+    if state.cgroup_filter.is_empty()
+        && state.cgroup_kind_filter == CgroupKindFilter::All
+        && !has_any_cgroups
+    {
+        " (waiting for container scan...)"
+    } else {
+        " (no matching containers)"
+    }
+}
+
+fn format_proc_command<'a>(row: &ProcRow<'a>, basename: bool) -> Cow<'a, str> {
+    let base: Cow<'a, str> = if basename {
+        shorten_command_basename(&row.proc.command)
+    } else {
+        Cow::Borrowed(row.proc.command.as_str())
+    };
+    if row.prefix.is_empty() {
+        base
+    } else {
+        Cow::Owned(format!("{}{}", row.prefix, base))
+    }
+}
+
+fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let visible = visible_nodes(state);
+    // `ui::panel` uses `Borders::ALL` (2 border rows); 1 more row is the column header.
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2);
+    let max_rows = if inner_w < 12 || inner_h == 0 {
+        0
+    } else {
+        usize::from(inner_h.saturating_sub(1))
+    };
+    let (rows, total_rows) = build_process_rows(&visible, state, max_rows);
+    let title = process_panel_title(state, total_rows);
 
     let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
@@ -1657,6 +1837,13 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let show_node_col = state.active_tab == 0;
     let node_w = node_col_width(state);
+    let pid_w = rows
+        .iter()
+        .take(max_rows)
+        .map(|r| decimal_digits(r.proc.pid))
+        .max()
+        .unwrap_or(6)
+        .max(6);
     let hdr_style = Style::default()
         .fg(tc(theme.title_accent, truecolor))
         .add_modifier(Modifier::BOLD);
@@ -1666,24 +1853,19 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = if show_node_col {
         format!(
-            "{:<node_w$} {:>6} {:<8} {:>6} {:>9} {} {}",
+            "{:<node_w$} {:>pid_w$} {:<8} {:>6} {:>9} {} {}",
             "NODE", "PID", "USER", "CPU%", "MEM", "S", "COMMAND"
         )
     } else {
         format!(
-            "{:>6} {:<8} {:>6} {:>9} {} {}",
+            "{:>pid_w$} {:<8} {:>6} {:>9} {} {}",
             "PID", "USER", "CPU%", "MEM", "S", "COMMAND"
         )
     };
     lines.push(Line::from(Span::styled(header, hdr_style)));
 
-    let max_rows = usize::from(inner.height.saturating_sub(1));
-    if rows.is_empty() && max_rows > 0 {
-        let msg = if state.proc_filter.is_empty() && state.proc_cgroup_filter.is_none() {
-            " (waiting for process scan...)"
-        } else {
-            " (no matching processes)"
-        };
+    if total_rows == 0 && max_rows > 0 {
+        let msg = empty_processes_message(state, &visible);
         lines.push(Line::from(Span::styled(msg, muted_style)));
     } else {
         for row in rows.into_iter().take(max_rows) {
@@ -1691,9 +1873,9 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             let cpu_s = ui::fit_right(&ui::pct_unbounded(p.cpu_pct), 6);
             let mem_s = ui::fit_right(&ui::bytes(p.mem_bytes), 9);
             let user_s = ui::fit(&p.user, 8);
-            let cmd_s = format!("{}{}", row.prefix, p.command);
+            let cmd_s = format_proc_command(&row, state.proc_basename);
 
-            let mut spans = Vec::with_capacity(6);
+            let mut spans = Vec::with_capacity(3);
             if show_node_col {
                 let node_color = state.node_color(row.node, row.node_idx);
                 spans.push(Span::styled(
@@ -1702,9 +1884,80 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
                 ));
             }
             spans.push(Span::styled(
-                format!("{:>6} {} {} {} {} ", p.pid, user_s, cpu_s, mem_s, p.state),
+                format!(
+                    "{:>pid_w$} {} {} {} {} ",
+                    p.pid, user_s, cpu_s, mem_s, p.state
+                ),
                 fg_style,
             ));
+            spans.push(Span::styled(cmd_s, fg_style));
+            lines.push(Line::from(spans));
+        }
+    }
+
+    ui::render_lines(frame, inner, lines);
+}
+
+fn render_side_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let visible = visible_nodes(state);
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2);
+    let max_rows = if inner_w < 12 || inner_h == 0 {
+        0
+    } else {
+        usize::from(inner_h.saturating_sub(1))
+    };
+    let (rows, total_rows) = build_process_rows(&visible, state, max_rows);
+    let title = process_panel_title(state, total_rows);
+
+    let block = ui::panel(&Skin::new(theme, truecolor), &title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 12 || inner.height == 0 {
+        return;
+    }
+
+    let show_node_col = state.active_tab == 0;
+    let node_w = node_col_width(state).min(10);
+    let hdr_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+
+    let mut lines = Vec::with_capacity(usize::from(inner.height));
+    let header = if show_node_col {
+        format!(
+            "{:<node_w$} {:>6} {:>9} {}",
+            "NODE", "CPU%", "MEM", "COMMAND"
+        )
+    } else {
+        format!("{:>6} {:>9} {}", "CPU%", "MEM", "COMMAND")
+    };
+    lines.push(Line::from(Span::styled(header, hdr_style)));
+
+    if total_rows == 0 && max_rows > 0 {
+        let msg = empty_processes_message(state, &visible);
+        lines.push(Line::from(Span::styled(msg, muted_style)));
+    } else {
+        for row in rows.into_iter().take(max_rows) {
+            let p = row.proc;
+            let cpu_s = ui::fit_right(&ui::pct_unbounded(p.cpu_pct), 6);
+            let mem_s = ui::fit_right(&ui::bytes(p.mem_bytes), 9);
+            let cmd_s = format_proc_command(&row, state.proc_basename);
+
+            let mut spans = Vec::with_capacity(3);
+            if show_node_col {
+                let node_color = state.node_color(row.node, row.node_idx);
+                spans.push(Span::styled(
+                    format!("{} ", ui::fit(row.node.as_str(), node_w)),
+                    Style::default().fg(node_color),
+                ));
+            }
+            spans.push(Span::styled(format!("{cpu_s} {mem_s} "), fg_style));
             spans.push(Span::styled(cmd_s, fg_style));
             lines.push(Line::from(spans));
         }
@@ -1724,14 +1977,55 @@ fn node_col_width(state: &TuiState) -> usize {
         .clamp(4, 16)
 }
 
-fn matches_proc_filter(node: &NodeId, proc: &ProcessSample, filter_lower: &str) -> bool {
-    if filter_lower.is_empty() {
+#[inline]
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|x| x.to_ascii_lowercase())
+        .cmp(b.bytes().map(|x| x.to_ascii_lowercase()))
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
         return true;
     }
-    proc.command.to_ascii_lowercase().contains(filter_lower)
-        || proc.user.to_ascii_lowercase().contains(filter_lower)
-        || node.as_str().to_ascii_lowercase().contains(filter_lower)
-        || proc.pid.to_string().contains(filter_lower)
+    let needle = needle_lower.as_bytes();
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
+fn pid_contains(pid: u32, needle: &str) -> bool {
+    if needle.len() > 10 || !needle.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    let mut n = pid;
+    loop {
+        i -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            buf[i] = b'0' + (n % 10) as u8;
+        }
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let digits = &buf[i..];
+    digits.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+fn matches_proc_filter_fields(proc: &ProcessSample, filter_lower: &str) -> bool {
+    contains_ascii_ignore_case(&proc.command, filter_lower)
+        || contains_ascii_ignore_case(&proc.user, filter_lower)
+        || pid_contains(proc.pid, filter_lower)
 }
 
 fn matches_proc_cgroup(
@@ -1769,42 +2063,114 @@ fn is_kernel_thread(p: &ProcessSample) -> bool {
 fn build_process_rows<'a>(
     visible: &[(usize, &'a NodeId, &'a NodeView)],
     state: &TuiState,
-) -> Vec<ProcRow<'a>> {
-    let filter_lower = state.proc_filter.trim().to_ascii_lowercase();
+    max_rows: usize,
+) -> (Vec<ProcRow<'a>>, usize) {
+    let filter_trimmed = state.proc_filter.trim();
+    let filter_lower = if filter_trimmed.is_empty() {
+        String::new()
+    } else {
+        filter_trimmed.to_ascii_lowercase()
+    };
     let cg_filter = state.proc_cgroup_filter.as_ref();
 
-    if !state.proc_tree {
-        let mut rows = Vec::new();
-        for &(node_idx, node, view) in visible {
-            for proc in &view.processes {
-                if matches_proc_cgroup(node, proc, cg_filter)
-                    && matches_proc_filter(node, proc, &filter_lower)
-                {
-                    rows.push(ProcRow {
-                        node_idx,
-                        node,
-                        proc,
-                        prefix: String::new(),
-                    });
-                }
-            }
-        }
-        rows.sort_by(|a, b| cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc));
-        return rows;
+    if state.proc_tree {
+        build_tree_process_rows(visible, state, &filter_lower, cg_filter, max_rows)
+    } else {
+        build_flat_process_rows(visible, state, &filter_lower, cg_filter, max_rows)
     }
+}
 
+fn build_flat_process_rows<'a>(
+    visible: &[(usize, &'a NodeId, &'a NodeView)],
+    state: &TuiState,
+    filter_lower: &str,
+    cg_filter: Option<&(NodeId, CgroupId)>,
+    max_rows: usize,
+) -> (Vec<ProcRow<'a>>, usize) {
     let mut rows = Vec::new();
     for &(node_idx, node, view) in visible {
-        let filtered: Vec<&ProcessSample> = view
+        let node_matches =
+            !filter_lower.is_empty() && contains_ascii_ignore_case(node.as_str(), filter_lower);
+        let start = rows.len();
+        for proc in &view.processes {
+            if matches_proc_cgroup(node, proc, cg_filter)
+                && (filter_lower.is_empty()
+                    || node_matches
+                    || matches_proc_filter_fields(proc, filter_lower))
+            {
+                rows.push(ProcRow {
+                    node_idx,
+                    node,
+                    proc,
+                    prefix: String::new(),
+                });
+            }
+        }
+        if let Some(limit) = state.proc_per_node_limit {
+            let node_slice = &mut rows[start..];
+            if limit == 0 {
+                rows.truncate(start);
+            } else if node_slice.len() > limit {
+                node_slice.select_nth_unstable_by(limit - 1, |a, b| {
+                    cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc)
+                });
+                rows.truncate(start + limit);
+            }
+        }
+    }
+    let total = rows.len();
+    if max_rows == 0 {
+        rows.clear();
+    } else if total > max_rows {
+        rows.select_nth_unstable_by(max_rows - 1, |a, b| {
+            cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc)
+        });
+        rows.truncate(max_rows);
+        rows.sort_by(|a, b| cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc));
+    } else {
+        rows.sort_by(|a, b| cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc));
+    }
+    (rows, total)
+}
+
+fn build_tree_process_rows<'a>(
+    visible: &[(usize, &'a NodeId, &'a NodeView)],
+    state: &TuiState,
+    filter_lower: &str,
+    cg_filter: Option<&(NodeId, CgroupId)>,
+    max_rows: usize,
+) -> (Vec<ProcRow<'a>>, usize) {
+    let mut rows = Vec::with_capacity(max_rows);
+    let mut total = 0usize;
+    for &(node_idx, node, view) in visible {
+        let node_matches =
+            !filter_lower.is_empty() && contains_ascii_ignore_case(node.as_str(), filter_lower);
+        let mut filtered: Vec<&ProcessSample> = view
             .processes
             .iter()
             .filter(|p| {
                 (state.proc_show_kthreads || !is_kernel_thread(p))
                     && matches_proc_cgroup(node, p, cg_filter)
-                    && matches_proc_filter(node, p, &filter_lower)
+                    && (filter_lower.is_empty()
+                        || node_matches
+                        || matches_proc_filter_fields(p, filter_lower))
             })
             .collect();
+        if let Some(limit) = state.proc_per_node_limit {
+            if limit == 0 {
+                filtered.clear();
+            } else if filtered.len() > limit {
+                filtered.select_nth_unstable_by(limit - 1, |a, b| {
+                    cmp_proc_sample(a, b, state.proc_sort, state.proc_sort_desc)
+                });
+                filtered.truncate(limit);
+            }
+        }
         let pid_set: HashSet<u32> = filtered.iter().map(|p| p.pid).collect();
+        total += pid_set.len();
+        if rows.len() >= max_rows {
+            continue;
+        }
         let mut children: HashMap<u32, Vec<&ProcessSample>> = HashMap::new();
         let mut roots: Vec<&ProcessSample> = Vec::new();
 
@@ -1823,6 +2189,9 @@ fn build_process_rows<'a>(
 
         let mut visited: HashSet<u32> = HashSet::with_capacity(filtered.len());
         for root in roots {
+            if rows.len() >= max_rows {
+                break;
+            }
             append_tree_rows(
                 node_idx,
                 node,
@@ -1833,31 +2202,38 @@ fn build_process_rows<'a>(
                 &children,
                 &mut visited,
                 &mut rows,
+                max_rows,
             );
         }
 
-        // Processes in a ppid cycle have no root; surface them as extra roots.
-        let mut leftover: Vec<&ProcessSample> = filtered
-            .iter()
-            .copied()
-            .filter(|p| !visited.contains(&p.pid))
-            .collect();
-        leftover.sort_by(|a, b| cmp_proc_sample(a, b, state.proc_sort, state.proc_sort_desc));
-        for proc in leftover {
-            append_tree_rows(
-                node_idx,
-                node,
-                proc,
-                "",
-                true,
-                true,
-                &children,
-                &mut visited,
-                &mut rows,
-            );
+        if rows.len() < max_rows {
+            // Processes in a ppid cycle have no root; surface them as extra roots.
+            let mut leftover: Vec<&ProcessSample> = filtered
+                .iter()
+                .copied()
+                .filter(|p| !visited.contains(&p.pid))
+                .collect();
+            leftover.sort_by(|a, b| cmp_proc_sample(a, b, state.proc_sort, state.proc_sort_desc));
+            for proc in leftover {
+                if rows.len() >= max_rows {
+                    break;
+                }
+                append_tree_rows(
+                    node_idx,
+                    node,
+                    proc,
+                    "",
+                    true,
+                    true,
+                    &children,
+                    &mut visited,
+                    &mut rows,
+                    max_rows,
+                );
+            }
         }
     }
-    rows
+    (rows, total)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1871,8 +2247,9 @@ fn append_tree_rows<'a>(
     children: &HashMap<u32, Vec<&'a ProcessSample>>,
     visited: &mut HashSet<u32>,
     out: &mut Vec<ProcRow<'a>>,
+    max_rows: usize,
 ) {
-    if !visited.insert(proc.pid) {
+    if out.len() >= max_rows || !visited.insert(proc.pid) {
         return;
     }
     let prefix = if is_root {
@@ -1889,6 +2266,10 @@ fn append_tree_rows<'a>(
         prefix,
     });
 
+    if out.len() >= max_rows {
+        return;
+    }
+
     if let Some(kids) = children.get(&proc.pid) {
         let next_ancestor = if is_root {
             String::new()
@@ -1899,6 +2280,9 @@ fn append_tree_rows<'a>(
         };
         let last_idx = kids.len().saturating_sub(1);
         for (i, kid) in kids.iter().enumerate() {
+            if out.len() >= max_rows {
+                break;
+            }
             append_tree_rows(
                 node_idx,
                 node,
@@ -1909,6 +2293,7 @@ fn append_tree_rows<'a>(
                 children,
                 visited,
                 out,
+                max_rows,
             );
         }
     }
@@ -1953,11 +2338,9 @@ fn cmp_proc_sample(a: &ProcessSample, b: &ProcessSample, sort: ProcSort, desc: b
             .cpu_pct
             .total_cmp(&b.cpu_pct)
             .then_with(|| a.pid.cmp(&b.pid)),
-        ProcSort::Command => a
-            .command
-            .to_ascii_lowercase()
-            .cmp(&b.command.to_ascii_lowercase())
-            .then_with(|| a.pid.cmp(&b.pid)),
+        ProcSort::Command => {
+            cmp_ascii_ignore_case(&a.command, &b.command).then_with(|| a.pid.cmp(&b.pid))
+        }
     };
     if desc {
         ord.reverse()
@@ -1968,7 +2351,7 @@ fn cmp_proc_sample(a: &ProcessSample, b: &ProcessSample, sort: ProcSort, desc: b
 
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct CgroupRow<'a> {
     node_idx: usize,
     node: &'a NodeId,
@@ -1976,8 +2359,13 @@ struct CgroupRow<'a> {
     indent: &'static str,
 }
 
+enum CgroupHeader<'a> {
+    Node(&'a NodeId, usize),
+    Kind(CgroupKind, usize),
+}
+
 enum ContainerDisplayItem<'a> {
-    Header(String),
+    Header(CgroupHeader<'a>),
     Row {
         select_idx: usize,
         row: CgroupRow<'a>,
@@ -2099,18 +2487,14 @@ fn format_sparkline(hist: Option<&VecDeque<f64>>, width: usize) -> String {
     out
 }
 
-fn matches_cgroup_filter(node: &NodeId, cg: &CgroupSample, filter_lower: &str) -> bool {
-    if filter_lower.is_empty() {
-        return true;
-    }
-    cg.name.to_ascii_lowercase().contains(filter_lower)
-        || cg.id.as_str().to_ascii_lowercase().contains(filter_lower)
-        || node.as_str().to_ascii_lowercase().contains(filter_lower)
-        || cgroup_kind_label(cg.kind).contains(filter_lower)
+fn matches_cgroup_filter_fields(cg: &CgroupSample, filter_lower: &str) -> bool {
+    contains_ascii_ignore_case(&cg.name, filter_lower)
+        || contains_ascii_ignore_case(cg.id.as_str(), filter_lower)
+        || contains_ascii_ignore_case(cgroup_kind_label(cg.kind), filter_lower)
         || cg
             .runtime_id
             .as_ref()
-            .is_some_and(|rid| rid.to_ascii_lowercase().contains(filter_lower))
+            .is_some_and(|rid| contains_ascii_ignore_case(rid, filter_lower))
 }
 
 fn cmp_cgroup_entry(
@@ -2141,12 +2525,7 @@ fn cmp_cgroup_entry(
                 .cmp(&b.2.pids)
                 .then_with(|| a.2.name.cmp(&b.2.name))
         }
-        CgroupSort::Name => {
-            a.2.name
-                .to_ascii_lowercase()
-                .cmp(&b.2.name.to_ascii_lowercase())
-                .then_with(|| a.1.cmp(b.1))
-        }
+        CgroupSort::Name => cmp_ascii_ignore_case(&a.2.name, &b.2.name).then_with(|| a.1.cmp(b.1)),
         CgroupSort::Node => {
             a.1.cmp(b.1)
                 .then_with(|| b.2.cpu_pct.total_cmp(&a.2.cpu_pct))
@@ -2175,7 +2554,7 @@ fn append_nested_cgroup_rows<'a>(
     entries: &[CgroupEntry<'a>],
     sort: CgroupSort,
     desc: bool,
-    items: &mut Vec<ContainerDisplayItem<'a>>,
+    mut items: Option<&mut Vec<ContainerDisplayItem<'a>>>,
     selectable: &mut Vec<CgroupRow<'a>>,
 ) {
     let present: HashSet<(&NodeId, &CgroupId)> =
@@ -2203,7 +2582,15 @@ fn append_nested_cgroup_rows<'a>(
 
     let mut visited: HashSet<(&NodeId, &CgroupId)> = HashSet::with_capacity(entries.len());
     for root in roots {
-        emit_cgroup_subtree(root, 0, true, &children, &mut visited, items, selectable);
+        emit_cgroup_subtree(
+            root,
+            0,
+            true,
+            &children,
+            &mut visited,
+            items.as_deref_mut(),
+            selectable,
+        );
     }
 }
 
@@ -2213,7 +2600,7 @@ fn emit_cgroup_subtree<'a>(
     is_last: bool,
     children: &CgroupChildMap<'a>,
     visited: &mut HashSet<(&'a NodeId, &'a CgroupId)>,
-    items: &mut Vec<ContainerDisplayItem<'a>>,
+    mut items: Option<&mut Vec<ContainerDisplayItem<'a>>>,
     selectable: &mut Vec<CgroupRow<'a>>,
 ) {
     let (node_idx, node, cg) = entry;
@@ -2234,8 +2621,10 @@ fn emit_cgroup_subtree<'a>(
         indent,
     };
     let select_idx = selectable.len();
-    selectable.push(row.clone());
-    items.push(ContainerDisplayItem::Row { select_idx, row });
+    selectable.push(row);
+    if let Some(ref mut list) = items {
+        list.push(ContainerDisplayItem::Row { select_idx, row });
+    }
 
     if let Some(kids) = children.get(&(node, &cg.id)) {
         for (i, &kid) in kids.iter().enumerate() {
@@ -2246,45 +2635,66 @@ fn emit_cgroup_subtree<'a>(
                 kid_last,
                 children,
                 visited,
-                items,
+                items.as_deref_mut(),
                 selectable,
             );
         }
     }
 }
 
-fn collect_filtered_cgroups(state: &TuiState) -> Vec<CgroupEntry<'_>> {
-    let filter_lower = state.cgroup_filter.trim().to_ascii_lowercase();
-    let mut user_cgroups: HashSet<(&NodeId, &CgroupId)> = HashSet::new();
-    for id in &state.node_order {
-        if let Some(view) = state.nodes.get(id) {
-            for cg in &view.cgroups {
-                if cg.kind == CgroupKind::SystemdUser {
-                    user_cgroups.insert((id, &cg.id));
+fn collect_filtered_cgroups<'a>(
+    state: &'a TuiState,
+    nodes: &[(usize, &'a NodeId, &'a NodeView)],
+    apply_group: bool,
+) -> Vec<CgroupEntry<'a>> {
+    let filter_trimmed = state.cgroup_filter.trim();
+    let filter_lower = if filter_trimmed.is_empty() {
+        String::new()
+    } else {
+        filter_trimmed.to_ascii_lowercase()
+    };
+    let user_cgroups: HashSet<(&NodeId, &CgroupId)> =
+        if apply_group && state.cgroup_group == CgroupGroup::User {
+            let mut set = HashSet::new();
+            for &(_, id, view) in nodes {
+                for cg in &view.cgroups {
+                    if cg.kind == CgroupKind::SystemdUser {
+                        set.insert((id, &cg.id));
+                    }
                 }
             }
-        }
-    }
+            set
+        } else {
+            HashSet::new()
+        };
 
     let mut entries = Vec::new();
-    for (node_idx, node_id) in state.node_order.iter().enumerate() {
-        let Some(view) = state.nodes.get(node_id) else {
-            continue;
-        };
+    for &(node_idx, node_id, view) in nodes {
+        let node_matches =
+            !filter_lower.is_empty() && contains_ascii_ignore_case(node_id.as_str(), &filter_lower);
         for cg in &view.cgroups {
-            let group_match = match state.cgroup_group {
-                CgroupGroup::None | CgroupGroup::Node => true,
-                CgroupGroup::Container => is_container_kind(cg.kind),
-                CgroupGroup::Unit => cg.kind == CgroupKind::SystemdUnit,
-                CgroupGroup::User => {
-                    cg.kind == CgroupKind::SystemdUser
-                        || cg
-                            .parent
-                            .as_ref()
-                            .is_some_and(|p| user_cgroups.contains(&(node_id, p)))
+            let group_match = if apply_group {
+                match state.cgroup_group {
+                    CgroupGroup::None | CgroupGroup::Node => true,
+                    CgroupGroup::Container => is_container_kind(cg.kind),
+                    CgroupGroup::Unit => cg.kind == CgroupKind::SystemdUnit,
+                    CgroupGroup::User => {
+                        cg.kind == CgroupKind::SystemdUser
+                            || cg
+                                .parent
+                                .as_ref()
+                                .is_some_and(|p| user_cgroups.contains(&(node_id, p)))
+                    }
                 }
+            } else {
+                true
             };
-            if group_match && matches_cgroup_filter(node_id, cg, &filter_lower) {
+            if group_match
+                && state.cgroup_kind_filter.matches(cg.kind)
+                && (filter_lower.is_empty()
+                    || node_matches
+                    || matches_cgroup_filter_fields(cg, &filter_lower))
+            {
                 entries.push((node_idx, node_id, cg));
             }
         }
@@ -2292,10 +2702,21 @@ fn collect_filtered_cgroups(state: &TuiState) -> Vec<CgroupEntry<'_>> {
     entries
 }
 
-fn build_cgroup_display_items(
+fn all_nodes_ordered(state: &TuiState) -> Vec<(usize, &NodeId, &NodeView)> {
+    state
+        .node_order
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, id)| state.nodes.get(id).map(|v| (idx, id, v)))
+        .collect()
+}
+
+fn build_cgroup_rows(
     state: &TuiState,
+    with_items: bool,
 ) -> (Vec<ContainerDisplayItem<'_>>, Vec<CgroupRow<'_>>) {
-    let entries = collect_filtered_cgroups(state);
+    let all_nodes = all_nodes_ordered(state);
+    let entries = collect_filtered_cgroups(state, &all_nodes, true);
     let mut items = Vec::new();
     let mut selectable = Vec::new();
 
@@ -2305,7 +2726,7 @@ fn build_cgroup_display_items(
                 &entries,
                 state.cgroup_sort,
                 state.cgroup_sort_desc,
-                &mut items,
+                with_items.then_some(&mut items),
                 &mut selectable,
             );
         }
@@ -2319,15 +2740,17 @@ fn build_cgroup_display_items(
                 if node_entries.is_empty() {
                     continue;
                 }
-                items.push(ContainerDisplayItem::Header(format!(
-                    "── {node_id} ({}) ──",
-                    node_entries.len()
-                )));
+                if with_items {
+                    items.push(ContainerDisplayItem::Header(CgroupHeader::Node(
+                        node_id,
+                        node_entries.len(),
+                    )));
+                }
                 append_nested_cgroup_rows(
                     &node_entries,
                     state.cgroup_sort,
                     state.cgroup_sort_desc,
-                    &mut items,
+                    with_items.then_some(&mut items),
                     &mut selectable,
                 );
             }
@@ -2348,16 +2771,17 @@ fn build_cgroup_display_items(
                 if kind_entries.is_empty() {
                     continue;
                 }
-                items.push(ContainerDisplayItem::Header(format!(
-                    "── {} ({}) ──",
-                    cgroup_kind_header(kind),
-                    kind_entries.len()
-                )));
+                if with_items {
+                    items.push(ContainerDisplayItem::Header(CgroupHeader::Kind(
+                        kind,
+                        kind_entries.len(),
+                    )));
+                }
                 append_nested_cgroup_rows(
                     &kind_entries,
                     state.cgroup_sort,
                     state.cgroup_sort_desc,
-                    &mut items,
+                    with_items.then_some(&mut items),
                     &mut selectable,
                 );
             }
@@ -2365,6 +2789,12 @@ fn build_cgroup_display_items(
     }
 
     (items, selectable)
+}
+
+fn build_cgroup_display_items(
+    state: &TuiState,
+) -> (Vec<ContainerDisplayItem<'_>>, Vec<CgroupRow<'_>>) {
+    build_cgroup_rows(state, true)
 }
 
 /// Resolves the selected row index from the stored container identity,
@@ -2387,7 +2817,7 @@ fn resolve_cgroup_selected(state: &TuiState, selectable: &[CgroupRow<'_>]) -> us
 /// Moves the Containers selection by `delta` rows and records its identity.
 pub(crate) fn move_cgroup_selection(state: &mut TuiState, delta: isize) {
     let (new_idx, key) = {
-        let (_, selectable) = build_cgroup_display_items(state);
+        let (_, selectable) = build_cgroup_rows(state, false);
         if selectable.is_empty() {
             return;
         }
@@ -2401,7 +2831,7 @@ pub(crate) fn move_cgroup_selection(state: &mut TuiState, delta: isize) {
 }
 
 pub(crate) fn selected_cgroup_target(state: &TuiState) -> Option<(NodeId, CgroupId)> {
-    let (_, selectable) = build_cgroup_display_items(state);
+    let (_, selectable) = build_cgroup_rows(state, false);
     if selectable.is_empty() {
         return None;
     }
@@ -2417,6 +2847,9 @@ fn containers_panel_title(state: &TuiState, count: usize) -> String {
         state.cgroup_group.label(),
         state.cgroup_sort.label(),
     );
+    if state.cgroup_kind_filter != CgroupKindFilter::All {
+        let _ = write!(title, " [kind:{}]", state.cgroup_kind_filter.label());
+    }
     if state.cgroup_filter_active {
         let _ = write!(title, " [/{}_]", state.cgroup_filter);
     } else if !state.cgroup_filter.is_empty() {
@@ -2449,10 +2882,8 @@ fn render_container_row_line<'a>(
         0.0
     };
     let cpu_s = ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6);
-    let spark_s = format_sparkline(
-        state.cgroup_history.get(&(row.node.clone(), cg.id.clone())),
-        spark_w,
-    );
+    let key: (&NodeId, &CgroupId) = (row.node, &cg.id);
+    let spark_s = format_sparkline(state.cgroup_history.get(&key as &dyn CgroupKey), spark_w);
     let mem_s = ui::fit_right(&ui::bytes(cg.mem_bytes), 9);
     let io_s = ui::fit_right(
         &ui::rate_pair(cg.io_read_bytes_per_sec, cg.io_write_bytes_per_sec),
@@ -2460,7 +2891,11 @@ fn render_container_row_line<'a>(
     );
     let net_s = ui::fit_right(&format_cgroup_net(cg.kind, &cg.net), RATE_PAIR_W);
     let pids_s = format!("{:>5}", cg.pids);
-    let display_name = format!("{}{}", row.indent, cg.name);
+    let display_name: Cow<'_, str> = if row.indent.is_empty() {
+        Cow::Borrowed(cg.name.as_str())
+    } else {
+        Cow::Owned(format!("{}{}", row.indent, cg.name))
+    };
     let name_s = ui::fit(&display_name, name_w);
     let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
 
@@ -2540,11 +2975,8 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let max_rows = usize::from(inner.height.saturating_sub(1));
     if items.is_empty() && max_rows > 0 {
-        let msg = if state.cgroup_filter.is_empty() {
-            " (waiting for container scan...)"
-        } else {
-            " (no matching containers)"
-        };
+        let all_nodes = all_nodes_ordered(state);
+        let msg = empty_cgroups_message(state, &all_nodes);
         lines.push(Line::from(Span::styled(msg, muted_style)));
         ui::render_lines(frame, inner, lines);
         return;
@@ -2563,7 +2995,13 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     for item in items.into_iter().skip(scroll).take(max_rows) {
         match item {
-            ContainerDisplayItem::Header(text) => {
+            ContainerDisplayItem::Header(header) => {
+                let text = match header {
+                    CgroupHeader::Node(node_id, count) => format!("── {node_id} ({count}) ──"),
+                    CgroupHeader::Kind(kind, count) => {
+                        format!("── {} ({count}) ──", cgroup_kind_header(kind))
+                    }
+                };
                 lines.push(Line::from(Span::styled(text, hdr_style)));
             }
             ContainerDisplayItem::Row { select_idx, row } => {
@@ -2576,6 +3014,116 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
                     state,
                 ));
             }
+        }
+    }
+
+    ui::render_lines(frame, inner, lines);
+}
+
+fn render_side_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let visible = visible_nodes(state);
+    let entries = collect_filtered_cgroups(state, &visible, false);
+    let mut rows = Vec::new();
+    append_nested_cgroup_rows(
+        &entries,
+        state.cgroup_sort,
+        state.cgroup_sort_desc,
+        None,
+        &mut rows,
+    );
+
+    let dir_arrow = if state.cgroup_sort_desc { "↓" } else { "↑" };
+    let mut title = format!(
+        "Containers ({}) [{}{dir_arrow}]",
+        rows.len(),
+        state.cgroup_sort.label(),
+    );
+    if state.cgroup_kind_filter != CgroupKindFilter::All {
+        let _ = write!(title, " [kind:{}]", state.cgroup_kind_filter.label());
+    }
+    if state.cgroup_filter_active {
+        let _ = write!(title, " [/{}_]", state.cgroup_filter);
+    } else if !state.cgroup_filter.is_empty() {
+        let _ = write!(title, " [/{}]", state.cgroup_filter);
+    }
+
+    let block = ui::panel(&Skin::new(theme, truecolor), &title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 12 || inner.height == 0 {
+        return;
+    }
+
+    let show_node_col = state.active_tab == 0;
+    let node_w = node_col_width(state).min(10);
+    // Columns: [NODE ] KIND(6) NAME(name_w) CPU%(6) MEM(9)
+    let fixed_w = if show_node_col { node_w + 1 } else { 0 } + 6 + 1 + 1 + 6 + 1 + 9;
+    let name_w = usize::from(inner.width)
+        .saturating_sub(fixed_w)
+        .clamp(6, 48);
+
+    let hdr_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+
+    let mut lines = Vec::with_capacity(usize::from(inner.height));
+    let header = if show_node_col {
+        format!(
+            "{:<node_w$} {:<6} {:<name_w$} {:>6} {:>9}",
+            "NODE", "KIND", "NAME", "CPU%", "MEM"
+        )
+    } else {
+        format!(
+            "{:<6} {:<name_w$} {:>6} {:>9}",
+            "KIND", "NAME", "CPU%", "MEM"
+        )
+    };
+    lines.push(Line::from(Span::styled(header, hdr_style)));
+
+    let max_rows = usize::from(inner.height.saturating_sub(1));
+    if rows.is_empty() && max_rows > 0 {
+        let msg = empty_cgroups_message(state, &visible);
+        lines.push(Line::from(Span::styled(msg, muted_style)));
+    } else {
+        for row in rows.into_iter().take(max_rows) {
+            let cg = row.cg;
+            let cpu_pct = if cg.cpu_pct.is_finite() {
+                cg.cpu_pct.clamp(0.0, 9999.9)
+            } else {
+                0.0
+            };
+            let cpu_s = ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6);
+            let mem_s = ui::fit_right(&ui::bytes(cg.mem_bytes), 9);
+            let display_name: Cow<'_, str> = if row.indent.is_empty() {
+                Cow::Borrowed(cg.name.as_str())
+            } else {
+                Cow::Owned(format!("{}{}", row.indent, cg.name))
+            };
+            let name_s = ui::fit(&display_name, name_w);
+            let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
+            let cpu_color = theme.gradient_color(cpu_pct.min(100.0), truecolor);
+
+            let mut spans = Vec::with_capacity(5);
+            if show_node_col {
+                let node_color = state.node_color(row.node, row.node_idx);
+                spans.push(Span::styled(
+                    format!("{} ", ui::fit(row.node.as_str(), node_w)),
+                    Style::default().fg(node_color),
+                ));
+            }
+            spans.push(Span::styled(format!("{kind_s} "), muted_style));
+            spans.push(Span::styled(format!("{name_s} "), fg_style));
+            spans.push(Span::styled(
+                format!("{cpu_s} "),
+                Style::default().fg(cpu_color),
+            ));
+            spans.push(Span::styled(mem_s, fg_style));
+            lines.push(Line::from(spans));
         }
     }
 
@@ -3070,4 +3618,63 @@ fn render_confirm_delete_modal(
         ]),
     ];
     ui::render_lines(frame, inner, lines);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        cmp_ascii_ignore_case, contains_ascii_ignore_case, decimal_digits, pid_contains,
+        shorten_command_basename,
+    };
+
+    #[test]
+    fn ascii_case_helpers_match_to_ascii_lowercase_semantics() {
+        for (a, b) in [
+            ("Nginx", "nginx"),
+            ("Alpha", "beta"),
+            ("Zebra", "apple"),
+            ("foo_1", "FOO_2"),
+            ("café", "CAFÉ"),
+        ] {
+            assert_eq!(
+                cmp_ascii_ignore_case(a, b),
+                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+            );
+        }
+        assert!(contains_ascii_ignore_case("systemd-Journald", "journal"));
+        assert!(!contains_ascii_ignore_case("abc", "abcd"));
+        assert!(contains_ascii_ignore_case("anything", ""));
+        assert!(pid_contains(12345, "234"));
+        assert!(!pid_contains(12345, "99"));
+        assert!(!pid_contains(12345, "12a"));
+    }
+
+    #[test]
+    fn decimal_digits_and_basename_helpers_handle_edge_cases() {
+        assert_eq!(decimal_digits(0), 1);
+        assert_eq!(decimal_digits(1), 1);
+        assert_eq!(decimal_digits(999_999), 6);
+        assert_eq!(decimal_digits(3_859_490), 7);
+
+        assert_eq!(
+            shorten_command_basename(
+                "/usr/lib/jvm/java-25-openjdk-amd64/bin/java -Xmx8192M -jar server.jar"
+            ),
+            "java -Xmx8192M -jar server.jar"
+        );
+        assert_eq!(
+            shorten_command_basename("/usr/bin/ceph-osd -n osd.0"),
+            "ceph-osd -n osd.0"
+        );
+        assert_eq!(
+            shorten_command_basename("/usr/lib/systemd/systemd-journald"),
+            "systemd-journald"
+        );
+        assert_eq!(shorten_command_basename("[kworker/0:1]"), "[kworker/0:1]");
+        assert_eq!(
+            shorten_command_basename("python3 /srv/app/worker.py"),
+            "python3 /srv/app/worker.py"
+        );
+        assert_eq!(shorten_command_basename(""), "");
+    }
 }

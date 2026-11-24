@@ -375,49 +375,79 @@ pub fn marker(color: Color) -> Span<'static> {
 // Truncation
 // ---------------------------------------------------------------------------------------------
 
+#[inline]
 fn char_width(c: char) -> usize {
+    if c.is_ascii() && !c.is_ascii_control() {
+        return 1;
+    }
     let mut buf = [0u8; 4];
     Span::raw(&*c.encode_utf8(&mut buf)).width()
 }
 
-/// Shortens `s` to at most `width` columns, ending in `…` when it was cut.
-#[must_use]
-pub fn ellipsize(s: &str, width: usize) -> String {
-    let total: usize = s.chars().map(char_width).sum();
+fn str_width(s: &str) -> usize {
+    if s.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        return s.len();
+    }
+    s.chars().map(char_width).sum()
+}
+
+fn ellipsize_with_width(s: &str, width: usize) -> (String, usize) {
+    let total = str_width(s);
     if total <= width {
-        return s.to_owned();
+        return (s.to_owned(), total);
     }
     if width == 0 {
-        return String::new();
+        return (String::new(), 0);
     }
-    let mut out = String::new();
+    let budget = width - 1;
+    let mut out = String::with_capacity(s.len().min(width + 3));
     let mut used = 0usize;
     for c in s.chars() {
         let w = char_width(c);
-        if used + w > width - 1 {
+        if used + w > budget {
             break;
         }
         out.push(c);
         used += w;
     }
     out.push(ELLIPSIS);
-    out
+    (out, used + 1)
+}
+
+/// Shortens `s` to at most `width` columns, ending in `…` when it was cut.
+#[must_use]
+pub fn ellipsize(s: &str, width: usize) -> String {
+    ellipsize_with_width(s, width).0
 }
 
 /// [`ellipsize`] then left-align, padded with spaces to exactly `width` columns.
 #[must_use]
 pub fn fit(s: &str, width: usize) -> String {
-    let t = ellipsize(s, width);
-    let pad = width.saturating_sub(t.chars().map(char_width).sum());
-    format!("{t}{}", " ".repeat(pad))
+    let (mut t, w) = ellipsize_with_width(s, width);
+    let pad = width.saturating_sub(w);
+    if pad > 0 {
+        t.reserve(pad);
+        for _ in 0..pad {
+            t.push(' ');
+        }
+    }
+    t
 }
 
 /// [`ellipsize`] then right-align to exactly `width` columns.
 #[must_use]
 pub fn fit_right(s: &str, width: usize) -> String {
-    let t = ellipsize(s, width);
-    let pad = width.saturating_sub(t.chars().map(char_width).sum());
-    format!("{}{t}", " ".repeat(pad))
+    let (t, w) = ellipsize_with_width(s, width);
+    let pad = width.saturating_sub(w);
+    if pad == 0 {
+        return t;
+    }
+    let mut out = String::with_capacity(pad + t.len());
+    for _ in 0..pad {
+        out.push(' ');
+    }
+    out.push_str(&t);
+    out
 }
 
 /// Cuts `line` to `width` columns; a cut line ends in `…` (keeping the style of the last span).
@@ -570,7 +600,7 @@ pub fn footer_line(
         spans.push(Span::styled(format!("{lead}{key}"), skin.key()));
         spans.push(Span::styled(format!(" {label}"), skin.muted()));
     }
-    let hints_w = Line::from(spans.clone()).width();
+    let hints_w: usize = spans.iter().map(Span::width).sum();
     let theme_text = format!("theme: {theme_name}");
     // The theme name is the first thing to go when the keys alone fill the row.
     if hints_w + 3 + theme_text.chars().count() <= width {
@@ -599,16 +629,20 @@ pub const HELP_ROWS: &[(&str, &str)] = &[
     ("BackTab / ←", "Previous tab"),
     ("1..9", "Jump to tab 1..9"),
     ("c", "Toggle CPU stacked / normalized"),
+    ("v", "Cycle side pane (off/procs/containers)"),
     ("p", "Toggle merged process table"),
-    ("s / r", "Cycle / reverse process sort"),
+    ("n / b", "Processes: top-N/node / basename"),
+    ("s / r", "Cycle / reverse sort"),
     ("/", "Filter processes (Enter/Esc)"),
     ("T", "Toggle per-node process tree"),
     ("x", "Show/hide kernel threads in tree (T)"),
+    ("f", "Containers: filter by kind"),
     ("g / ↑↓ / ⏎", "Containers: group / select / procs"),
     ("PgUp / PgDn", "Containers: page up / down (10 rows)"),
     ("Space / J/K", "Config: toggle / reorder node"),
     ("a/e/g/d/s", "Config: add/edit/global/del/save"),
     ("t", "Cycle color theme"),
+    ("W", "Save config and view layout"),
     ("? / h", "Toggle this help overlay"),
     ("Esc", "Close help overlay"),
     ("q / Ctrl-C", "Quit clustertop"),

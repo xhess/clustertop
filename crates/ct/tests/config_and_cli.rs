@@ -202,3 +202,121 @@ grad_high = "#e06c75"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn short_c_profile_resolution_clean_reset_and_once_non_persistence() {
+    let dir = unique_temp_dir("profiles-clean-reset");
+    let cfg_dir = dir.join("clustertop");
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+
+    // 1) Existing profile `-c homelab` loads `<XDG_CONFIG_HOME>/clustertop/homelab.toml`.
+    let homelab_path = cfg_dir.join("homelab.toml");
+    let homelab_toml = r#"
+version = 1
+interval = "1s"
+
+[[node]]
+name = "homelab-local"
+host = "localhost"
+enabled = true
+"#;
+    fs::write(&homelab_path, homelab_toml).expect("write homelab.toml");
+
+    let prof_out = Command::new(env!("CARGO_BIN_EXE_clustertop"))
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["-c", "homelab", "--once", "--json"])
+        .output()
+        .expect("run -c homelab");
+    assert!(
+        prof_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&prof_out.stderr)
+    );
+    let prof_json: serde_json::Value =
+        serde_json::from_slice(&prof_out.stdout).expect("valid JSON");
+    assert_eq!(prof_json[0]["node"], "homelab-local");
+    // `--once` must not modify homelab.toml.
+    assert_eq!(fs::read_to_string(&homelab_path).unwrap(), homelab_toml);
+
+    // 2) Missing plain profile `-c newprof` succeeds with defaults and does NOT create disk file in `--once`.
+    let newprof_path = cfg_dir.join("newprof.toml");
+    let newprof_out = Command::new(env!("CARGO_BIN_EXE_clustertop"))
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["-c", "newprof", "--once", "--json", "--interval", "1"])
+        .output()
+        .expect("run -c newprof");
+    assert!(
+        newprof_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&newprof_out.stderr)
+    );
+    let newprof_json: serde_json::Value =
+        serde_json::from_slice(&newprof_out.stdout).expect("valid JSON");
+    assert_eq!(newprof_json[0]["node"], "localhost");
+    assert!(
+        !newprof_path.exists(),
+        "--once must not create newprof.toml"
+    );
+
+    // 3) Path-like `-c missing.toml` and `--config /missing/path.toml` still error.
+    let missing_path = dir.join("missing-explicit.toml");
+    for arg in [missing_path.to_str().unwrap(), "missing.toml"] {
+        let err_out = Command::new(env!("CARGO_BIN_EXE_clustertop"))
+            .env("XDG_CONFIG_HOME", &dir)
+            .args(["-c", arg, "--once"])
+            .output()
+            .expect("run missing path");
+        assert!(!err_out.status.success(), "expected error for {arg}");
+        assert!(
+            String::from_utf8_lossy(&err_out.stderr).contains("failed to read config file"),
+            "stderr for {arg}: {}",
+            String::from_utf8_lossy(&err_out.stderr)
+        );
+    }
+
+    // 4) `--clean` ignores default `config.toml` and does not touch disk.
+    let default_cfg_path = cfg_dir.join("config.toml");
+    let default_toml = r#"
+version = 1
+interval = "1s"
+
+[[node]]
+name = "configured-node"
+host = "localhost"
+enabled = true
+"#;
+    fs::write(&default_cfg_path, default_toml).expect("write default config.toml");
+
+    let clean_out = Command::new(env!("CARGO_BIN_EXE_clustertop"))
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["--clean", "--once", "--json", "--interval", "1"])
+        .output()
+        .expect("run --clean");
+    assert!(
+        clean_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let clean_json: serde_json::Value =
+        serde_json::from_slice(&clean_out.stdout).expect("valid JSON");
+    assert_eq!(clean_json[0]["node"], "localhost");
+    assert_eq!(fs::read_to_string(&default_cfg_path).unwrap(), default_toml);
+
+    // 5) `--reset` ignores existing saved config on startup and `--once` does not overwrite disk.
+    let reset_out = Command::new(env!("CARGO_BIN_EXE_clustertop"))
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["--reset", "--once", "--json", "--interval", "1"])
+        .output()
+        .expect("run --reset");
+    assert!(
+        reset_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reset_out.stderr)
+    );
+    let reset_json: serde_json::Value =
+        serde_json::from_slice(&reset_out.stdout).expect("valid JSON");
+    assert_eq!(reset_json[0]["node"], "localhost");
+    assert_eq!(fs::read_to_string(&default_cfg_path).unwrap(), default_toml);
+
+    let _ = fs::remove_dir_all(&dir);
+}

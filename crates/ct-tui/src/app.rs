@@ -1,6 +1,8 @@
 //! Application state and terminal event loop for the multi-node TUI.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,7 +21,43 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::style::Color;
 use ratatui::Terminal;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{interval, MissedTickBehavior};
+
+/// Borrowable key view for zero-clone lookups into `HashMap<(NodeId, CgroupId), _>`.
+pub(crate) trait CgroupKey {
+    fn as_pair(&self) -> (&NodeId, &CgroupId);
+}
+
+impl CgroupKey for (NodeId, CgroupId) {
+    fn as_pair(&self) -> (&NodeId, &CgroupId) {
+        (&self.0, &self.1)
+    }
+}
+
+impl CgroupKey for (&NodeId, &CgroupId) {
+    fn as_pair(&self) -> (&NodeId, &CgroupId) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn CgroupKey + 'a> for (NodeId, CgroupId) {
+    fn borrow(&self) -> &(dyn CgroupKey + 'a) {
+        self
+    }
+}
+
+impl Hash for dyn CgroupKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_pair().hash(state);
+    }
+}
+
+impl PartialEq for dyn CgroupKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for dyn CgroupKey + '_ {}
 
 use crate::config_ui::{
     parse_duration_secs, AddNodeModalState, ConfigAction, ConfigFeedback, ConfigModal,
@@ -36,8 +74,14 @@ pub const DEFAULT_HISTORY_CAP: usize = 240;
 /// Number of CPU% samples retained per cgroup for the sparkline column.
 pub const CGROUP_SPARKLINE_CAP: usize = 24;
 
-/// Target UI refresh interval (~10 fps).
+/// Fast UI refresh interval used during initial startup and connection-state transitions.
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
+/// Minimum steady-state display cadence (5 Hz) for metric-driven redraws.
+const MIN_DISPLAY_CADENCE: Duration = Duration::from_millis(200);
+/// Maximum steady-state display cadence (0.2 Hz) for metric-driven redraws.
+const MAX_DISPLAY_CADENCE: Duration = Duration::from_secs(5);
+/// Fallback sampling interval when no finite positive interval is configured.
+const DEFAULT_DISPLAY_CADENCE: Duration = Duration::from_secs(2);
 
 /// Display mode for the multi-node CPU braille chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -107,6 +151,109 @@ impl ProcSort {
             Self::Pid => "pid",
             Self::Node => "node",
             Self::Command => "cmd",
+        }
+    }
+}
+
+/// Optional side pane displayed to the right of the CPU chart on Overview and node tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidePaneMode {
+    /// Side pane disabled (full-width CPU chart).
+    #[default]
+    Off,
+    /// Compact live process table on the right of the CPU chart.
+    Processes,
+    /// Compact live container/cgroup table on the right of the CPU chart.
+    Containers,
+}
+
+impl SidePaneMode {
+    /// Cycles `Off -> Processes -> Containers -> Off`.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::Processes,
+            Self::Processes => Self::Containers,
+            Self::Containers => Self::Off,
+        }
+    }
+
+    /// Short human-readable label for the side pane mode.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Processes => "procs",
+            Self::Containers => "containers",
+        }
+    }
+}
+
+/// Kind filter for the Containers view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CgroupKindFilter {
+    /// Show all classified cgroup kinds.
+    #[default]
+    All,
+    /// Incus / LXC containers ([`ct_proto::CgroupKind::IncusLxc`]).
+    IncusLxc,
+    /// Docker containers ([`ct_proto::CgroupKind::Docker`]).
+    Docker,
+    /// Podman containers ([`ct_proto::CgroupKind::Podman`]).
+    Podman,
+    /// `systemd-nspawn` containers ([`ct_proto::CgroupKind::Nspawn`]).
+    Nspawn,
+    /// Kubernetes pods ([`ct_proto::CgroupKind::Kubernetes`]).
+    Kubernetes,
+    /// Systemd service units ([`ct_proto::CgroupKind::SystemdUnit`]).
+    SystemdUnit,
+    /// Systemd per-user slices ([`ct_proto::CgroupKind::SystemdUser`]).
+    SystemdUser,
+}
+
+impl CgroupKindFilter {
+    /// Cycles through all container kind filters and back to [`CgroupKindFilter::All`].
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::All => Self::IncusLxc,
+            Self::IncusLxc => Self::Docker,
+            Self::Docker => Self::Podman,
+            Self::Podman => Self::Nspawn,
+            Self::Nspawn => Self::Kubernetes,
+            Self::Kubernetes => Self::SystemdUnit,
+            Self::SystemdUnit => Self::SystemdUser,
+            Self::SystemdUser => Self::All,
+        }
+    }
+
+    /// Returns `true` when `kind` passes this filter.
+    #[must_use]
+    pub const fn matches(self, kind: ct_proto::CgroupKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::IncusLxc => matches!(kind, ct_proto::CgroupKind::IncusLxc),
+            Self::Docker => matches!(kind, ct_proto::CgroupKind::Docker),
+            Self::Podman => matches!(kind, ct_proto::CgroupKind::Podman),
+            Self::Nspawn => matches!(kind, ct_proto::CgroupKind::Nspawn),
+            Self::Kubernetes => matches!(kind, ct_proto::CgroupKind::Kubernetes),
+            Self::SystemdUnit => matches!(kind, ct_proto::CgroupKind::SystemdUnit),
+            Self::SystemdUser => matches!(kind, ct_proto::CgroupKind::SystemdUser),
+        }
+    }
+
+    /// Short human-readable label for the kind filter.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::IncusLxc => "incus",
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+            Self::Nspawn => "nspawn",
+            Self::Kubernetes => "k8s",
+            Self::SystemdUnit => "unit",
+            Self::SystemdUser => "user",
         }
     }
 }
@@ -259,6 +406,61 @@ impl NodeView {
     }
 }
 
+/// Snapshot of toggleable TUI view/layout preferences persisted under `[view]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent boolean view toggles in TuiState"
+)]
+pub struct ViewStateSnapshot {
+    /// Active CPU chart display mode (`stacked` or `normalized`).
+    pub cpu_mode: CpuViewMode,
+    /// Optional side pane next to the CPU chart (`off`, `processes`, or `containers`).
+    pub side_pane: SidePaneMode,
+    /// Whether the full merged process table is shown.
+    pub show_processes: bool,
+    /// Optional per-node process row limit (`Some(1 | 2 | 3 | 5 | ...)`).
+    pub proc_per_node_limit: Option<usize>,
+    /// Whether process executable paths are shortened to basenames.
+    pub proc_basename: bool,
+    /// Active process table sort column.
+    pub proc_sort: ProcSort,
+    /// Whether process sorting is descending.
+    pub proc_sort_desc: bool,
+    /// Whether per-node `ppid` tree indentation is enabled.
+    pub proc_tree: bool,
+    /// Whether kernel threads are shown in process tree mode.
+    pub proc_show_kthreads: bool,
+    /// Active grouping mode for the Containers tab.
+    pub cgroup_group: CgroupGroup,
+    /// Active kind filter for the Containers tab and side pane.
+    pub cgroup_kind_filter: CgroupKindFilter,
+    /// Active sort column for the Containers tab.
+    pub cgroup_sort: CgroupSort,
+    /// Whether container sorting is descending.
+    pub cgroup_sort_desc: bool,
+}
+
+impl Default for ViewStateSnapshot {
+    fn default() -> Self {
+        Self {
+            cpu_mode: CpuViewMode::default(),
+            side_pane: SidePaneMode::default(),
+            show_processes: false,
+            proc_per_node_limit: None,
+            proc_basename: false,
+            proc_sort: ProcSort::default(),
+            proc_sort_desc: true,
+            proc_tree: false,
+            proc_show_kthreads: false,
+            cgroup_group: CgroupGroup::default(),
+            cgroup_kind_filter: CgroupKindFilter::default(),
+            cgroup_sort: CgroupSort::default(),
+            cgroup_sort_desc: true,
+        }
+    }
+}
+
 /// Multi-node TUI application state.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -287,10 +489,16 @@ pub struct TuiState {
     pub show_help: bool,
     /// Whether the merged process table is currently visible (drives on-demand scan).
     pub show_processes: bool,
+    /// Optional side pane displayed next to the CPU chart on Overview and node tabs.
+    pub side_pane: SidePaneMode,
     /// Active sort column for the process table.
     pub proc_sort: ProcSort,
     /// Whether process sorting is descending (`true`) or ascending (`false`).
     pub proc_sort_desc: bool,
+    /// Optional per-node limit (`Some(1 | 2 | 3 | 5)`) for the process table.
+    pub proc_per_node_limit: Option<usize>,
+    /// Whether executable paths (`argv[0]`) are shortened to their basename.
+    pub proc_basename: bool,
     /// Case-insensitive filter string for the process table.
     pub proc_filter: String,
     /// Whether `/` filter input mode is currently active for processes.
@@ -305,6 +513,8 @@ pub struct TuiState {
     pub cgroup_history: HashMap<(NodeId, CgroupId), VecDeque<f64>>,
     /// Active grouping mode for the Containers tab.
     pub cgroup_group: CgroupGroup,
+    /// Active kind filter for the Containers tab and Containers side pane.
+    pub cgroup_kind_filter: CgroupKindFilter,
     /// Active sort column for the Containers tab.
     pub cgroup_sort: CgroupSort,
     /// Whether container sorting is descending (`true`) or ascending (`false`).
@@ -328,6 +538,8 @@ pub struct TuiState {
     config_action_tx: Option<mpsc::UnboundedSender<ConfigAction>>,
     /// Optional watch channel receiving `Save` status feedback.
     config_feedback_rx: Option<watch::Receiver<Option<ConfigFeedback>>>,
+    /// Optional CLI `--interval` override active until the Config tab applies changes.
+    cli_interval_override: Option<f64>,
     /// Set to `true` when the user requests exit (`q` or `Ctrl-C`).
     pub should_quit: bool,
     /// Displayed version string (defaults to `CARGO_PKG_VERSION`; overridable in tests).
@@ -368,12 +580,14 @@ impl TuiState {
                 color: None,
             })
             .collect();
+        let default_view = ViewStateSnapshot::default();
         let config_ui = ConfigUiState::new(
             ConfigSnapshot {
                 interval_secs: 2.0,
                 theme: Some(theme.name.clone()),
                 palette: "okabe-ito".to_owned(),
                 nodes: initial_nodes,
+                view: default_view.clone(),
             },
             Vec::new(),
             0,
@@ -383,25 +597,29 @@ impl TuiState {
             nodes: node_map,
             node_hosts,
             node_colors: HashMap::new(),
-            cpu_mode: CpuViewMode::default(),
+            cpu_mode: default_view.cpu_mode,
             history_cap: DEFAULT_HISTORY_CAP,
             theme,
             themes,
             truecolor: supports_truecolor(),
             active_tab: 0,
             show_help: false,
-            show_processes: false,
-            proc_sort: ProcSort::default(),
-            proc_sort_desc: true,
+            show_processes: default_view.show_processes,
+            side_pane: default_view.side_pane,
+            proc_sort: default_view.proc_sort,
+            proc_sort_desc: default_view.proc_sort_desc,
+            proc_per_node_limit: default_view.proc_per_node_limit,
+            proc_basename: default_view.proc_basename,
             proc_filter: String::new(),
             proc_filter_active: false,
-            proc_tree: false,
-            proc_show_kthreads: false,
+            proc_tree: default_view.proc_tree,
+            proc_show_kthreads: default_view.proc_show_kthreads,
             proc_cgroup_filter: None,
             cgroup_history: HashMap::new(),
-            cgroup_group: CgroupGroup::default(),
-            cgroup_sort: CgroupSort::default(),
-            cgroup_sort_desc: true,
+            cgroup_group: default_view.cgroup_group,
+            cgroup_kind_filter: default_view.cgroup_kind_filter,
+            cgroup_sort: default_view.cgroup_sort,
+            cgroup_sort_desc: default_view.cgroup_sort_desc,
             cgroup_filter: String::new(),
             cgroup_filter_active: false,
             cgroup_selected: 0,
@@ -411,6 +629,7 @@ impl TuiState {
             config_ui,
             config_action_tx: None,
             config_feedback_rx: None,
+            cli_interval_override: None,
             should_quit: false,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
@@ -428,6 +647,13 @@ impl TuiState {
         self.node_colors = colors;
     }
 
+    /// Sets an initial CLI `--interval` override (builder style).
+    #[must_use]
+    pub fn with_cli_interval(mut self, interval_secs: Option<f64>) -> Self {
+        self.cli_interval_override = interval_secs.filter(|s| s.is_finite() && *s > 0.0);
+        self
+    }
+
     /// Sets initial [`ConfigUiState`] for the Config tab (builder style).
     #[must_use]
     pub fn with_config_ui(mut self, config_ui: ConfigUiState) -> Self {
@@ -442,9 +668,66 @@ impl TuiState {
         self
     }
 
+    /// Returns a snapshot of the current toggleable view/layout settings.
+    #[must_use]
+    pub fn view_snapshot(&self) -> ViewStateSnapshot {
+        ViewStateSnapshot {
+            cpu_mode: self.cpu_mode,
+            side_pane: self.side_pane,
+            show_processes: self.show_processes,
+            proc_per_node_limit: self.proc_per_node_limit,
+            proc_basename: self.proc_basename,
+            proc_sort: self.proc_sort,
+            proc_sort_desc: self.proc_sort_desc,
+            proc_tree: self.proc_tree,
+            proc_show_kthreads: self.proc_show_kthreads,
+            cgroup_group: self.cgroup_group,
+            cgroup_kind_filter: self.cgroup_kind_filter,
+            cgroup_sort: self.cgroup_sort,
+            cgroup_sort_desc: self.cgroup_sort_desc,
+        }
+    }
+
+    /// Applies a [`ViewStateSnapshot`] to this state (builder style).
+    #[must_use]
+    pub fn with_view_snapshot(mut self, view: ViewStateSnapshot) -> Self {
+        self.set_view_snapshot(view);
+        self
+    }
+
+    /// Applies a [`ViewStateSnapshot`] to this state and syncs scan visibility watches.
+    pub fn set_view_snapshot(&mut self, view: ViewStateSnapshot) {
+        self.cpu_mode = view.cpu_mode;
+        self.side_pane = view.side_pane;
+        self.show_processes = view.show_processes;
+        self.proc_per_node_limit = view.proc_per_node_limit;
+        self.proc_basename = view.proc_basename;
+        self.proc_sort = view.proc_sort;
+        self.proc_sort_desc = view.proc_sort_desc;
+        self.proc_tree = view.proc_tree;
+        self.proc_show_kthreads = view.proc_show_kthreads;
+        self.cgroup_group = view.cgroup_group;
+        self.cgroup_kind_filter = view.cgroup_kind_filter;
+        self.cgroup_sort = view.cgroup_sort;
+        self.cgroup_sort_desc = view.cgroup_sort_desc;
+        self.config_ui.snapshot.view = view;
+        self.sync_scan_visibility();
+    }
+
+    /// Synchronizes both process and cgroup scan visibility watch channels with current state.
+    pub fn sync_scan_visibility(&mut self) {
+        self.notify_proc_visibility();
+        self.notify_cgroup_visibility();
+    }
+
     /// Attaches an unbounded channel receiving [`ConfigAction`] events from the Config tab.
     pub fn set_config_action_tx(&mut self, tx: mpsc::UnboundedSender<ConfigAction>) {
         self.config_action_tx = Some(tx);
+    }
+
+    /// Drops the attached [`ConfigAction`] sender so the background config manager can exit cleanly.
+    pub fn close_config_action_tx(&mut self) {
+        self.config_action_tx = None;
     }
 
     /// Attaches a watch receiver delivering save/error feedback to the Config tab.
@@ -476,15 +759,74 @@ impl TuiState {
             )
     }
 
-    /// Attaches a `watch::Sender<bool>` notified whenever `show_processes` changes.
+    /// Returns `true` when the active tab is `All` or a per-node tab.
+    #[must_use]
+    pub fn is_overview_or_node_tab(&self) -> bool {
+        !self.is_containers_tab() && !self.is_config_tab()
+    }
+
+    fn proc_scan_needed(&self) -> bool {
+        self.show_processes
+            || (self.is_overview_or_node_tab() && self.side_pane == SidePaneMode::Processes)
+    }
+
+    fn cgroup_scan_needed(&self) -> bool {
+        self.is_containers_tab()
+            || (self.is_overview_or_node_tab()
+                && !self.show_processes
+                && self.side_pane == SidePaneMode::Containers)
+    }
+
+    fn notify_proc_visibility(&mut self) {
+        let wanted = self.proc_scan_needed();
+        if !wanted {
+            self.proc_filter_active = false;
+            for view in self.nodes.values_mut() {
+                view.processes.clear();
+            }
+        }
+        if let Some(tx) = &self.proc_visible_tx {
+            tx.send_if_modified(|current| {
+                if *current == wanted {
+                    false
+                } else {
+                    *current = wanted;
+                    true
+                }
+            });
+        }
+    }
+
+    fn notify_cgroup_visibility(&mut self) {
+        let wanted = self.cgroup_scan_needed();
+        if !wanted {
+            self.cgroup_filter_active = false;
+            for view in self.nodes.values_mut() {
+                view.cgroups.clear();
+            }
+            self.cgroup_history.clear();
+        }
+        if let Some(tx) = &self.cgroup_visible_tx {
+            tx.send_if_modified(|current| {
+                if *current == wanted {
+                    false
+                } else {
+                    *current = wanted;
+                    true
+                }
+            });
+        }
+    }
+
+    /// Attaches a `watch::Sender<bool>` notified whenever process scan visibility changes.
     pub fn set_proc_visible_tx(&mut self, tx: watch::Sender<bool>) {
-        let _ = tx.send(self.show_processes);
+        let _ = tx.send(self.proc_scan_needed());
         self.proc_visible_tx = Some(tx);
     }
 
-    /// Attaches a `watch::Sender<bool>` notified whenever the Containers tab visibility changes.
+    /// Attaches a `watch::Sender<bool>` notified whenever cgroup scan visibility changes.
     pub fn set_cgroup_visible_tx(&mut self, tx: watch::Sender<bool>) {
-        let _ = tx.send(self.is_containers_tab());
+        let _ = tx.send(self.cgroup_scan_needed());
         self.cgroup_visible_tx = Some(tx);
     }
 
@@ -492,15 +834,15 @@ impl TuiState {
     /// and notifying the on-demand scan manager.
     pub fn toggle_processes(&mut self) {
         self.show_processes = !self.show_processes;
-        if !self.show_processes {
-            self.proc_filter_active = false;
-            for view in self.nodes.values_mut() {
-                view.processes.clear();
-            }
-        }
-        if let Some(tx) = &self.proc_visible_tx {
-            let _ = tx.send(self.show_processes);
-        }
+        self.notify_proc_visibility();
+        self.notify_cgroup_visibility();
+    }
+
+    /// Cycles the overview/node side pane (`Off -> Processes -> Containers -> Off`).
+    pub fn cycle_side_pane(&mut self) {
+        self.side_pane = self.side_pane.cycle();
+        self.notify_proc_visibility();
+        self.notify_cgroup_visibility();
     }
 
     /// Cycles the process table sort column (`s`).
@@ -511,6 +853,22 @@ impl TuiState {
     /// Reverses the process table sort direction (`r`).
     pub fn reverse_proc_sort(&mut self) {
         self.proc_sort_desc = !self.proc_sort_desc;
+    }
+
+    /// Cycles the per-node process limit (`All -> 1 -> 2 -> 3 -> 5 -> All`) via `n`.
+    pub fn cycle_proc_per_node_limit(&mut self) {
+        self.proc_per_node_limit = match self.proc_per_node_limit {
+            None => Some(1),
+            Some(1) => Some(2),
+            Some(2) => Some(3),
+            Some(3) => Some(5),
+            Some(_) => None,
+        };
+    }
+
+    /// Toggles process command basename shortening (`b`).
+    pub fn toggle_proc_basename(&mut self) {
+        self.proc_basename = !self.proc_basename;
     }
 
     /// Toggles per-node `ppid` tree indentation (`T`).
@@ -533,6 +891,13 @@ impl TuiState {
     /// Cycles the Containers tab grouping mode (`g`).
     pub fn cycle_cgroup_group(&mut self) {
         self.cgroup_group = self.cgroup_group.cycle();
+        self.cgroup_selected = 0;
+        self.cgroup_selected_key = None;
+    }
+
+    /// Cycles the Containers kind filter (`f`).
+    pub fn cycle_cgroup_kind_filter(&mut self) {
+        self.cgroup_kind_filter = self.cgroup_kind_filter.cycle();
         self.cgroup_selected = 0;
         self.cgroup_selected_key = None;
     }
@@ -586,20 +951,14 @@ impl TuiState {
     }
 
     fn set_active_tab(&mut self, new_tab: usize) {
-        let was_containers = self.is_containers_tab();
+        let was_proc = self.proc_scan_needed();
+        let was_cgroup = self.cgroup_scan_needed();
         self.active_tab = new_tab;
-        let is_containers = self.is_containers_tab();
-        if was_containers != is_containers {
-            if !is_containers {
-                self.cgroup_filter_active = false;
-                for view in self.nodes.values_mut() {
-                    view.cgroups.clear();
-                }
-                self.cgroup_history.clear();
-            }
-            if let Some(tx) = &self.cgroup_visible_tx {
-                let _ = tx.send(is_containers);
-            }
+        if was_proc != self.proc_scan_needed() {
+            self.notify_proc_visibility();
+        }
+        if was_cgroup != self.cgroup_scan_needed() {
+            self.notify_cgroup_visibility();
         }
     }
 
@@ -632,10 +991,7 @@ impl TuiState {
         self.proc_cgroup_filter = Some((node, cg_id));
         self.set_active_tab(0);
         if !self.show_processes {
-            self.show_processes = true;
-            if let Some(tx) = &self.proc_visible_tx {
-                let _ = tx.send(true);
-            }
+            self.toggle_processes();
         }
     }
 
@@ -653,54 +1009,209 @@ impl TuiState {
 
     /// Applies an incoming [`NodeEvent`] to the matching node, if present.
     pub fn apply_event(&mut self, event: NodeEvent) {
+        self.apply_event_dirty(event);
+    }
+
+    /// Returns `true` when `node` is shown on the currently active tab's dashboard/header.
+    fn is_sample_visible(&self, node: &NodeId) -> bool {
+        if self.active_tab == 0 {
+            return true;
+        }
+        if let Some(active_idx) = self.active_tab.checked_sub(1) {
+            if let Some(active_id) = self.node_order.get(active_idx) {
+                return active_id == node;
+            }
+        }
+        // Single-node mode displays the primary node's sample fields in the header on every tab.
+        self.node_order.len() == 1 && self.node_order.first() == Some(node)
+    }
+
+    /// Returns `true` when `node`'s process list is currently visible.
+    fn is_processes_visible(&self, node: &NodeId) -> bool {
+        if !self.is_overview_or_node_tab() {
+            return false;
+        }
+        if !self.show_processes && self.side_pane != SidePaneMode::Processes {
+            return false;
+        }
+        if self.active_tab == 0 {
+            return true;
+        }
+        self.active_tab
+            .checked_sub(1)
+            .and_then(|idx| self.node_order.get(idx))
+            .is_some_and(|active_id| active_id == node)
+    }
+
+    /// Returns `true` when `node`'s cgroup/container list is currently visible.
+    fn is_cgroups_visible(&self, node: &NodeId) -> bool {
+        if self.is_containers_tab() {
+            return true;
+        }
+        if self.is_overview_or_node_tab()
+            && !self.show_processes
+            && self.side_pane == SidePaneMode::Containers
+        {
+            if self.active_tab == 0 {
+                return true;
+            }
+            return self
+                .active_tab
+                .checked_sub(1)
+                .and_then(|idx| self.node_order.get(idx))
+                .is_some_and(|active_id| active_id == node);
+        }
+        false
+    }
+
+    /// Returns the steady-state metric display cadence for synchronized UI snapshots,
+    /// derived from the CLI override or the minimum active node interval in `config_ui.snapshot`
+    /// and clamped to `200ms..=5s`.
+    #[must_use]
+    pub fn display_cadence(&self) -> Duration {
+        if let Some(cli_secs) = self.cli_interval_override {
+            return clamp_display_cadence_secs(cli_secs);
+        }
+        let global = self.config_ui.snapshot.interval_secs;
+        let min_node = self
+            .config_ui
+            .snapshot
+            .nodes
+            .iter()
+            .filter(|n| n.enabled)
+            .map(|n| n.interval_secs.unwrap_or(global))
+            .filter(|secs| secs.is_finite() && *secs > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let effective = if min_node.is_finite() {
+            min_node
+        } else {
+            global
+        };
+        clamp_display_cadence_secs(effective)
+    }
+
+    /// Returns `true` during initial startup while any node is still `Connecting`
+    /// or `Up` without having delivered its first metric sample yet.
+    #[must_use]
+    pub fn is_startup_pending(&self) -> bool {
+        self.node_order.iter().any(|id| {
+            self.nodes.get(id).is_some_and(|view| {
+                matches!(view.state, NodeState::Connecting)
+                    || (matches!(view.state, NodeState::Up { .. }) && view.latest.is_none())
+            })
+        })
+    }
+
+    /// Applies an incoming [`NodeEvent`] and returns `true` if it affects the visible view.
+    pub(crate) fn apply_event_dirty(&mut self, event: NodeEvent) -> bool {
+        self.apply_event_with_impact(event).dirty
+    }
+
+    /// Applies an incoming [`NodeEvent`] and returns both visibility (`dirty`) and
+    /// whether it represents a state/startup transition (`urgent`).
+    pub(crate) fn apply_event_with_impact(&mut self, event: NodeEvent) -> EventImpact {
         match event {
             NodeEvent::StateChanged { node, state } => {
-                if let Some(view) = self.nodes.get_mut(&node) {
-                    if matches!(state, NodeState::Up { tier } if tier != Tier::Tier0) {
-                        view.tier_fallback = None;
-                    }
-                    view.state = state;
+                let is_sample_vis = self.is_sample_visible(&node);
+                let active_tab = self.active_tab;
+                let single_node = self.node_order.len() == 1;
+                let Some(view) = self.nodes.get_mut(&node) else {
+                    return EventImpact::default();
+                };
+                let was_up = matches!(view.state, NodeState::Up { .. });
+                let is_up = matches!(state, NodeState::Up { .. });
+                let clear_fallback = matches!(state, NodeState::Up { tier } if tier != Tier::Tier0)
+                    && view.tier_fallback.is_some();
+                let changed = view.state != state || clear_fallback;
+                if clear_fallback {
+                    view.tier_fallback = None;
+                }
+                view.state = state;
+                let dirty =
+                    changed && (active_tab == 0 || is_sample_vis || single_node || was_up != is_up);
+                EventImpact {
+                    dirty,
+                    urgent: dirty,
                 }
             }
             NodeEvent::Sample { node, sample } => {
+                let visible = self.is_sample_visible(&node);
                 if let Some(view) = self.nodes.get_mut(&node) {
+                    let was_first = view.latest.is_none();
                     view.push_sample(sample, self.history_cap);
+                    EventImpact {
+                        dirty: visible,
+                        urgent: visible && was_first,
+                    }
+                } else {
+                    EventImpact::default()
                 }
             }
             NodeEvent::Processes { node, processes } => {
+                let visible = self.is_processes_visible(&node);
                 if let Some(view) = self.nodes.get_mut(&node) {
+                    let initial_fill = view.processes.is_empty() && !processes.is_empty();
                     view.processes = processes;
-                }
-            }
-            NodeEvent::Cgroups { node, cgroups } => {
-                if let Some(view) = self.nodes.get_mut(&node) {
-                    let active_ids: HashSet<CgroupId> =
-                        cgroups.iter().map(|c| c.id.clone()).collect();
-                    for cg in &cgroups {
-                        let cpu = if cg.cpu_pct.is_finite() && cg.cpu_pct >= 0.0 {
-                            cg.cpu_pct
-                        } else {
-                            0.0
-                        };
-                        let hist = self
-                            .cgroup_history
-                            .entry((node.clone(), cg.id.clone()))
-                            .or_insert_with(|| VecDeque::with_capacity(CGROUP_SPARKLINE_CAP));
-                        while hist.len() >= CGROUP_SPARKLINE_CAP {
-                            hist.pop_front();
-                        }
-                        hist.push_back(cpu);
+                    EventImpact {
+                        dirty: visible,
+                        urgent: visible && initial_fill,
                     }
-                    self.cgroup_history
-                        .retain(|(n, id), _| n != &node || active_ids.contains(id));
-                    view.cgroups = cgroups;
+                } else {
+                    EventImpact::default()
                 }
             }
+            NodeEvent::Cgroups { node, cgroups } => self.apply_cgroups_event(&node, cgroups),
             NodeEvent::TierFallback { node, reason } => {
+                let is_sample_vis = self.is_sample_visible(&node);
+                let active_tab = self.active_tab;
+                let single_node = self.node_order.len() == 1;
                 if let Some(view) = self.nodes.get_mut(&node) {
+                    let changed = view.tier_fallback != reason;
                     view.tier_fallback = reason;
+                    let dirty = changed && (active_tab == 0 || is_sample_vis || single_node);
+                    EventImpact {
+                        dirty,
+                        urgent: dirty,
+                    }
+                } else {
+                    EventImpact::default()
                 }
             }
+        }
+    }
+
+    fn apply_cgroups_event(&mut self, node: &NodeId, cgroups: Vec<CgroupSample>) -> EventImpact {
+        let visible = self.is_cgroups_visible(node);
+        let Some(view) = self.nodes.get_mut(node) else {
+            return EventImpact::default();
+        };
+        let initial_fill = view.cgroups.is_empty() && !cgroups.is_empty();
+        let active_ids: HashSet<&CgroupId> = cgroups.iter().map(|c| &c.id).collect();
+        for cg in &cgroups {
+            let cpu = if cg.cpu_pct.is_finite() && cg.cpu_pct >= 0.0 {
+                cg.cpu_pct
+            } else {
+                0.0
+            };
+            let key: (&NodeId, &CgroupId) = (node, &cg.id);
+            let hist = if let Some(existing) = self.cgroup_history.get_mut(&key as &dyn CgroupKey) {
+                existing
+            } else {
+                self.cgroup_history
+                    .entry((node.clone(), cg.id.clone()))
+                    .or_insert_with(|| VecDeque::with_capacity(CGROUP_SPARKLINE_CAP))
+            };
+            while hist.len() >= CGROUP_SPARKLINE_CAP {
+                hist.pop_front();
+            }
+            hist.push_back(cpu);
+        }
+        self.cgroup_history
+            .retain(|(n, id), _| n != node || active_ids.contains(id));
+        view.cgroups = cgroups;
+        EventImpact {
+            dirty: visible,
+            urgent: visible && initial_fill,
         }
     }
 
@@ -850,25 +1361,49 @@ impl TuiState {
             }
             return;
         }
-        match key.code {
-            KeyCode::Char('q' | 'Q') if !has_ctrl_or_alt => self.should_quit = true,
-            KeyCode::Esc if !has_ctrl_or_alt && self.proc_cgroup_filter.is_some() => {
+        if !has_ctrl_or_alt {
+            self.handle_dashboard_key(key.code);
+        }
+    }
+
+    fn handle_dashboard_key(&mut self, code: KeyCode) {
+        let procs_vis = self.show_processes || self.side_pane == SidePaneMode::Processes;
+        let side_cgroups_vis = !self.show_processes && self.side_pane == SidePaneMode::Containers;
+        match code {
+            KeyCode::Char('q' | 'Q') => self.should_quit = true,
+            KeyCode::Esc if self.proc_cgroup_filter.is_some() => {
                 self.proc_cgroup_filter = None;
             }
-            KeyCode::Char('?' | 'h' | 'H') if !has_ctrl_or_alt => self.toggle_help(),
-            KeyCode::Char('c' | 'C') if !has_ctrl_or_alt => self.toggle_cpu_mode(),
-            KeyCode::Char('t') if !has_ctrl_or_alt => self.cycle_theme(),
-            KeyCode::Char('T') if !has_ctrl_or_alt => self.toggle_proc_tree(),
-            KeyCode::Char('x' | 'X') if !has_ctrl_or_alt => self.toggle_proc_kthreads(),
-            KeyCode::Char('p' | 'P') if !has_ctrl_or_alt => self.toggle_processes(),
-            KeyCode::Char('s' | 'S') if !has_ctrl_or_alt => self.cycle_proc_sort(),
-            KeyCode::Char('r' | 'R') if !has_ctrl_or_alt => self.reverse_proc_sort(),
-            KeyCode::Char('/') if !has_ctrl_or_alt && self.show_processes => {
-                self.proc_filter_active = true;
+            KeyCode::Char('?' | 'h' | 'H') => self.toggle_help(),
+            KeyCode::Char('c' | 'C') => self.toggle_cpu_mode(),
+            KeyCode::Char('t') => self.cycle_theme(),
+            KeyCode::Char('W') => self.emit_config_save(),
+            KeyCode::Char('T') => self.toggle_proc_tree(),
+            KeyCode::Char('x' | 'X') => self.toggle_proc_kthreads(),
+            KeyCode::Char('p' | 'P') => self.toggle_processes(),
+            KeyCode::Char('v' | 'V') if !self.show_processes => self.cycle_side_pane(),
+            KeyCode::Char('n' | 'N') if procs_vis => self.cycle_proc_per_node_limit(),
+            KeyCode::Char('b' | 'B') if procs_vis => self.toggle_proc_basename(),
+            KeyCode::Char('f' | 'F') if side_cgroups_vis => self.cycle_cgroup_kind_filter(),
+            KeyCode::Char('s' | 'S') => {
+                if side_cgroups_vis {
+                    self.cycle_cgroup_sort();
+                } else {
+                    self.cycle_proc_sort();
+                }
             }
-            KeyCode::Tab | KeyCode::Right if !has_ctrl_or_alt => self.next_tab(),
-            KeyCode::BackTab | KeyCode::Left if !has_ctrl_or_alt => self.prev_tab(),
-            KeyCode::Char(d @ '1'..='9') if !has_ctrl_or_alt => {
+            KeyCode::Char('r' | 'R') => {
+                if side_cgroups_vis {
+                    self.reverse_cgroup_sort();
+                } else {
+                    self.reverse_proc_sort();
+                }
+            }
+            KeyCode::Char('/') if procs_vis => self.proc_filter_active = true,
+            KeyCode::Char('/') if side_cgroups_vis => self.cgroup_filter_active = true,
+            KeyCode::Tab | KeyCode::Right => self.next_tab(),
+            KeyCode::BackTab | KeyCode::Left => self.prev_tab(),
+            KeyCode::Char(d @ '1'..='9') => {
                 let idx = (d as usize) - ('1' as usize);
                 self.select_tab(idx);
             }
@@ -907,6 +1442,7 @@ impl TuiState {
     fn handle_containers_key(&mut self, code: KeyCode) -> bool {
         match code {
             KeyCode::Char('g' | 'G') => self.cycle_cgroup_group(),
+            KeyCode::Char('f' | 'F') => self.cycle_cgroup_kind_filter(),
             KeyCode::Char('s' | 'S') => self.cycle_cgroup_sort(),
             KeyCode::Char('r' | 'R') => self.reverse_cgroup_sort(),
             KeyCode::Char('/') => self.cgroup_filter_active = true,
@@ -991,6 +1527,8 @@ impl TuiState {
             self.active_tab = 0;
         }
         self.config_ui.clamp_selected();
+        self.cli_interval_override = None;
+        self.config_ui.snapshot.view = self.view_snapshot();
 
         if let Some(tx) = &self.config_action_tx {
             let _ = tx.send(ConfigAction::Apply(self.config_ui.snapshot.clone()));
@@ -998,6 +1536,7 @@ impl TuiState {
     }
 
     fn emit_config_save(&mut self) {
+        self.config_ui.snapshot.view = self.view_snapshot();
         if let Some(tx) = &self.config_action_tx {
             self.config_ui.status_message = Some(("Saving config...".to_owned(), false));
             let _ = tx.send(ConfigAction::Save(self.config_ui.snapshot.clone()));
@@ -1355,6 +1894,7 @@ impl TuiState {
     }
 }
 
+#[derive(Clone, Copy)]
 enum InputEvent {
     Key(KeyEvent),
     Resize(u16),
@@ -1476,38 +2016,177 @@ async fn wait_config_feedback(
     }
 }
 
+fn apply_input_event(state: &mut TuiState, ev: InputEvent) {
+    match ev {
+        InputEvent::Key(key) => state.handle_key(key),
+        InputEvent::Resize(w) => state.set_chart_width(estimate_chart_width(w)),
+    }
+}
+
+/// Visibility and urgency impact of applying a [`NodeEvent`] to [`TuiState`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EventImpact {
+    /// Whether the event changed anything currently visible on screen.
+    pub dirty: bool,
+    /// Whether the event represents a connection-state change or initial payload
+    /// that should redraw on [`FRAME_INTERVAL`] instead of waiting for the next cadence tick.
+    pub urgent: bool,
+}
+
+fn clamp_display_cadence_secs(secs: f64) -> Duration {
+    if !secs.is_finite() || secs <= 0.0 {
+        return DEFAULT_DISPLAY_CADENCE;
+    }
+    let clamped = secs.clamp(
+        MIN_DISPLAY_CADENCE.as_secs_f64(),
+        MAX_DISPLAY_CADENCE.as_secs_f64(),
+    );
+    Duration::from_secs_f64(clamped)
+}
+
+/// Monotonic steady-state snapshot cadence scheduler for synchronized UI ticks.
+#[derive(Debug, Clone, Copy)]
+struct SnapshotCadence {
+    anchor: tokio::time::Instant,
+    cadence: Duration,
+}
+
+impl SnapshotCadence {
+    fn new(anchor: tokio::time::Instant, cadence: Duration) -> Self {
+        Self {
+            anchor,
+            cadence: cadence.clamp(MIN_DISPLAY_CADENCE, MAX_DISPLAY_CADENCE),
+        }
+    }
+
+    const fn cadence(self) -> Duration {
+        self.cadence
+    }
+
+    /// Returns the next steady-state grid tick strictly after `now`.
+    fn next_steady_tick(self, now: tokio::time::Instant) -> tokio::time::Instant {
+        if now < self.anchor {
+            return self.anchor;
+        }
+        let elapsed = now.duration_since(self.anchor);
+        let step_nanos = self.cadence.as_nanos();
+        let steps = (elapsed.as_nanos() / step_nanos) + 1;
+        u32::try_from(steps).map_or(now + self.cadence, |s| self.anchor + self.cadence * s)
+    }
+
+    /// Computes the next deadline given `fast_path` (startup or state transition).
+    fn next_deadline(self, now: tokio::time::Instant, fast_path: bool) -> tokio::time::Instant {
+        let steady = self.next_steady_tick(now);
+        if fast_path {
+            steady.min(now + FRAME_INTERVAL)
+        } else {
+            steady
+        }
+    }
+
+    /// Returns the effective deadline to arm, preserving an earlier already-armed
+    /// deadline while allowing urgent transitions to shorten a slower steady deadline.
+    fn arm_deadline(
+        self,
+        current_deadline: Option<tokio::time::Instant>,
+        now: tokio::time::Instant,
+        fast_path: bool,
+    ) -> tokio::time::Instant {
+        let target = self.next_deadline(now, fast_path);
+        match current_deadline {
+            Some(existing) => existing.min(target),
+            None => target,
+        }
+    }
+}
+
+/// Anchors the monotonic cadence just past the wall-clock interval boundary so
+/// wall-clock-aligned `ct-agent` samples across nodes settle into one UI frame.
+fn wall_clock_aligned_anchor(now: tokio::time::Instant, cadence: Duration) -> tokio::time::Instant {
+    let Ok(cadence_ms_u64) = u64::try_from(cadence.as_millis()) else {
+        return now;
+    };
+    if cadence_ms_u64 == 0 {
+        return now;
+    }
+    let cadence_ms = u128::from(cadence_ms_u64);
+    let grace_ms = (cadence_ms / 8).clamp(25, 150);
+    let Ok(since_epoch) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return now;
+    };
+    let phase_ms = since_epoch.as_millis() % cadence_ms;
+    let delta_ms = if phase_ms < grace_ms {
+        grace_ms - phase_ms
+    } else {
+        cadence_ms - phase_ms + grace_ms
+    };
+    let delta_u64 = u64::try_from(delta_ms).unwrap_or(cadence_ms_u64);
+    now + Duration::from_millis(delta_u64)
+}
+
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut TuiState,
     rx: &mut mpsc::Receiver<NodeEvent>,
     input_rx: &mut mpsc::Receiver<InputEvent>,
 ) -> io::Result<()> {
-    let mut frame_tick = interval(FRAME_INTERVAL);
-    frame_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let frame_sleep = tokio::time::sleep(FRAME_INTERVAL);
+    tokio::pin!(frame_sleep);
+    let mut frame_deadline: Option<tokio::time::Instant> = None;
+    let initial_cadence = state.display_cadence();
+    let mut cadence = SnapshotCadence::new(
+        wall_clock_aligned_anchor(tokio::time::Instant::now(), initial_cadence),
+        initial_cadence,
+    );
     let mut rx_open = true;
     let mut feedback_rx = state.config_feedback_rx.clone();
     let mut dirty = false;
+    let mut urgent_pending = false;
     let mut needs_draw = true;
 
     loop {
+        if state.should_quit {
+            break;
+        }
         if needs_draw {
             terminal.draw(|frame| render(frame, state))?;
             dirty = false;
+            urgent_pending = false;
             needs_draw = false;
-        }
-        if state.should_quit {
-            break;
+            frame_deadline = None;
         }
 
         tokio::select! {
             maybe_ev = rx.recv(), if rx_open => {
                 match maybe_ev {
                     Some(ev) => {
-                        state.apply_event(ev);
-                        while let Ok(extra) = rx.try_recv() {
-                            state.apply_event(extra);
+                        let impact = state.apply_event_with_impact(ev);
+                        if impact.dirty {
+                            dirty = true;
                         }
-                        dirty = true;
+                        if impact.urgent {
+                            urgent_pending = true;
+                        }
+                        while let Ok(extra) = rx.try_recv() {
+                            let extra_impact = state.apply_event_with_impact(extra);
+                            if extra_impact.dirty {
+                                dirty = true;
+                            }
+                            if extra_impact.urgent {
+                                urgent_pending = true;
+                            }
+                        }
+                        if dirty {
+                            let fast_path = urgent_pending || state.is_startup_pending();
+                            let now = tokio::time::Instant::now();
+                            let deadline = cadence.arm_deadline(frame_deadline, now, fast_path);
+                            if deadline <= now {
+                                needs_draw = true;
+                            } else if frame_deadline != Some(deadline) {
+                                frame_deadline = Some(deadline);
+                                frame_sleep.as_mut().reset(deadline);
+                            }
+                        }
                     }
                     None => rx_open = false,
                 }
@@ -1517,22 +2196,33 @@ async fn run_event_loop(
                 needs_draw = true;
             }
             maybe_input = input_rx.recv() => {
-                match maybe_input {
-                    Some(InputEvent::Key(key)) => {
-                        state.handle_key(key);
-                        needs_draw = true;
+                if let Some(ev) = maybe_input {
+                    apply_input_event(state, ev);
+                    while !state.should_quit {
+                        match input_rx.try_recv() {
+                            Ok(extra) => apply_input_event(state, extra),
+                            Err(_) => break,
+                        }
                     }
-                    Some(InputEvent::Resize(w)) => {
-                        state.set_chart_width(estimate_chart_width(w));
-                        needs_draw = true;
-                    }
-                    None => {
-                        state.should_quit = true;
+                    if state.should_quit {
                         break;
                     }
+                    let new_cadence = state.display_cadence();
+                    if new_cadence != cadence.cadence() {
+                        let now = tokio::time::Instant::now();
+                        cadence = SnapshotCadence::new(
+                            wall_clock_aligned_anchor(now, new_cadence),
+                            new_cadence,
+                        );
+                    }
+                    needs_draw = true;
+                } else {
+                    state.should_quit = true;
+                    break;
                 }
             }
-            _ = frame_tick.tick() => {
+            () = &mut frame_sleep, if frame_deadline.is_some() => {
+                frame_deadline = None;
                 if dirty {
                     needs_draw = true;
                 }
@@ -1541,4 +2231,425 @@ async fn run_event_loop(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ct_proto::{CgroupKind, CgroupNet};
+
+    fn empty_sample(ts: u64) -> NodeSample {
+        NodeSample {
+            timestamp_ms: ts,
+            uptime_secs: 10.0,
+            interval_secs: 1.0,
+            rebooted: false,
+            cpu: None,
+            mem: None,
+            loadavg: None,
+            net: Vec::new(),
+            disks: Vec::new(),
+            kernel: None,
+        }
+    }
+
+    #[test]
+    fn apply_event_dirty_gates_hidden_views_and_inactive_nodes() {
+        let node_a = NodeId::new("node-a");
+        let node_b = NodeId::new("node-b");
+        let mut state = TuiState::new(vec![node_a.clone(), node_b.clone()], Theme::btop_default());
+
+        // Hidden processes and cgroups on All tab do not mark dirty.
+        assert!(!state.apply_event_dirty(NodeEvent::Processes {
+            node: node_a.clone(),
+            processes: Vec::new(),
+        }));
+        assert!(!state.apply_event_dirty(NodeEvent::Cgroups {
+            node: node_a.clone(),
+            cgroups: vec![CgroupSample {
+                id: CgroupId::from("/system.slice/foo.service"),
+                name: "foo".to_owned(),
+                kind: CgroupKind::SystemdUnit,
+                runtime_id: None,
+                parent: None,
+                cpu_pct: 1.0,
+                mem_bytes: 0,
+                mem_anon_bytes: 0,
+                mem_file_bytes: 0,
+                io_read_bytes_per_sec: 0.0,
+                io_write_bytes_per_sec: 0.0,
+                net: CgroupNet::Host,
+                pids: 1,
+            }],
+        }));
+        assert!(!state.cgroup_history.is_empty());
+
+        // Visible sample on All tab marks dirty.
+        assert!(state.apply_event_dirty(NodeEvent::Sample {
+            node: node_b.clone(),
+            sample: empty_sample(1_000),
+        }));
+
+        // Switch to node-a tab (tab 1): node-b sample is not visible, node-a is.
+        state.select_tab(1);
+        assert!(!state.apply_event_dirty(NodeEvent::Sample {
+            node: node_b,
+            sample: empty_sample(2_000),
+        }));
+        assert!(state.apply_event_dirty(NodeEvent::Sample {
+            node: node_a.clone(),
+            sample: empty_sample(2_000),
+        }));
+
+        // Switch to Containers tab: cgroups become dirty, multi-node samples do not.
+        state.select_tab(state.containers_tab_index());
+        assert!(!state.apply_event_dirty(NodeEvent::Sample {
+            node: node_a.clone(),
+            sample: empty_sample(3_000),
+        }));
+        assert!(state.apply_event_dirty(NodeEvent::Cgroups {
+            node: node_a.clone(),
+            cgroups: Vec::new(),
+        }));
+
+        // Back to Overview with side pane: dirty tracks active side pane and node tab.
+        state.select_tab(0);
+        state.cycle_side_pane(); // Processes
+        assert!(state.apply_event_dirty(NodeEvent::Processes {
+            node: node_a.clone(),
+            processes: Vec::new(),
+        }));
+        assert!(!state.apply_event_dirty(NodeEvent::Cgroups {
+            node: node_a.clone(),
+            cgroups: Vec::new(),
+        }));
+
+        state.select_tab(1); // node-a tab: node-b processes are not dirty
+        assert!(state.apply_event_dirty(NodeEvent::Processes {
+            node: node_a.clone(),
+            processes: Vec::new(),
+        }));
+        assert!(!state.apply_event_dirty(NodeEvent::Processes {
+            node: NodeId::new("node-b"),
+            processes: Vec::new(),
+        }));
+
+        state.select_tab(0);
+        state.cycle_side_pane(); // Containers
+        assert!(state.apply_event_dirty(NodeEvent::Cgroups {
+            node: node_a,
+            cgroups: Vec::new(),
+        }));
+    }
+
+    #[test]
+    fn display_cadence_respects_active_node_min_cli_override_and_clamping() {
+        let node_a = NodeId::new("node-a");
+        let node_b = NodeId::new("node-b");
+        let mut state = TuiState::new(vec![node_a, node_b], Theme::btop_default());
+
+        // Default ConfigSnapshot interval is 2.0s.
+        assert_eq!(state.display_cadence(), Duration::from_secs(2));
+
+        // Disabled nodes with shorter intervals are ignored.
+        state.config_ui.snapshot.nodes[0].interval_secs = Some(0.5);
+        state.config_ui.snapshot.nodes[0].enabled = false;
+        assert_eq!(state.display_cadence(), Duration::from_secs(2));
+
+        // Enabled node picks the minimum active interval.
+        state.config_ui.snapshot.nodes[0].enabled = true;
+        assert_eq!(state.display_cadence(), Duration::from_millis(500));
+
+        // Clamping below 200ms and above 5s.
+        state.config_ui.snapshot.nodes[0].interval_secs = Some(0.05);
+        assert_eq!(state.display_cadence(), MIN_DISPLAY_CADENCE);
+
+        state.config_ui.snapshot.nodes[0].interval_secs = Some(30.0);
+        state.config_ui.snapshot.interval_secs = 12.0;
+        assert_eq!(state.display_cadence(), MAX_DISPLAY_CADENCE);
+
+        // Non-finite/non-positive fallback.
+        state.config_ui.snapshot.nodes.clear();
+        state.config_ui.snapshot.interval_secs = 0.0;
+        assert_eq!(state.display_cadence(), DEFAULT_DISPLAY_CADENCE);
+        state.config_ui.snapshot.interval_secs = f64::NAN;
+        assert_eq!(state.display_cadence(), DEFAULT_DISPLAY_CADENCE);
+
+        // CLI override takes precedence until Config tab applies a snapshot.
+        let mut state_with_cli = TuiState::new(vec![NodeId::new("node-a")], Theme::btop_default())
+            .with_cli_interval(Some(0.4));
+        state_with_cli.config_ui.snapshot.nodes[0].interval_secs = Some(3.0);
+        assert_eq!(state_with_cli.display_cadence(), Duration::from_millis(400));
+        state_with_cli.apply_config_snapshot();
+        assert_eq!(state_with_cli.display_cadence(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn startup_pending_and_event_impact_transitions() {
+        let node_a = NodeId::new("node-a");
+        let node_b = NodeId::new("node-b");
+        let mut state = TuiState::new(vec![node_a.clone(), node_b.clone()], Theme::btop_default());
+
+        // Initially both nodes are Connecting -> startup fast path active.
+        assert!(state.is_startup_pending());
+
+        // StateChanged(Up) is dirty + urgent.
+        assert_eq!(
+            state.apply_event_with_impact(NodeEvent::StateChanged {
+                node: node_a.clone(),
+                state: NodeState::Up { tier: Tier::Tier1 },
+            }),
+            EventImpact {
+                dirty: true,
+                urgent: true,
+            }
+        );
+        // Duplicate identical StateChanged is neither dirty nor urgent.
+        assert_eq!(
+            state.apply_event_with_impact(NodeEvent::StateChanged {
+                node: node_a.clone(),
+                state: NodeState::Up { tier: Tier::Tier1 },
+            }),
+            EventImpact {
+                dirty: false,
+                urgent: false,
+            }
+        );
+
+        // First sample for node-a is dirty + urgent; second sample is dirty but not urgent.
+        assert_eq!(
+            state.apply_event_with_impact(NodeEvent::Sample {
+                node: node_a.clone(),
+                sample: empty_sample(1_000),
+            }),
+            EventImpact {
+                dirty: true,
+                urgent: true,
+            }
+        );
+        assert_eq!(
+            state.apply_event_with_impact(NodeEvent::Sample {
+                node: node_a,
+                sample: empty_sample(2_000),
+            }),
+            EventImpact {
+                dirty: true,
+                urgent: false,
+            }
+        );
+        // node-b is still Connecting.
+        assert!(state.is_startup_pending());
+
+        // If node-b goes Up without a sample yet, startup is still pending.
+        let _ = state.apply_event_with_impact(NodeEvent::StateChanged {
+            node: node_b.clone(),
+            state: NodeState::Up { tier: Tier::Tier1 },
+        });
+        assert!(state.is_startup_pending());
+
+        // Once node-b delivers its first sample, startup is complete.
+        let _ = state.apply_event_with_impact(NodeEvent::Sample {
+            node: node_b.clone(),
+            sample: empty_sample(2_000),
+        });
+        assert!(!state.is_startup_pending());
+
+        // If a node goes Down (without having delivered a sample), it does not
+        // trap steady-state updates on the startup fast path.
+        let node_c = NodeId::new("node-c");
+        let mut state_with_down =
+            TuiState::new(vec![node_b.clone(), node_c.clone()], Theme::btop_default());
+        let _ = state_with_down.apply_event_with_impact(NodeEvent::StateChanged {
+            node: node_b.clone(),
+            state: NodeState::Up { tier: Tier::Tier0 },
+        });
+        let _ = state_with_down.apply_event_with_impact(NodeEvent::Sample {
+            node: node_b,
+            sample: empty_sample(1_000),
+        });
+        let _ = state_with_down.apply_event_with_impact(NodeEvent::StateChanged {
+            node: node_c,
+            state: NodeState::Down {
+                reason: ct_proto::DownReason::ProbeError("timeout".to_owned()),
+                retry_at_ms: 5_000,
+            },
+        });
+        assert!(!state_with_down.is_startup_pending());
+    }
+
+    #[test]
+    fn snapshot_cadence_steady_grid_fast_path_and_clamping() {
+        let anchor = tokio::time::Instant::now();
+        let cadence = SnapshotCadence::new(anchor, Duration::from_secs(2));
+        assert_eq!(cadence.cadence(), Duration::from_secs(2));
+
+        // Clamping inside SnapshotCadence::new.
+        assert_eq!(
+            SnapshotCadence::new(anchor, Duration::from_millis(10)).cadence(),
+            MIN_DISPLAY_CADENCE
+        );
+        assert_eq!(
+            SnapshotCadence::new(anchor, Duration::from_secs(60)).cadence(),
+            MAX_DISPLAY_CADENCE
+        );
+
+        // Steady-state mode aligns all arrivals within an interval to the same grid tick.
+        let t_a = anchor + Duration::from_millis(10);
+        let t_b = anchor + Duration::from_millis(85);
+        assert_eq!(
+            cadence.next_deadline(t_a, false),
+            anchor + Duration::from_secs(2)
+        );
+        assert_eq!(
+            cadence.next_deadline(t_b, false),
+            anchor + Duration::from_secs(2)
+        );
+
+        // Jumping over idle periods stays phase-locked to anchor + k * cadence.
+        let t_after_idle = anchor + Duration::from_millis(6_250);
+        assert_eq!(
+            cadence.next_deadline(t_after_idle, false),
+            anchor + Duration::from_secs(8)
+        );
+
+        // If anchor is in the future (initial wall-clock phase offset), next tick is anchor.
+        let future_anchor = anchor + Duration::from_millis(120);
+        let future_cadence = SnapshotCadence::new(future_anchor, Duration::from_secs(2));
+        assert_eq!(future_cadence.next_deadline(anchor, false), future_anchor);
+
+        // Fast path caps deadline at FRAME_INTERVAL while respecting an earlier steady tick.
+        assert_eq!(cadence.next_deadline(t_a, true), t_a + FRAME_INTERVAL);
+        let near_tick = anchor + Duration::from_millis(1_960);
+        assert_eq!(
+            cadence.next_deadline(near_tick, true),
+            anchor + Duration::from_secs(2)
+        );
+
+        // arm_deadline preserves an earlier fast deadline, and shortens a slow steady
+        // deadline when an urgent transition arrives.
+        let steady_deadline = cadence.arm_deadline(None, t_a, false);
+        assert_eq!(steady_deadline, anchor + Duration::from_secs(2));
+        let urgent_at = anchor + Duration::from_millis(500);
+        assert_eq!(
+            cadence.arm_deadline(Some(steady_deadline), urgent_at, true),
+            urgent_at + FRAME_INTERVAL
+        );
+        let later_normal = anchor + Duration::from_millis(550);
+        assert_eq!(
+            cadence.arm_deadline(Some(urgent_at + FRAME_INTERVAL), later_normal, false),
+            urgent_at + FRAME_INTERVAL
+        );
+    }
+
+    #[test]
+    fn view_snapshot_round_trip_syncs_scans_theme_and_global_shift_w_save() {
+        let nodes = vec![NodeId::new("node-a"), NodeId::new("node-b")];
+        let (proc_tx, proc_rx) = watch::channel(false);
+        let (cg_tx, cg_rx) = watch::channel(false);
+        let (action_tx, mut action_rx) = mpsc::unbounded_channel();
+
+        let custom_view = ViewStateSnapshot {
+            cpu_mode: CpuViewMode::NormalizedPerNode,
+            side_pane: SidePaneMode::Containers,
+            show_processes: false,
+            proc_per_node_limit: Some(3),
+            proc_basename: true,
+            proc_sort: ProcSort::Mem,
+            proc_sort_desc: false,
+            proc_tree: true,
+            proc_show_kthreads: true,
+            cgroup_group: CgroupGroup::User,
+            cgroup_kind_filter: CgroupKindFilter::Docker,
+            cgroup_sort: CgroupSort::Io,
+            cgroup_sort_desc: false,
+        };
+
+        let mut state =
+            TuiState::new(nodes, Theme::btop_default()).with_view_snapshot(custom_view.clone());
+        assert_eq!(state.view_snapshot(), custom_view);
+        state.set_proc_visible_tx(proc_tx);
+        state.set_cgroup_visible_tx(cg_tx);
+        state.sync_scan_visibility();
+        assert!(!*proc_rx.borrow());
+        assert!(*cg_rx.borrow());
+
+        state.set_config_action_tx(action_tx);
+
+        // Press 't' to cycle theme and verify config_ui.snapshot.theme stays in sync.
+        state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+        let expected_theme = state.theme.name.clone();
+        assert_eq!(
+            state.config_ui.snapshot.theme.as_deref(),
+            Some(expected_theme.as_str())
+        );
+
+        // Press Shift+W on Overview tab, Node tab, and Containers tab.
+        for tab in [0, 1, state.containers_tab_index()] {
+            state.select_tab(tab);
+            state.handle_key(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT));
+            match action_rx.try_recv().expect("expected ConfigAction::Save") {
+                ConfigAction::Save(snap) => {
+                    assert_eq!(snap.theme.as_deref(), Some(expected_theme.as_str()));
+                    assert_eq!(snap.view, custom_view);
+                }
+                other @ ConfigAction::Apply(_) => panic!("expected Save, got {other:?}"),
+            }
+        }
+
+        // Press 't' and 's' on Config tab -> saved snapshot has the cycled theme.
+        state.select_tab(state.config_tab_index());
+        state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+        let second_theme = state.theme.name.clone();
+        assert_ne!(second_theme, expected_theme);
+        assert_eq!(
+            state.config_ui.snapshot.theme.as_deref(),
+            Some(second_theme.as_str())
+        );
+        state.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        match action_rx
+            .try_recv()
+            .expect("expected ConfigAction::Save on Config tab 's'")
+        {
+            ConfigAction::Save(snap) => {
+                assert_eq!(snap.theme.as_deref(), Some(second_theme.as_str()));
+                assert_eq!(snap.view, custom_view);
+            }
+            other @ ConfigAction::Apply(_) => panic!("expected Save, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_view_snapshot_notifies_proc_and_cgroup_visibility_watches() {
+        let nodes = vec![NodeId::new("node-a")];
+
+        // 1) side_pane = Processes enables proc scan only.
+        let (proc_tx, proc_rx) = watch::channel(false);
+        let (cg_tx, cg_rx) = watch::channel(false);
+        let mut s_proc_pane = TuiState::new(nodes.clone(), Theme::btop_default())
+            .with_view_snapshot(ViewStateSnapshot {
+                side_pane: SidePaneMode::Processes,
+                ..ViewStateSnapshot::default()
+            });
+        s_proc_pane.set_proc_visible_tx(proc_tx);
+        s_proc_pane.set_cgroup_visible_tx(cg_tx);
+        s_proc_pane.sync_scan_visibility();
+        assert!(*proc_rx.borrow());
+        assert!(!*cg_rx.borrow());
+
+        // 2) show_processes = true enables proc scan even if side_pane = Containers,
+        //    and suppresses side-pane cgroup scan while show_processes is active.
+        let (proc_tx, proc_rx) = watch::channel(false);
+        let (cg_tx, cg_rx) = watch::channel(false);
+        let mut s_show_procs =
+            TuiState::new(nodes, Theme::btop_default()).with_view_snapshot(ViewStateSnapshot {
+                side_pane: SidePaneMode::Containers,
+                show_processes: true,
+                ..ViewStateSnapshot::default()
+            });
+        s_show_procs.set_proc_visible_tx(proc_tx);
+        s_show_procs.set_cgroup_visible_tx(cg_tx);
+        s_show_procs.sync_scan_visibility();
+        assert!(*proc_rx.borrow());
+        assert!(!*cg_rx.borrow());
+    }
 }

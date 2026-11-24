@@ -9,8 +9,8 @@ pub mod ui_kit;
 pub mod view;
 
 pub use app::{
-    run_tui, CgroupGroup, CgroupSort, CpuViewMode, NodeView, ProcSort, TuiState,
-    CGROUP_SPARKLINE_CAP, DEFAULT_HISTORY_CAP,
+    run_tui, CgroupGroup, CgroupKindFilter, CgroupSort, CpuViewMode, NodeView, ProcSort,
+    SidePaneMode, TuiState, ViewStateSnapshot, CGROUP_SPARKLINE_CAP, DEFAULT_HISTORY_CAP,
 };
 pub use config_ui::{
     AddNodeModalState, ConfigAction, ConfigFeedback, ConfigModal, ConfigNodeEntry, ConfigSnapshot,

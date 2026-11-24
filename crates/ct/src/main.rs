@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use clustertop::config::{
-    load_config, resolve_writable_config_path, Config, EffectiveNode, NodeConfig, NodeTier,
-    MAX_INTERVAL_SECS,
+    load_config_target, resolve_config_target, Config, ConfigError, EffectiveNode, NodeConfig,
+    NodeTier, MAX_INTERVAL_SECS,
 };
 use clustertop::headless::{all_succeeded, collect_once_with_intervals, OnceTarget};
 use clustertop::session::{
@@ -29,15 +29,27 @@ use ct_tui::{
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Parser)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent clap CLI boolean flags"
+)]
 #[command(
     name = "clustertop",
     version,
     about = "Read-only multi-node TUI over SSH"
 )]
 struct Cli {
-    /// Path to configuration file (overrides `XDG_CONFIG_HOME` / `~/.config`).
-    #[arg(long, value_name = "PATH")]
-    config: Option<PathBuf>,
+    /// Config profile name (in config dir) or path to configuration file.
+    #[arg(short = 'c', long, value_name = "NAME_OR_PATH")]
+    config: Option<String>,
+
+    /// Ephemeral mode: ignore saved config on startup and disable saving.
+    #[arg(long, conflicts_with_all = ["config", "reset"])]
+    clean: bool,
+
+    /// Ignore existing saved config on startup and overwrite it on save/exit.
+    #[arg(long, conflicts_with = "clean")]
+    reset: bool,
 
     /// Target node hostnames or SSH aliases (comma-separated or repeatable).
     #[arg(short = 'n', long = "nodes", value_delimiter = ',')]
@@ -214,7 +226,11 @@ fn main() -> ExitCode {
         return run_agent(&args);
     }
 
-    let rt = match tokio::runtime::Runtime::new() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("error: failed to start async runtime: {err}");
@@ -224,9 +240,26 @@ fn main() -> ExitCode {
     rt.block_on(async_main(cli))
 }
 
+fn load_startup_config(cli: &Cli) -> Result<(Config, SavePolicy), ConfigError> {
+    if cli.clean {
+        return Ok((Config::default(), SavePolicy::Clean));
+    }
+    let target = resolve_config_target(cli.config.as_deref())?;
+    let cfg = if cli.reset {
+        Config::default()
+    } else {
+        load_config_target(&target)?
+    };
+    let policy = SavePolicy::File {
+        path: target.path,
+        overwrite_fresh: cli.reset,
+    };
+    Ok((cfg, policy))
+}
+
 async fn async_main(cli: Cli) -> ExitCode {
-    let cfg = match load_config(cli.config.as_deref()) {
-        Ok(cfg) => cfg,
+    let (cfg, save_policy) = match load_startup_config(&cli) {
+        Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::from(2);
@@ -243,12 +276,13 @@ async fn async_main(cli: Cli) -> ExitCode {
 
     let global_interval = cli.interval.unwrap_or(cfg.interval_secs);
     let effective_nodes = cfg.resolve_nodes(&cli.nodes, cli.interval);
+    let cli_nodes_override = cli.nodes.iter().any(|s| !s.trim().is_empty());
 
     if !cli.once {
         return run_tui_mode(
             cfg,
-            cli.config,
-            !cli.nodes.is_empty(),
+            save_policy,
+            cli_nodes_override,
             cli.interval,
             cli.theme,
             effective_nodes,
@@ -367,10 +401,22 @@ fn snapshot_to_scan_targets(snapshot: &ConfigSnapshot) -> Vec<ScanTarget> {
 struct SaveOverrides {
     /// Custom themes preserved verbatim on save.
     themes: Vec<Theme>,
-    /// File nodes to keep when `-n` replaced the node list at runtime.
+    /// File nodes to keep when `-n` replaced an existing node list at runtime.
     file_nodes: Option<Vec<NodeConfig>>,
     /// `(cli_interval, file_interval)`: a CLI-only interval is saved as the file value.
     interval: Option<(f64, f64)>,
+}
+
+/// Target and write mode for manual (`s` / `W`) and exit config saves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SavePolicy {
+    /// `--clean` mode: never write to disk.
+    Clean,
+    /// Write to `path` (or error if no config path is resolvable).
+    File {
+        path: Option<PathBuf>,
+        overwrite_fresh: bool,
+    },
 }
 
 fn snapshot_to_config(
@@ -403,6 +449,53 @@ fn snapshot_to_config(
         palette: snapshot.palette.clone(),
         nodes,
         themes: custom_themes,
+        view: snapshot.view.clone(),
+    }
+}
+
+fn save_snapshot_with_policy(
+    snapshot: &ConfigSnapshot,
+    overrides: &SaveOverrides,
+    policy: &mut SavePolicy,
+) -> Result<Option<PathBuf>, ConfigError> {
+    let SavePolicy::File {
+        path,
+        overwrite_fresh,
+    } = policy
+    else {
+        return Ok(None);
+    };
+    let target_path = path.as_deref().ok_or_else(|| {
+        ConfigError::new("cannot determine config path: neither XDG_CONFIG_HOME nor HOME is set")
+    })?;
+    let updated_cfg = snapshot_to_config(snapshot, overrides.themes.clone(), overrides);
+    if *overwrite_fresh {
+        updated_cfg.save_fresh_to_path(target_path)?;
+        *overwrite_fresh = false;
+    } else {
+        updated_cfg.save_to_path(target_path)?;
+    }
+    Ok(Some(target_path.to_path_buf()))
+}
+
+fn save_action_feedback(
+    snapshot: &ConfigSnapshot,
+    overrides: &SaveOverrides,
+    policy: &mut SavePolicy,
+) -> ConfigFeedback {
+    match save_snapshot_with_policy(snapshot, overrides, policy) {
+        Ok(Some(path)) => ConfigFeedback {
+            message: format!("Saved to {}", path.display()),
+            is_error: false,
+        },
+        Ok(None) => ConfigFeedback {
+            message: "Clean mode: config saving disabled".to_owned(),
+            is_error: true,
+        },
+        Err(err) => ConfigFeedback {
+            message: format!("Save failed: {err}"),
+            is_error: true,
+        },
     }
 }
 
@@ -444,6 +537,7 @@ fn build_initial_config_ui(
         theme: cli_theme.map(str::to_owned).or_else(|| cfg.theme.clone()),
         palette: cfg.palette.clone(),
         nodes: initial_snapshot_nodes,
+        view: cfg.view.clone(),
     };
 
     let discovery = default_ssh_dir()
@@ -460,47 +554,111 @@ fn build_initial_config_ui(
     ConfigUiState::new(initial_snapshot, suggestions, discovery.hashed_count)
 }
 
+struct ConfigSaveState {
+    prev_nodes: Vec<ConfigNodeEntry>,
+    overrides: SaveOverrides,
+    policy: SavePolicy,
+}
+
 async fn run_config_manager(
     mut session_manager: SessionManager,
     mut config_action_rx: mpsc::UnboundedReceiver<ConfigAction>,
     tx: mpsc::Sender<NodeEvent>,
     scan_targets_tx: watch::Sender<Vec<ScanTarget>>,
     config_feedback_tx: watch::Sender<Option<ConfigFeedback>>,
-    explicit_config: Option<PathBuf>,
-    save_overrides: SaveOverrides,
-) {
+    mut state: ConfigSaveState,
+) -> ConfigSaveState {
     while let Some(action) = config_action_rx.recv().await {
         match action {
             ConfigAction::Apply(snapshot) => {
+                if snapshot.nodes != state.prev_nodes {
+                    state.overrides.file_nodes = None;
+                    state.prev_nodes.clone_from(&snapshot.nodes);
+                }
                 let specs = snapshot_to_managed_specs(&snapshot);
                 session_manager.reconcile(&specs, |spec| NodeTransport::for_host(&spec.host), &tx);
                 let targets = snapshot_to_scan_targets(&snapshot);
                 let _ = scan_targets_tx.send(targets);
             }
             ConfigAction::Save(snapshot) => {
-                let updated_cfg =
-                    snapshot_to_config(&snapshot, save_overrides.themes.clone(), &save_overrides);
-                let feedback = match resolve_writable_config_path(explicit_config.as_deref())
-                    .and_then(|path| updated_cfg.save_to_path(&path).map(|()| path))
-                {
-                    Ok(path) => ConfigFeedback {
-                        message: format!("Saved to {}", path.display()),
-                        is_error: false,
-                    },
-                    Err(err) => ConfigFeedback {
-                        message: format!("Save failed: {err}"),
-                        is_error: true,
-                    },
-                };
+                let feedback = save_action_feedback(&snapshot, &state.overrides, &mut state.policy);
                 let _ = config_feedback_tx.send(Some(feedback));
             }
         }
+    }
+    state
+}
+
+struct ScanManagers {
+    proc_visible_tx: watch::Sender<bool>,
+    cgroup_visible_tx: watch::Sender<bool>,
+    proc_task: tokio::task::JoinHandle<()>,
+    cgroup_task: tokio::task::JoinHandle<()>,
+}
+
+fn spawn_scan_managers(
+    scan_targets_rx: watch::Receiver<Vec<ScanTarget>>,
+    tx: &mpsc::Sender<NodeEvent>,
+) -> ScanManagers {
+    let (proc_visible_tx, proc_visible_rx) = watch::channel(false);
+    let proc_tx = tx.clone();
+    let proc_targets_rx = scan_targets_rx.clone();
+    let proc_task = tokio::spawn(async move {
+        run_proc_scan_manager_dynamic(
+            proc_targets_rx,
+            |target| NodeTransport::for_host(&target.host),
+            proc_tx,
+            proc_visible_rx,
+        )
+        .await;
+    });
+
+    let (cgroup_visible_tx, cgroup_visible_rx) = watch::channel(false);
+    let cgroup_tx = tx.clone();
+    let cgroup_task = tokio::spawn(async move {
+        run_cgroup_scan_manager_dynamic(
+            scan_targets_rx,
+            |target| NodeTransport::for_host(&target.host),
+            cgroup_tx,
+            cgroup_visible_rx,
+        )
+        .await;
+    });
+
+    ScanManagers {
+        proc_visible_tx,
+        cgroup_visible_tx,
+        proc_task,
+        cgroup_task,
+    }
+}
+
+async fn finish_tui_exit_save(
+    tui_state: &mut TuiState,
+    config_manager_task: tokio::task::JoinHandle<ConfigSaveState>,
+    fallback_overrides: SaveOverrides,
+    fallback_policy: SavePolicy,
+) {
+    tui_state.close_config_action_tx();
+    let mut final_state = config_manager_task.await.unwrap_or(ConfigSaveState {
+        prev_nodes: Vec::new(),
+        overrides: fallback_overrides,
+        policy: fallback_policy,
+    });
+    let mut final_snapshot = tui_state.config_ui.snapshot.clone();
+    final_snapshot.view = tui_state.view_snapshot();
+    if let Err(err) = save_snapshot_with_policy(
+        &final_snapshot,
+        &final_state.overrides,
+        &mut final_state.policy,
+    ) {
+        eprintln!("warning: failed to save config: {err}");
     }
 }
 
 async fn run_tui_mode(
     cfg: Config,
-    explicit_config: Option<PathBuf>,
+    save_policy: SavePolicy,
     cli_nodes_override: bool,
     cli_interval: Option<f64>,
     cli_theme: Option<String>,
@@ -519,6 +677,7 @@ async fn run_tui_mode(
         cli_theme.as_deref(),
         &nodes,
     );
+    let initial_nodes = config_ui.snapshot.nodes.clone();
 
     let (tx, rx) = mpsc::channel::<NodeEvent>(64 * tui_nodes.len().max(1));
     let initial_specs: Vec<ManagedNodeSpec> = nodes
@@ -546,67 +705,62 @@ async fn run_tui_mode(
         })
         .collect();
     let (scan_targets_tx, scan_targets_rx) = watch::channel(initial_scan_targets);
-
-    let (proc_visible_tx, proc_visible_rx) = watch::channel(false);
-    let proc_tx = tx.clone();
-    let proc_targets_rx = scan_targets_rx.clone();
-    let proc_manager_task = tokio::spawn(async move {
-        run_proc_scan_manager_dynamic(
-            proc_targets_rx,
-            |target| NodeTransport::for_host(&target.host),
-            proc_tx,
-            proc_visible_rx,
-        )
-        .await;
-    });
-
-    let (cgroup_visible_tx, cgroup_visible_rx) = watch::channel(false);
-    let cgroup_tx = tx.clone();
-    let cgroup_manager_task = tokio::spawn(async move {
-        run_cgroup_scan_manager_dynamic(
-            scan_targets_rx,
-            |target| NodeTransport::for_host(&target.host),
-            cgroup_tx,
-            cgroup_visible_rx,
-        )
-        .await;
-    });
+    let scans = spawn_scan_managers(scan_targets_rx, &tx);
 
     let (config_action_tx, config_action_rx) = mpsc::unbounded_channel::<ConfigAction>();
     let (config_feedback_tx, config_feedback_rx) = watch::channel::<Option<ConfigFeedback>>(None);
     let save_overrides = SaveOverrides {
         themes: cfg.themes.clone(),
-        file_nodes: cli_nodes_override.then(|| cfg.nodes.clone()),
+        file_nodes: (cli_nodes_override && !cfg.nodes.is_empty()).then_some(cfg.nodes),
         interval: cli_interval.map(|cli| (cli, cfg.interval_secs)),
     };
+    let initial_view = cfg.view;
     let custom_themes = cfg.themes;
+    let initial_save_state = ConfigSaveState {
+        prev_nodes: initial_nodes,
+        overrides: save_overrides,
+        policy: save_policy,
+    };
+    let fallback_overrides = initial_save_state.overrides.clone();
+    let fallback_policy = initial_save_state.policy.clone();
     let config_manager_task = tokio::spawn(run_config_manager(
         session_manager,
         config_action_rx,
         tx,
         scan_targets_tx,
         config_feedback_tx,
-        explicit_config,
-        save_overrides,
+        initial_save_state,
     ));
 
     let mut tui_state = TuiState::new(tui_nodes, theme)
         .with_custom_themes(custom_themes)
         .with_node_colors(node_colors)
-        .with_config_ui(config_ui);
-    tui_state.set_proc_visible_tx(proc_visible_tx);
-    tui_state.set_cgroup_visible_tx(cgroup_visible_tx);
+        .with_config_ui(config_ui)
+        .with_view_snapshot(initial_view)
+        .with_cli_interval(cli_interval);
+    tui_state.set_proc_visible_tx(scans.proc_visible_tx);
+    tui_state.set_cgroup_visible_tx(scans.cgroup_visible_tx);
+    tui_state.sync_scan_visibility();
     tui_state.set_config_action_tx(config_action_tx);
     tui_state.set_config_feedback_rx(config_feedback_rx);
 
     let res = run_tui(&mut tui_state, rx).await;
-    config_manager_task.abort();
-    cgroup_manager_task.abort();
-    proc_manager_task.abort();
+    scans.cgroup_task.abort();
+    scans.proc_task.abort();
 
     match res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            finish_tui_exit_save(
+                &mut tui_state,
+                config_manager_task,
+                fallback_overrides,
+                fallback_policy,
+            )
+            .await;
+            ExitCode::SUCCESS
+        }
         Err(err) => {
+            config_manager_task.abort();
             eprintln!("error: TUI failed: {err}");
             ExitCode::FAILURE
         }
@@ -669,6 +823,7 @@ mod tests {
                 tier: ConfigTier::Auto,
                 color: None,
             }],
+            view: ct_tui::ViewStateSnapshot::default(),
         };
         let overrides = SaveOverrides {
             themes: Vec::new(),
@@ -679,5 +834,329 @@ mod tests {
         assert_eq!(cfg.nodes.len(), 1);
         assert_eq!(cfg.nodes[0].name, "node-a");
         assert!((cfg.interval_secs - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn cli_nodes_without_existing_config_persists_cli_nodes() {
+        let cfg_from_disk = Config::default();
+        let cli_nodes_override = true;
+        let file_nodes =
+            (cli_nodes_override && !cfg_from_disk.nodes.is_empty()).then_some(cfg_from_disk.nodes);
+        assert!(file_nodes.is_none());
+
+        let snapshot = ConfigSnapshot {
+            nodes: vec![
+                ConfigNodeEntry {
+                    name: "node-a".into(),
+                    host: "node-a".into(),
+                    enabled: true,
+                    interval_secs: None,
+                    tier: ConfigTier::Auto,
+                    color: None,
+                },
+                ConfigNodeEntry {
+                    name: "node-b".into(),
+                    host: "node-b".into(),
+                    enabled: true,
+                    interval_secs: None,
+                    tier: ConfigTier::Auto,
+                    color: None,
+                },
+            ],
+            ..ConfigSnapshot::default()
+        };
+        let overrides = SaveOverrides {
+            themes: Vec::new(),
+            file_nodes,
+            interval: None,
+        };
+        let saved = snapshot_to_config(&snapshot, Vec::new(), &overrides);
+        assert_eq!(saved.nodes.len(), 2);
+        assert_eq!(saved.nodes[0].name, "node-a");
+        assert_eq!(saved.nodes[1].name, "node-b");
+    }
+
+    #[test]
+    fn clean_and_reset_save_policies_behave_as_specified() {
+        let dir = std::env::temp_dir().join(format!(
+            "clustertop-main-policy-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cfg_path = dir.join("config.toml");
+
+        let snapshot = ConfigSnapshot {
+            theme: Some("nord".to_owned()),
+            ..ConfigSnapshot::default()
+        };
+        let overrides = SaveOverrides::default();
+
+        let mut clean_policy = SavePolicy::Clean;
+        let clean_fb = save_action_feedback(&snapshot, &overrides, &mut clean_policy);
+        assert_eq!(clean_fb.message, "Clean mode: config saving disabled");
+        assert!(clean_fb.is_error);
+        assert!(!cfg_path.exists());
+
+        std::fs::write(&cfg_path, "# stale\nold_unknown = true\n").expect("write stale");
+        let mut reset_policy = SavePolicy::File {
+            path: Some(cfg_path.clone()),
+            overwrite_fresh: true,
+        };
+        let reset_fb = save_action_feedback(&snapshot, &overrides, &mut reset_policy);
+        assert!(!reset_fb.is_error, "{}", reset_fb.message);
+        assert_eq!(
+            reset_policy,
+            SavePolicy::File {
+                path: Some(cfg_path.clone()),
+                overwrite_fresh: false,
+            }
+        );
+        let written = std::fs::read_to_string(&cfg_path).expect("read reset config");
+        assert!(!written.contains("old_unknown"));
+        assert!(written.contains("theme = \"nord\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_clean_conflicts_with_config_and_reset() {
+        assert!(Cli::try_parse_from(["clustertop", "--clean", "-c", "lab"]).is_err());
+        assert!(Cli::try_parse_from(["clustertop", "--clean", "--reset"]).is_err());
+        let parsed = Cli::try_parse_from(["clustertop", "-c", "homelab", "--reset"])
+            .expect("-c and --reset may combine");
+        assert_eq!(parsed.config.as_deref(), Some("homelab"));
+        assert!(parsed.reset);
+    }
+
+    struct MainTempDir(PathBuf);
+
+    impl MainTempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "clustertop-main-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for MainTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn spawn_exit_save_harness(
+        cfg: &Config,
+        policy: SavePolicy,
+        cli_nodes: &[String],
+        cli_interval: Option<f64>,
+        cli_theme: Option<&str>,
+    ) -> (
+        TuiState,
+        mpsc::UnboundedSender<ConfigAction>,
+        tokio::task::JoinHandle<ConfigSaveState>,
+        SaveOverrides,
+        SavePolicy,
+        mpsc::Receiver<NodeEvent>,
+    ) {
+        let effective_nodes = cfg.resolve_nodes(cli_nodes, cli_interval);
+        let cli_nodes_override = cli_nodes.iter().any(|s| !s.trim().is_empty());
+        let theme = cfg.resolve_theme(cli_theme).expect("resolve theme");
+        let tui_nodes: Vec<NodeId> = effective_nodes.iter().map(|n| n.id.clone()).collect();
+        let config_ui = build_initial_config_ui(
+            cfg,
+            cli_nodes_override,
+            cli_interval,
+            cli_theme,
+            &effective_nodes,
+        );
+        let initial_nodes = config_ui.snapshot.nodes.clone();
+
+        let (tx, rx) = mpsc::channel::<NodeEvent>(32);
+        let (_scan_targets_tx, scan_targets_rx) = watch::channel(Vec::new());
+        let (config_action_tx, config_action_rx) = mpsc::unbounded_channel::<ConfigAction>();
+        let (config_feedback_tx, config_feedback_rx) =
+            watch::channel::<Option<ConfigFeedback>>(None);
+        let save_overrides = SaveOverrides {
+            themes: cfg.themes.clone(),
+            file_nodes: (cli_nodes_override && !cfg.nodes.is_empty()).then_some(cfg.nodes.clone()),
+            interval: cli_interval.map(|cli| (cli, cfg.interval_secs)),
+        };
+        let initial_save_state = ConfigSaveState {
+            prev_nodes: initial_nodes,
+            overrides: save_overrides.clone(),
+            policy: policy.clone(),
+        };
+        let config_manager_task = tokio::spawn(run_config_manager(
+            SessionManager::new(),
+            config_action_rx,
+            tx,
+            scan_targets_rx_to_tx(scan_targets_rx),
+            config_feedback_tx,
+            initial_save_state,
+        ));
+
+        let mut tui_state = TuiState::new(tui_nodes, theme)
+            .with_custom_themes(cfg.themes.clone())
+            .with_config_ui(config_ui)
+            .with_view_snapshot(cfg.view.clone())
+            .with_cli_interval(cli_interval);
+        let action_tx_clone = config_action_tx.clone();
+        tui_state.set_config_action_tx(config_action_tx);
+        tui_state.set_config_feedback_rx(config_feedback_rx);
+
+        (
+            tui_state,
+            action_tx_clone,
+            config_manager_task,
+            save_overrides,
+            policy,
+            rx,
+        )
+    }
+
+    fn scan_targets_rx_to_tx(
+        _rx: watch::Receiver<Vec<ScanTarget>>,
+    ) -> watch::Sender<Vec<ScanTarget>> {
+        watch::channel(Vec::new()).0
+    }
+
+    #[tokio::test]
+    async fn exit_save_writes_cli_nodes_when_no_config_existed_and_persists_theme_and_view() {
+        let dir = MainTempDir::new("new-cli-nodes");
+        let cfg_path = dir.path().join("clustertop/homelab.toml");
+        let cfg = Config::default();
+        let policy = SavePolicy::File {
+            path: Some(cfg_path.clone()),
+            overwrite_fresh: false,
+        };
+        let cli_nodes = vec!["node-a".to_owned(), "node-b".to_owned()];
+
+        let (mut tui_state, action_tx, task, fb_ov, fb_pol, _rx) =
+            spawn_exit_save_harness(&cfg, policy, &cli_nodes, None, None);
+        drop(action_tx);
+
+        // Cycle theme and toggle CPU mode + processes.
+        tui_state.cycle_theme();
+        let expected_theme = tui_state.theme.name.clone();
+        tui_state.toggle_cpu_mode();
+        tui_state.toggle_processes();
+
+        finish_tui_exit_save(&mut tui_state, task, fb_ov, fb_pol).await;
+
+        let reloaded = clustertop::config::load_config(Some(&cfg_path)).expect("reload saved");
+        let hosts: Vec<&str> = reloaded.nodes.iter().map(|n| n.host.as_str()).collect();
+        assert_eq!(hosts, vec!["node-a", "node-b"]);
+        assert_eq!(reloaded.theme.as_deref(), Some(expected_theme.as_str()));
+        assert_eq!(
+            reloaded.view.cpu_mode,
+            ct_tui::CpuViewMode::NormalizedPerNode
+        );
+        assert!(reloaded.view.show_processes);
+    }
+
+    #[tokio::test]
+    async fn cli_n_temp_preserves_existing_file_nodes_unless_edited_in_config_tab() {
+        let dir = MainTempDir::new("preserve-file-nodes");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "# keep comment\nversion = 1\ncustom_key = \"keep\"\n\n[[node]]\nname = \"saved-a\"\nhost = \"node-saved\"\n",
+        )
+        .expect("write initial");
+
+        let cfg = clustertop::config::load_config(Some(&cfg_path)).expect("load initial");
+        let policy = SavePolicy::File {
+            path: Some(cfg_path.clone()),
+            overwrite_fresh: false,
+        };
+        let cli_nodes = vec!["temp".to_owned()];
+
+        // Case 1: no node edits in Config tab -> existing file nodes preserved.
+        let (mut tui_state, action_tx, task, fb_ov, fb_pol, _rx) =
+            spawn_exit_save_harness(&cfg, policy.clone(), &cli_nodes, None, None);
+        drop(action_tx);
+        tui_state.cycle_theme();
+        let cycled_theme = tui_state.theme.name.clone();
+        finish_tui_exit_save(&mut tui_state, task, fb_ov, fb_pol).await;
+
+        let after_no_edit = clustertop::config::load_config(Some(&cfg_path)).expect("reload 1");
+        assert_eq!(after_no_edit.nodes.len(), 1);
+        assert_eq!(after_no_edit.nodes[0].host, "node-saved");
+        assert_eq!(after_no_edit.theme.as_deref(), Some(cycled_theme.as_str()));
+        let text = std::fs::read_to_string(&cfg_path).expect("read text");
+        assert!(text.contains("# keep comment"));
+        assert!(text.contains("custom_key = \"keep\""));
+
+        // Case 2: edit nodes via ConfigAction::Apply -> edited list is saved.
+        let (mut tui_state2, action_tx2, task2, fb_ov2, fb_pol2, _rx2) =
+            spawn_exit_save_harness(&cfg, policy, &cli_nodes, None, None);
+        tui_state2.config_ui.snapshot.nodes[0].enabled = false;
+        action_tx2
+            .send(ConfigAction::Apply(tui_state2.config_ui.snapshot.clone()))
+            .expect("send Apply");
+        drop(action_tx2);
+        finish_tui_exit_save(&mut tui_state2, task2, fb_ov2, fb_pol2).await;
+
+        let after_edit = clustertop::config::load_config(Some(&cfg_path)).expect("reload 2");
+        assert_eq!(after_edit.nodes.len(), 1);
+        assert_eq!(after_edit.nodes[0].host, "temp");
+        assert!(!after_edit.nodes[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn exit_save_respects_clean_and_reset_policies() {
+        let dir = MainTempDir::new("clean-reset-exit");
+        let cfg_path = dir.path().join("config.toml");
+        let initial_body = "# stale comment\nversion = 1\ntheme = \"dracula\"\nunknown_key = 42\n\n[[node]]\nhost = \"stale-node\"\n\n[view]\nshow_processes = true\n";
+        std::fs::write(&cfg_path, initial_body).expect("write initial");
+
+        // Clean mode never touches disk on exit.
+        let cfg = Config::default();
+        let (mut clean_state, clean_tx, clean_task, clean_ov, clean_pol, _rx1) =
+            spawn_exit_save_harness(&cfg, SavePolicy::Clean, &[], None, None);
+        drop(clean_tx);
+        clean_state.cycle_theme();
+        finish_tui_exit_save(&mut clean_state, clean_task, clean_ov, clean_pol).await;
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("read after clean"),
+            initial_body
+        );
+
+        // Reset mode overwrites cleanly with defaults + CLI flags.
+        let reset_policy = SavePolicy::File {
+            path: Some(cfg_path.clone()),
+            overwrite_fresh: true,
+        };
+        let cli_nodes = vec!["node-a".to_owned()];
+        let (mut reset_state, reset_tx, reset_task, reset_ov, reset_pol, _rx2) =
+            spawn_exit_save_harness(
+                &Config::default(),
+                reset_policy,
+                &cli_nodes,
+                None,
+                Some("nord"),
+            );
+        drop(reset_tx);
+        finish_tui_exit_save(&mut reset_state, reset_task, reset_ov, reset_pol).await;
+
+        let written = std::fs::read_to_string(&cfg_path).expect("read after reset");
+        assert!(!written.contains("stale comment"), "{written}");
+        assert!(!written.contains("unknown_key"), "{written}");
+        assert!(!written.contains("stale-node"), "{written}");
+        let reloaded = clustertop::config::load_config(Some(&cfg_path)).expect("reload reset");
+        assert_eq!(reloaded.theme.as_deref(), Some("nord"));
+        assert_eq!(reloaded.nodes.len(), 1);
+        assert_eq!(reloaded.nodes[0].host, "node-a");
+        assert!(!reloaded.view.show_processes);
     }
 }
