@@ -308,6 +308,10 @@ fn parse_loadavg(line: &str) -> Option<LoadAvg> {
     }
 }
 
+fn next_u64<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Option<u64> {
+    fields.next()?.parse().ok()
+}
+
 pub(crate) fn parse_net_dev(lines: &[&str]) -> Vec<NetIfaceRaw> {
     let mut out = Vec::new();
     for line in lines {
@@ -318,26 +322,52 @@ pub(crate) fn parse_net_dev(lines: &[&str]) -> Vec<NetIfaceRaw> {
         if name.is_empty() {
             continue;
         }
-        let Ok(vals) = stats_part
-            .split_whitespace()
-            .map(str::parse::<u64>)
-            .collect::<Result<Vec<u64>, _>>()
-        else {
+        let mut fields = stats_part.split_whitespace();
+        let Some(rx_bytes) = next_u64(&mut fields) else {
             continue;
         };
-        if vals.len() < 12 {
+        let Some(rx_packets) = next_u64(&mut fields) else {
+            continue;
+        };
+        let Some(rx_errs) = next_u64(&mut fields) else {
+            continue;
+        };
+        let Some(rx_drop) = next_u64(&mut fields) else {
+            continue;
+        };
+        // Skip rx fifo, frame, compressed, multicast (indices 4..=7).
+        if next_u64(&mut fields).is_none()
+            || next_u64(&mut fields).is_none()
+            || next_u64(&mut fields).is_none()
+            || next_u64(&mut fields).is_none()
+        {
+            continue;
+        }
+        let Some(tx_bytes) = next_u64(&mut fields) else {
+            continue;
+        };
+        let Some(tx_packets) = next_u64(&mut fields) else {
+            continue;
+        };
+        let Some(tx_errs) = next_u64(&mut fields) else {
+            continue;
+        };
+        let Some(tx_drop) = next_u64(&mut fields) else {
+            continue;
+        };
+        if !fields.all(|s| s.parse::<u64>().is_ok()) {
             continue;
         }
         out.push(NetIfaceRaw {
             name: name.to_owned(),
-            rx_bytes: vals[0],
-            rx_packets: vals[1],
-            rx_errs: vals[2],
-            rx_drop: vals[3],
-            tx_bytes: vals[8],
-            tx_packets: vals[9],
-            tx_errs: vals[10],
-            tx_drop: vals[11],
+            rx_bytes,
+            rx_packets,
+            rx_errs,
+            rx_drop,
+            tx_bytes,
+            tx_packets,
+            tx_errs,
+            tx_drop,
         });
     }
     out
@@ -346,27 +376,27 @@ pub(crate) fn parse_net_dev(lines: &[&str]) -> Vec<NetIfaceRaw> {
 fn parse_diskstats(lines: &[&str]) -> Vec<DiskRaw> {
     let mut out = Vec::new();
     for line in lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 13 {
-            continue;
-        }
-        let Ok(reads_completed) = parts[3].parse::<u64>() else {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.nth(2) else {
             continue;
         };
-        let Ok(sectors_read) = parts[5].parse::<u64>() else {
+        let Some(reads_completed) = next_u64(&mut fields) else {
             continue;
         };
-        let Ok(writes_completed) = parts[7].parse::<u64>() else {
+        let Some(sectors_read) = fields.nth(1).and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
-        let Ok(sectors_written) = parts[9].parse::<u64>() else {
+        let Some(writes_completed) = fields.nth(1).and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
-        let Ok(time_io_ms) = parts[12].parse::<u64>() else {
+        let Some(sectors_written) = fields.nth(1).and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(time_io_ms) = fields.nth(2).and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
         out.push(DiskRaw {
-            name: parts[2].to_owned(),
+            name: name.to_owned(),
             reads_completed,
             sectors_read,
             writes_completed,

@@ -34,3 +34,6 @@ ct-proto = { path = "crates/ct-proto" }
 ct-collect = { path = "crates/ct-collect" }
 ct-tui = { path = "crates/ct-tui" }
 ct-agent = { path = "crates/ct-agent" }
+
+[profile.dev.package."*"]
+opt-level = 2

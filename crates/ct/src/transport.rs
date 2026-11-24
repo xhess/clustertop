@@ -5,7 +5,7 @@ use std::process::Stdio;
 
 use ct_collect::PROBE_SCRIPT;
 use ct_proto::{encode_frame, FrameDecoder, Msg, NodeId};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
@@ -23,20 +23,56 @@ pub struct ProbeExit {
 
 /// Running probe child process with line-buffered stdout and background stderr/stdin tasks.
 pub struct SpawnedProbe {
-    stdout: Lines<BufReader<ChildStdout>>,
+    stdout: BufReader<ChildStdout>,
+    line_buf: Vec<u8>,
     child: Child,
     stdin_task: JoinHandle<()>,
     stderr_task: JoinHandle<String>,
 }
 
 impl SpawnedProbe {
+    /// Reads the next line from the probe's stdout into `buf` (reusing its allocation),
+    /// stripping any trailing `\n` or `\r\n`. Returns `Ok(None)` on EOF.
+    ///
+    /// Cancel-safe: partial bytes read before cancellation remain buffered internally
+    /// and are completed on the next call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if reading from stdout fails or the line is not valid UTF-8.
+    pub async fn read_line_into(&mut self, buf: &mut String) -> io::Result<Option<usize>> {
+        buf.clear();
+        let _ = self.stdout.read_until(b'\n', &mut self.line_buf).await?;
+        if self.line_buf.is_empty() {
+            return Ok(None);
+        }
+        if self.line_buf.last() == Some(&b'\n') {
+            self.line_buf.pop();
+            if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.pop();
+            }
+        }
+        let res = match std::str::from_utf8(&self.line_buf) {
+            Ok(s) => {
+                buf.push_str(s);
+                Ok(Some(buf.len()))
+            }
+            Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err)),
+        };
+        self.line_buf.clear();
+        res
+    }
+
     /// Reads the next line from the probe's stdout, or `None` on EOF.
     ///
     /// # Errors
     ///
-    /// Returns an `io::Error` if reading from stdout fails.
+    /// Returns an `io::Error` if reading from stdout fails or the line is not valid UTF-8.
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
-        self.stdout.next_line().await
+        let mut line = String::new();
+        self.read_line_into(&mut line)
+            .await
+            .map(|opt| opt.map(|_| line))
     }
 
     /// Waits for the child process to exit and returns its exit code and stderr tail.
@@ -183,7 +219,8 @@ impl SpawnedAgent {
             let _ = stdin.shutdown().await;
         });
         SpawnedProbe {
-            stdout: stdout.lines(),
+            stdout,
+            line_buf: Vec::new(),
             child,
             stdin_task,
             stderr_task,
@@ -400,7 +437,8 @@ pub fn spawn_command_with_script(
     let stderr_task = tokio::spawn(read_stderr_tail(stderr));
 
     Ok(SpawnedProbe {
-        stdout: BufReader::new(stdout).lines(),
+        stdout: BufReader::new(stdout),
+        line_buf: Vec::new(),
         child,
         stdin_task,
         stderr_task,

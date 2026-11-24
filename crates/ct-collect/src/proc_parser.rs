@@ -170,8 +170,8 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
             stat_line,
             page_size,
             &uid_map,
-            &cmdline_map,
-            &cgroup_map,
+            &mut cmdline_map,
+            &mut cgroup_map,
         ) {
             processes.push(entry);
         }
@@ -275,8 +275,8 @@ fn parse_stat_line(
     stat_line: &str,
     page_size: u64,
     uid_map: &HashMap<u32, String>,
-    cmdline_map: &HashMap<u32, String>,
-    cgroup_map: &HashMap<u32, CgroupId>,
+    cmdline_map: &mut HashMap<u32, String>,
+    cgroup_map: &mut HashMap<u32, CgroupId>,
 ) -> Option<RawProcEntry> {
     let open_paren = stat_line.find('(')?;
     let close_paren = stat_line.rfind(')')?;
@@ -287,28 +287,29 @@ fn parse_stat_line(
     let pid: u32 = stat_line[..open_paren].trim().parse().ok()?;
     let comm = &stat_line[open_paren + 1..close_paren];
     let after = stat_line[close_paren + 1..].trim_start();
-    let fields: Vec<&str> = after.split_whitespace().collect();
+    let mut fields = after.split_whitespace();
     // Field 3 (`state`) is index 0; field 24 (`rss`) is index 21.
-    if fields.len() < 22 {
-        return None;
-    }
-
-    let state = fields[0].chars().next().unwrap_or('?');
-    let parent_pid: u32 = fields[1].parse().ok()?;
-    let utime: u64 = fields[11].parse().ok()?;
-    let stime: u64 = fields[12].parse().ok()?;
-    let start_ticks: u64 = fields[19].parse().ok()?;
-    let rss_pages = u64::try_from(fields[21].parse::<i64>().ok()?.max(0)).unwrap_or(0);
+    let state = fields.next()?.chars().next().unwrap_or('?');
+    let parent_pid: u32 = fields.next()?.parse().ok()?;
+    let utime: u64 = fields.nth(9)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    let start_ticks: u64 = fields.nth(6)?.parse().ok()?;
+    let rss_pages = u64::try_from(fields.nth(1)?.parse::<i64>().ok()?.max(0)).unwrap_or(0);
 
     let user = uid_map
         .get(&uid)
         .cloned()
         .unwrap_or_else(|| uid.to_string());
-    let command = cmdline_map
-        .get(&pid)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| format!("[{comm}]"), str::to_owned);
+    let command = match cmdline_map.remove(&pid) {
+        Some(cmd) if !cmd.trim().is_empty() => {
+            if cmd.trim().len() == cmd.len() {
+                cmd
+            } else {
+                cmd.trim().to_owned()
+            }
+        }
+        _ => format!("[{comm}]"),
+    };
 
     Some(RawProcEntry {
         pid,
@@ -320,7 +321,7 @@ fn parse_stat_line(
         start_ticks,
         mem_bytes: rss_pages.saturating_mul(page_size),
         command,
-        cgroup: cgroup_map.get(&pid).cloned(),
+        cgroup: cgroup_map.remove(&pid),
     })
 }
 

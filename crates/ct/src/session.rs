@@ -439,7 +439,8 @@ async fn run_connected_probe(
     tx: &mpsc::Sender<NodeEvent>,
     attempt: &mut u32,
 ) -> Option<DownReason> {
-    match read_probe_header(&mut probe, tx).await {
+    let mut line_buf = String::new();
+    match read_probe_header(&mut probe, tx, &mut line_buf).await {
         Ok(()) => {}
         Err(HeaderError::Closed) => return None,
         Err(HeaderError::Eof) => return Some(classify_probe_exit(probe.finish().await)),
@@ -451,18 +452,18 @@ async fn run_connected_probe(
     }
 
     let stale_window = config.stale_window();
-    let mut last_tick_at = Instant::now();
+    let stale_sleep = tokio::time::sleep(stale_window);
+    tokio::pin!(stale_sleep);
     let mut is_stale = false;
     let mut in_tick = false;
     let mut tick_buf = String::new();
     let mut prev_tick: Option<RawTick> = None;
 
     loop {
-        let stale_deadline = last_tick_at + stale_window;
         let next = tokio::select! {
-            res = probe.next_line() => res,
+            res = probe.read_line_into(&mut line_buf) => res,
             () = tx.closed() => return None,
-            () = tokio::time::sleep_until(stale_deadline), if !is_stale => {
+            () = &mut stale_sleep, if !is_stale => {
                 is_stale = true;
                 if !send_state(tx, node, NodeState::Stale).await {
                     return None;
@@ -471,13 +472,13 @@ async fn run_connected_probe(
             }
         };
 
-        let line = match next {
-            Ok(Some(line)) => line,
+        match next {
+            Ok(Some(_)) => {}
             Ok(None) => return Some(classify_probe_exit(probe.finish().await)),
             Err(err) => return Some(DownReason::Other(err.to_string())),
-        };
+        }
 
-        let clean = line.trim_end_matches('\r');
+        let clean = line_buf.trim_end_matches('\r');
         if clean == "@T" || clean.starts_with("@T ") {
             in_tick = true;
             tick_buf.clear();
@@ -520,7 +521,7 @@ async fn run_connected_probe(
         };
 
         *attempt = 0;
-        last_tick_at = Instant::now();
+        stale_sleep.as_mut().reset(Instant::now() + stale_window);
         if is_stale {
             is_stale = false;
             if !send_state(tx, node, NodeState::Up { tier: Tier::Tier0 }).await {
@@ -555,15 +556,16 @@ enum HeaderError {
 async fn read_probe_header(
     probe: &mut SpawnedProbe,
     tx: &mpsc::Sender<NodeEvent>,
+    line_buf: &mut String,
 ) -> Result<(), HeaderError> {
     loop {
         let next = tokio::select! {
-            res = probe.next_line() => res,
+            res = probe.read_line_into(line_buf) => res,
             () = tx.closed() => return Err(HeaderError::Closed),
         };
         match next {
-            Ok(Some(line)) => {
-                let trimmed = line.trim();
+            Ok(Some(_)) => {
+                let trimmed = line_buf.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -1029,18 +1031,19 @@ async fn run_connected_proc_probe(
     tx: &mpsc::Sender<NodeEvent>,
     attempt: &mut u32,
 ) -> bool {
+    let mut line_buf = String::new();
     loop {
-        let line = tokio::select! {
-            res = probe.next_line() => match res {
-                Ok(Some(line)) => line,
+        tokio::select! {
+            res = probe.read_line_into(&mut line_buf) => match res {
+                Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return true,
             },
             () = tx.closed() => return false,
-        };
-        if line.trim().is_empty() {
+        }
+        if line_buf.trim().is_empty() {
             continue;
         }
-        if parse_proc_header(&line).is_err() {
+        if parse_proc_header(&line_buf).is_err() {
             let _ = probe.kill_and_finish().await;
             return true;
         }
@@ -1048,28 +1051,38 @@ async fn run_connected_proc_probe(
     }
 
     let stale_window = config.stale_window();
+    let stale_sleep = tokio::time::sleep(stale_window);
+    tokio::pin!(stale_sleep);
     let mut prev_tick: Option<RawProcTick> = None;
     let mut buf = String::new();
     let mut in_tick = false;
+    let mut saw_activity = false;
 
     loop {
         let next = tokio::select! {
-            res = probe.next_line() => Some(res),
-            () = tokio::time::sleep(stale_window) => None,
+            res = probe.read_line_into(&mut line_buf) => Some(res),
+            () = &mut stale_sleep => None,
             () = tx.closed() => return false,
         };
 
         let Some(read_res) = next else {
+            if saw_activity {
+                saw_activity = false;
+                stale_sleep.as_mut().reset(Instant::now() + stale_window);
+                continue;
+            }
             let _ = probe.kill_and_finish().await;
             return true;
         };
 
-        let Ok(Some(raw_line)) = read_res else {
+        let Ok(Some(_)) = read_res else {
             return true;
         };
-        let line = raw_line.trim_end_matches('\r');
+        let line = line_buf.trim_end_matches('\r');
 
         if line.starts_with("@T ") {
+            saw_activity = false;
+            stale_sleep.as_mut().reset(Instant::now() + stale_window);
             buf.clear();
             buf.push_str(line);
             buf.push('\n');
@@ -1077,6 +1090,7 @@ async fn run_connected_proc_probe(
             continue;
         }
 
+        saw_activity = true;
         if !in_tick {
             continue;
         }
@@ -1110,6 +1124,8 @@ async fn run_connected_proc_probe(
                 }
             }
             buf.clear();
+            saw_activity = false;
+            stale_sleep.as_mut().reset(Instant::now() + stale_window);
         }
     }
 }
@@ -1162,18 +1178,19 @@ async fn run_connected_cgroup_probe<T: Transport>(
     attempt: &mut u32,
     name_cache: &mut RuntimeNameCache,
 ) -> bool {
+    let mut line_buf = String::new();
     loop {
-        let line = tokio::select! {
-            res = probe.next_line() => match res {
-                Ok(Some(line)) => line,
+        tokio::select! {
+            res = probe.read_line_into(&mut line_buf) => match res {
+                Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return true,
             },
             () = tx.closed() => return false,
-        };
-        if line.trim().is_empty() {
+        }
+        if line_buf.trim().is_empty() {
             continue;
         }
-        if parse_cgroup_header(&line).is_err() {
+        if parse_cgroup_header(&line_buf).is_err() {
             let _ = probe.kill_and_finish().await;
             return true;
         }
@@ -1181,28 +1198,38 @@ async fn run_connected_cgroup_probe<T: Transport>(
     }
 
     let stale_window = config.stale_window();
+    let stale_sleep = tokio::time::sleep(stale_window);
+    tokio::pin!(stale_sleep);
     let mut prev_tick: Option<RawCgroupTick> = None;
     let mut buf = String::new();
     let mut in_tick = false;
+    let mut saw_activity = false;
 
     loop {
         let next = tokio::select! {
-            res = probe.next_line() => Some(res),
-            () = tokio::time::sleep(stale_window) => None,
+            res = probe.read_line_into(&mut line_buf) => Some(res),
+            () = &mut stale_sleep => None,
             () = tx.closed() => return false,
         };
 
         let Some(read_res) = next else {
+            if saw_activity {
+                saw_activity = false;
+                stale_sleep.as_mut().reset(Instant::now() + stale_window);
+                continue;
+            }
             let _ = probe.kill_and_finish().await;
             return true;
         };
 
-        let Ok(Some(raw_line)) = read_res else {
+        let Ok(Some(_)) = read_res else {
             return true;
         };
-        let line = raw_line.trim_end_matches('\r');
+        let line = line_buf.trim_end_matches('\r');
 
         if line.starts_with("@T ") {
+            saw_activity = false;
+            stale_sleep.as_mut().reset(Instant::now() + stale_window);
             buf.clear();
             buf.push_str(line);
             buf.push('\n');
@@ -1210,6 +1237,7 @@ async fn run_connected_cgroup_probe<T: Transport>(
             continue;
         }
 
+        saw_activity = true;
         if !in_tick {
             continue;
         }
@@ -1246,6 +1274,8 @@ async fn run_connected_cgroup_probe<T: Transport>(
                 }
             }
             buf.clear();
+            saw_activity = false;
+            stale_sleep.as_mut().reset(Instant::now() + stale_window);
         }
     }
 }

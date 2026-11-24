@@ -55,11 +55,15 @@ pub fn delta(prev: &RawTick, cur: &RawTick) -> NodeSample {
     let net = cur
         .net
         .iter()
-        .map(|cur_iface| {
+        .enumerate()
+        .map(|(idx, cur_iface)| {
             let prev_iface = if rebooted || interval_secs <= 0.0 {
                 None
             } else {
-                prev.net.iter().find(|p| p.name == cur_iface.name)
+                prev.net
+                    .get(idx)
+                    .filter(|p| p.name == cur_iface.name)
+                    .or_else(|| prev.net.iter().find(|p| p.name == cur_iface.name))
             };
             compute_net_sample(prev_iface, cur_iface, interval_secs)
         })
@@ -68,11 +72,15 @@ pub fn delta(prev: &RawTick, cur: &RawTick) -> NodeSample {
     let disks = cur
         .disks
         .iter()
-        .map(|cur_disk| {
+        .enumerate()
+        .map(|(idx, cur_disk)| {
             let prev_disk = if rebooted || interval_secs <= 0.0 {
                 None
             } else {
-                prev.disks.iter().find(|p| p.name == cur_disk.name)
+                prev.disks
+                    .get(idx)
+                    .filter(|p| p.name == cur_disk.name)
+                    .or_else(|| prev.disks.iter().find(|p| p.name == cur_disk.name))
             };
             compute_disk_sample(prev_disk, cur_disk, interval_secs)
         })
@@ -143,15 +151,17 @@ fn compute_cpu_sample(prev: &CpuRaw, cur: &CpuRaw) -> CpuSample {
     let cores = cur
         .cores
         .iter()
-        .map(|cur_core| {
-            let total_pct =
-                prev.cores
-                    .iter()
-                    .find(|p| p.id == cur_core.id)
-                    .map_or(0.0, |prev_core| {
-                        let cd = jiffies_delta(prev_core.jiffies, cur_core.jiffies);
-                        pct(cd.active(), cd.total())
-                    });
+        .enumerate()
+        .map(|(idx, cur_core)| {
+            let total_pct = prev
+                .cores
+                .get(idx)
+                .filter(|p| p.id == cur_core.id)
+                .or_else(|| prev.cores.iter().find(|p| p.id == cur_core.id))
+                .map_or(0.0, |prev_core| {
+                    let cd = jiffies_delta(prev_core.jiffies, cur_core.jiffies);
+                    pct(cd.active(), cd.total())
+                });
             CoreSample {
                 id: cur_core.id,
                 total_pct,

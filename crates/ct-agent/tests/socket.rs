@@ -113,7 +113,11 @@ fn bound_socket_is_0660_and_leaves_no_temp_file() {
     let leftovers: Vec<_> = std::fs::read_dir(path.parent().expect("dir"))
         .expect("ls")
         .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".mode.sock.") && name.ends_with(".tmp")
+        })
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }

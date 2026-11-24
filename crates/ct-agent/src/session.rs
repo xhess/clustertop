@@ -15,13 +15,35 @@ use ct_proto::{
     PROTOCOL_MIN_VERSION, PROTOCOL_VERSION,
 };
 
-use crate::collector::LocalCollector;
+use crate::collector::{now_unix_ms, LocalCollector};
 
 /// How long a client may take to send `Hello` and `Subscribe` before the agent exits.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum size of a client-to-agent frame (`Hello` and `Subscribe` are tiny).
 pub const MAX_CLIENT_FRAME_BYTES: usize = 4096;
+
+/// Upper bound on the minimum guard before a wall-clock grid boundary.
+const MAX_MIN_GUARD_MS: u64 = 50;
+
+/// Computes how long to sleep from `now_ms` (Unix epoch milliseconds) to reach
+/// the next wall-clock grid boundary for `interval_ms`.
+///
+/// If the remaining time to the next boundary is below a small guard floor,
+/// advances by one extra `interval_ms` so ticks never spin or produce near-zero
+/// delta windows, while staying aligned to the wall-clock grid.
+fn grid_sleep_duration(now_ms: u64, interval_ms: u64) -> Duration {
+    if interval_ms == 0 {
+        return Duration::ZERO;
+    }
+    // Equivalent to `((now_ms / interval_ms) + 1) * interval_ms - now_ms` without overflow.
+    let mut remaining_ms = interval_ms - (now_ms % interval_ms);
+    let min_guard_ms = (interval_ms / 4).clamp(1, MAX_MIN_GUARD_MS);
+    if remaining_ms < min_guard_ms {
+        remaining_ms = remaining_ms.saturating_add(interval_ms);
+    }
+    Duration::from_millis(remaining_ms)
+}
 
 /// Result of waiting for the next client message.
 #[derive(Debug)]
@@ -195,11 +217,11 @@ pub fn serve_connection_with_timeout<I: Input, W: Write>(
     }
 
     let mut collector = LocalCollector::new();
-    let mut interval: Option<Duration> = None;
+    let mut interval_ms: Option<u64> = None;
     let mut next_due = Instant::now();
 
     loop {
-        let wait = match interval {
+        let wait = match interval_ms {
             Some(_) => next_due.saturating_duration_since(Instant::now()),
             None => handshake_deadline.saturating_duration_since(Instant::now()),
         };
@@ -208,14 +230,14 @@ pub fn serve_connection_with_timeout<I: Input, W: Write>(
                 if !sub.is_valid() {
                     return reject(out, RejectReason::InvalidSubscribe);
                 }
-                interval = Some(Duration::from_millis(u64::from(sub.interval_ms)));
+                interval_ms = Some(u64::from(sub.interval_ms));
                 collector.reset();
                 next_due = Instant::now();
             }
             Recv::Msg(_) => return reject(out, RejectReason::UnexpectedMessage),
             Recv::Eof => return Ok(()),
             Recv::Timeout => {
-                if interval.is_none() {
+                if interval_ms.is_none() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "no Subscribe within the handshake timeout",
@@ -223,14 +245,58 @@ pub fn serve_connection_with_timeout<I: Input, W: Write>(
                 }
             }
         }
-        if let Some(every) = interval {
+        if let Some(every_ms) = interval_ms {
             let now = Instant::now();
             if now >= next_due {
                 if let Some(sample) = collector.tick() {
                     send(out, &Msg::Sample(sample))?;
                 }
-                next_due = now + every;
+                next_due = Instant::now() + grid_sleep_duration(now_unix_ms(), every_ms);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_sleep_aligns_to_wall_clock_boundaries() {
+        assert_eq!(grid_sleep_duration(0, 1000), Duration::from_millis(1000));
+        assert_eq!(grid_sleep_duration(5000, 1000), Duration::from_millis(1000));
+        assert_eq!(grid_sleep_duration(5250, 1000), Duration::from_millis(750));
+        assert_eq!(grid_sleep_duration(5950, 1000), Duration::from_millis(50));
+
+        assert_eq!(grid_sleep_duration(6000, 2000), Duration::from_millis(2000));
+        assert_eq!(grid_sleep_duration(6750, 2000), Duration::from_millis(1250));
+    }
+
+    #[test]
+    fn grid_sleep_skips_boundary_when_below_min_guard() {
+        // For 1000ms interval, min_guard is 50ms: 49ms remaining skips to next boundary (1049ms).
+        assert_eq!(grid_sleep_duration(5951, 1000), Duration::from_millis(1049));
+        assert_eq!(grid_sleep_duration(5999, 1000), Duration::from_millis(1001));
+        assert_eq!(grid_sleep_duration(5950, 1000), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn grid_sleep_handles_sub_second_and_edge_intervals() {
+        // 100ms interval -> min_guard = 25ms.
+        assert_eq!(grid_sleep_duration(1000, 100), Duration::from_millis(100));
+        assert_eq!(grid_sleep_duration(1030, 100), Duration::from_millis(70));
+        assert_eq!(grid_sleep_duration(1075, 100), Duration::from_millis(25));
+        assert_eq!(grid_sleep_duration(1076, 100), Duration::from_millis(124));
+        assert_eq!(grid_sleep_duration(1099, 100), Duration::from_millis(101));
+
+        // 50ms interval -> min_guard = 12ms.
+        assert_eq!(grid_sleep_duration(1000, 50), Duration::from_millis(50));
+        assert_eq!(grid_sleep_duration(1038, 50), Duration::from_millis(12));
+        assert_eq!(grid_sleep_duration(1039, 50), Duration::from_millis(61));
+
+        // Zero-interval defensive guard and u64::MAX safety.
+        assert_eq!(grid_sleep_duration(1234, 0), Duration::ZERO);
+        let max_sleep = grid_sleep_duration(u64::MAX, 1000);
+        assert!(max_sleep >= Duration::from_millis(50));
     }
 }
