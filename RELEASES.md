@@ -1,5 +1,16 @@
 # Releases
 
+## v2026.11.0.12 (2026-11-24)
+
+### Features
+- feat(tui): add overview side pane, filters, synchronized cadence, and XDG view persistence
+
+### Fixes
+- fix(tui): use cumulative rounding in stacked CPU chart and optimize chart rendering
+
+### Performance
+- perf(collect): optimize parsers, probe loops, agent phase alignment, and dev profile
+
 ## v2026.11.0.11 (2026-11-23)
 
 ### Fixes
