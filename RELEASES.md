@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.19 (2026-11-28)
+
+### Fixes
+- fix(packaging): add the debhelper token to the maintainer scripts
+
 ## v2026.11.0.18 (2026-11-28)
 
 ### Fixes
