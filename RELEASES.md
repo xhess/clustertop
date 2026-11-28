@@ -1,5 +1,12 @@
 # Releases
 
+## v2026.11.0.16 (2026-11-28)
+
+### Fixes
+- fix(agent): build the cgroup tick without a text step
+- fix(collect): bound newline floods in the process scan
+- fix(collect): keep process bytes out of Tier 0 framing
+
 ## v2026.11.0.15 (2026-11-28)
 
 ### Fixes
