@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.14 (2026-11-28)
+
+### Fixes
+- fix(collect): unquote head header paths in the cgroup probe output
+
 ## v2026.11.0.13 (2026-11-28)
 
 ### Features
