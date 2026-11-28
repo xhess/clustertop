@@ -1,0 +1,19 @@
+# License check of the dependencies (cargo deny check licenses, run by scripts/check.sh).
+# Only the licenses actually relied on are allowed; review before adding one.
+
+[graph]
+# The targets clustertop is built for.
+targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]

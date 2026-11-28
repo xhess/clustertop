@@ -1,0 +1,128 @@
+.\" Man page of clustertop. @VERSION@ and @DATE@ are filled in by scripts/package.sh.
+.TH CLUSTERTOP 1 "@DATE@" "clustertop @VERSION@" "User Commands"
+.SH NAME
+clustertop \- read\-only multi\-node terminal monitor over SSH
+.SH SYNOPSIS
+.B clustertop
+.RI [ options ]
+.br
+.B clustertop agent
+.RB { \-\-stdio | \-\-auto | \-\-serve | \-\-connect }
+.RB [ \-\-socket
+.IR path ]
+.RB [ \-\-tier
+.IR n ]
+.SH DESCRIPTION
+.B clustertop
+shows CPU, memory, disk, network, processes and containers of several Linux
+machines in one terminal UI.
+It only reads from the monitored machines and keeps no history.
+Remote machines are reached with
+.BR ssh (1),
+which also handles authentication.
+.PP
+The optional name
+.B ct
+is a symbolic link to the same program.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " \fIname\-or\-path\fR"
+Config profile name (in the config directory) or path to a configuration file.
+.TP
+.B \-\-clean
+Ignore the saved configuration and disable saving.
+.TP
+.B \-\-reset
+Ignore the saved configuration on startup and overwrite it on save or exit.
+.TP
+.BR \-n ", " \-\-nodes " \fIlist\fR"
+Host names or SSH aliases, comma separated or repeated.
+.TP
+.BI \-\-interval " seconds"
+Sampling interval, overrides the configuration.
+.TP
+.B \-\-once
+Collect one sample per node and exit.
+.TP
+.B \-\-json
+With
+.BR \-\-once ,
+print machine readable JSON.
+.TP
+.BI \-\-theme " name"
+Color theme.
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH AGENT
+.B clustertop agent
+runs on a monitored machine and is normally started over SSH by
+.B clustertop
+itself.
+.TP
+.B \-\-stdio
+Serve one client on standard input and output.
+.TP
+.B \-\-auto
+Use the daemon socket if it is accessible, else serve the session directly.
+.TP
+.B \-\-serve
+Serve clients on a unix socket; exits after 60 seconds without clients.
+.TP
+.B \-\-connect
+Bridge standard input and output to the daemon socket.
+.TP
+.BI \-\-socket " path"
+Socket path, default
+.IR /run/clustertop/agent.sock .
+.TP
+.BI \-\-tier " n"
+With
+.BR \-\-auto ,
+force tier 1 or 2.
+.SH BACKEND TIERS
+Tier 0 needs only a POSIX
+.B sh
+and
+.I /proc
+on the remote machine.
+Tier 1 uses an installed
+.BR clustertop .
+Tier 2 uses the socket activated daemon
+.IR clustertop\-agent.socket ,
+enabled with
+.PP
+.RS
+systemctl enable \-\-now clustertop\-agent.socket
+.RE
+.PP
+Members of group
+.B clustertop
+may connect to it.
+Membership is a privilege: members can read the process metadata of all users,
+including command lines and per\-process IO.
+.SH KEYS
+Press
+.B ?
+in the program for the full list.
+.B q
+quits,
+.B Tab
+and
+.BR 1 \(en 9
+switch tabs.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/clustertop/config.toml
+Configuration; defaults to
+.IR ~/.config/clustertop/config.toml .
+.TP
+.I /run/clustertop/agent.sock
+Daemon socket.
+.SH SEE ALSO
+.BR ssh (1),
+.BR ssh_config (5),
+.BR systemctl (1)

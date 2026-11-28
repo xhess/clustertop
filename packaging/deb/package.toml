@@ -1,0 +1,28 @@
+# cargo-deb metadata of the main package. scripts/package.sh appends this to the
+# exported copy of crates/ct/Cargo.toml; @STAGE@ and @RECIPES@ are filled in there.
+# The maintainer address is a build-time parameter (package.sh --maintainer).
+[package.metadata.deb]
+name = "clustertop"
+section = "admin"
+priority = "optional"
+copyright = "Copyright (c) 2026 xHeSs and clustertop contributors; MIT OR Apache-2.0"
+extended-description = """\
+btop-like terminal UI showing several Linux machines at once, over SSH. It is
+read-only and keeps no history. Includes the optional read-only Tier 2 agent
+units, which are installed but not enabled."""
+# The binary is statically linked. package.sh removes the resulting empty field.
+depends = ""
+recommends = "openssh-client, systemd"
+maintainer-scripts = "@RECIPES@/deb/scripts"
+assets = [
+  ["@STAGE@/usr/bin/clustertop", "usr/bin/", "755"],
+  ["@STAGE@/usr/lib/systemd/system/clustertop-agent.socket", "usr/lib/systemd/system/", "644"],
+  ["@STAGE@/usr/lib/systemd/system/clustertop-agent.service", "usr/lib/systemd/system/", "644"],
+  ["@STAGE@/usr/lib/sysusers.d/clustertop.conf", "usr/lib/sysusers.d/", "644"],
+  ["@STAGE@/usr/share/man/man1/clustertop.1", "usr/share/man/man1/", "644"],
+  ["@STAGE@/usr/share/doc/clustertop/README.md", "usr/share/doc/clustertop/", "644"],
+  ["@STAGE@/usr/share/licenses/clustertop/LICENSE-MIT", "usr/share/doc/clustertop/", "644"],
+  ["@STAGE@/usr/share/licenses/clustertop/LICENSE-APACHE", "usr/share/doc/clustertop/", "644"],
+  ["@STAGE@/usr/share/licenses/clustertop/NOTICE", "usr/share/doc/clustertop/", "644"],
+  ["@STAGE@/usr/share/licenses/clustertop/THIRD-PARTY-LICENSES", "usr/share/doc/clustertop/", "644"],
+]

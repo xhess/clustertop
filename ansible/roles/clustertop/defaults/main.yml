@@ -1,0 +1,18 @@
+---
+# Release to install: the tag without "v" (YYYY.MM.major.minor). Required
+# unless clustertop_tarball is set.
+clustertop_version: ""
+# Controller directory with the tarballs built by scripts/package.sh.
+# Required unless clustertop_tarball is set.
+clustertop_dist_dir: ""
+# Tarball on the controller; the default picks the node's architecture.
+clustertop_tarball: >-
+  {{ clustertop_dist_dir }}/clustertop-{{ clustertop_version
+  }}-{{ ansible_facts['architecture'] }}-linux.tar.gz
+# Install and enable the Tier 2 agent socket.
+clustertop_agent: false
+# Existing users to add to group "clustertop". Members may read the process
+# metadata of all users, so the list is empty by default.
+clustertop_agent_users: []
+# Create the "ct" symbolic link.
+clustertop_alias: false

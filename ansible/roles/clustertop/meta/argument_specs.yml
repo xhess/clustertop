@@ -1,0 +1,23 @@
+---
+argument_specs:
+  main:
+    short_description: Install clustertop from a release tarball
+    options:
+      clustertop_version:
+        type: str
+        default: ""
+      clustertop_dist_dir:
+        type: str
+        default: ""
+      clustertop_tarball:
+        type: str
+      clustertop_agent:
+        type: bool
+        default: false
+      clustertop_agent_users:
+        type: list
+        elements: str
+        default: []
+      clustertop_alias:
+        type: bool
+        default: false

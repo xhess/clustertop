@@ -1,0 +1,6 @@
+---
+- name: Install clustertop
+  hosts: clustertop
+  become: true
+  roles:
+    - role: clustertop

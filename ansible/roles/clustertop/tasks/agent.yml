@@ -1,0 +1,25 @@
+---
+- name: Create the agent user and group
+  ansible.builtin.command:
+    cmd: systemd-sysusers clustertop.conf
+  changed_when: false
+
+- name: Enable the agent socket
+  ansible.builtin.systemd_service:
+    name: clustertop-agent.socket
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Check that the agent users exist
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ item }}"
+  loop: "{{ clustertop_agent_users }}"
+
+- name: Add the agent users to group clustertop
+  ansible.builtin.user:
+    name: "{{ item }}"
+    groups: [clustertop]
+    append: true
+  loop: "{{ clustertop_agent_users }}"

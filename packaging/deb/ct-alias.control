@@ -1,0 +1,11 @@
+Package: clustertop-ct-alias
+Version: @VERSION@
+Architecture: all
+Section: admin
+Priority: optional
+Maintainer: @MAINTAINER@
+Installed-Size: 2
+Depends: clustertop (= @VERSION@)
+Description: "ct" command as an alias for clustertop
+ Adds /usr/bin/ct as a symbolic link to clustertop. Do not install it next to
+ another package that provides a "ct" command.

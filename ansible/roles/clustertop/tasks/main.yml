@@ -1,0 +1,76 @@
+---
+- name: Check the supported systems and the settings
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['system'] == 'Linux'
+      - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+      - clustertop_agent_users | length == 0 or clustertop_agent
+      - not clustertop_agent or ansible_facts['service_mgr'] == 'systemd'
+    fail_msg: >-
+      Needs Linux on x86_64 or aarch64; the agent needs systemd, and
+      clustertop_agent_users needs clustertop_agent.
+
+# The role writes to the paths of the distribution packages and their units.
+- name: Look for a distribution package
+  ansible.builtin.command:
+    argv: "{{ item }}"
+  loop:
+    - [dpkg-query, -W, "-f=${db:Status-Status}", clustertop]
+    - [pacman, -Q, clustertop]
+  register: clustertop_packages
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# dpkg also knows removed packages ("config-files", "not-installed").
+- name: Refuse to overwrite a distribution package
+  ansible.builtin.assert:
+    that:
+      - item.rc != 0 or item.stdout in ['config-files', 'not-installed']
+    fail_msg: >-
+      The distribution package clustertop is installed. Remove it, or leave
+      this node to the package manager.
+  loop: "{{ clustertop_packages.results }}"
+  loop_control:
+    label: "{{ item.item | first }}"
+
+- name: Check that the tarball exists on the controller
+  ansible.builtin.assert:
+    that:
+      - clustertop_tarball is file
+    fail_msg: >-
+      No tarball at "{{ clustertop_tarball }}". Set clustertop_version and
+      clustertop_dist_dir, or clustertop_tarball.
+
+- name: Read the checksum of the tarball from SHA256SUMS
+  vars:
+    clustertop_sums: >-
+      {{ clustertop_dist_dir or (clustertop_tarball | dirname)
+      or '.' }}/SHA256SUMS
+    clustertop_sum_line: >-
+      ^[0-9a-f]{64} [ *]{{ clustertop_tarball | basename | regex_escape }}$
+  ansible.builtin.set_fact:
+    clustertop_checksum: >-
+      {{ lookup('ansible.builtin.file', clustertop_sums).splitlines()
+      | select('match', clustertop_sum_line) | map('truncate', 64, true, '', 0)
+      | first | default('') }}
+
+- name: Check that SHA256SUMS lists the tarball
+  ansible.builtin.assert:
+    that:
+      - clustertop_checksum | length == 64
+    fail_msg: >-
+      SHA256SUMS in clustertop_dist_dir has no entry for
+      "{{ clustertop_tarball | basename }}".
+
+- name: Install the program
+  ansible.builtin.include_tasks: install.yml
+
+- name: Set up the Tier 2 agent
+  ansible.builtin.include_tasks: agent.yml
+  # In check mode the units and the group may not exist yet.
+  when: clustertop_agent and not ansible_check_mode
+
+- name: Set up the ct alias
+  ansible.builtin.include_tasks: alias.yml
+  when: clustertop_alias

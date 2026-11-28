@@ -1,0 +1,113 @@
+---
+# The tarball is unpacked into a temporary directory that is removed again.
+# Check mode cannot unpack, so it skips this part.
+- name: Install from the tarball
+  when: not ansible_check_mode
+  block:
+    - name: Create a temporary directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: clustertop
+      register: clustertop_tmp
+      changed_when: false
+
+    # Verify the copy on the node: these are the bytes that get unpacked.
+    - name: Copy the tarball to the node
+      ansible.builtin.copy:
+        src: "{{ clustertop_tarball }}"
+        dest: "{{ clustertop_tmp.path }}/clustertop.tar.gz"
+        mode: "0600"
+      changed_when: false
+
+    - name: Compute the checksum of the tarball
+      ansible.builtin.stat:
+        path: "{{ clustertop_tmp.path }}/clustertop.tar.gz"
+        checksum_algorithm: sha256
+      register: clustertop_copy
+
+    - name: Verify the tarball against SHA256SUMS
+      ansible.builtin.assert:
+        that:
+          - clustertop_copy.stat.checksum == clustertop_checksum
+        fail_msg: The tarball does not match its checksum in SHA256SUMS.
+
+    - name: Unpack the tarball
+      ansible.builtin.unarchive:
+        src: "{{ clustertop_tmp.path }}/clustertop.tar.gz"
+        remote_src: true
+        dest: "{{ clustertop_tmp.path }}"
+        extra_opts: [--strip-components=1]
+      changed_when: false
+
+    - name: Install the binary
+      ansible.builtin.copy:
+        src: "{{ clustertop_tmp.path }}/usr/bin/clustertop"
+        dest: /usr/bin/clustertop
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart a running clustertop agent
+
+    - name: Create the documentation directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /usr/share/man/man1
+        - /usr/share/doc/clustertop
+        - /usr/share/licenses/clustertop
+
+    - name: Install man page, README and licenses
+      ansible.builtin.copy:
+        src: "{{ clustertop_tmp.path }}/{{ item }}"
+        dest: "/{{ item }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - usr/share/man/man1/clustertop.1
+        - usr/share/doc/clustertop/README.md
+        - usr/share/licenses/clustertop/LICENSE-MIT
+        - usr/share/licenses/clustertop/LICENSE-APACHE
+        - usr/share/licenses/clustertop/NOTICE
+        - usr/share/licenses/clustertop/THIRD-PARTY-LICENSES
+
+    - name: Create the sysusers directory
+      ansible.builtin.file:
+        path: /etc/sysusers.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: clustertop_agent
+
+    - name: Install the agent units and the sysusers file
+      ansible.builtin.copy:
+        src: "{{ clustertop_tmp.path }}/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - src: usr/lib/systemd/system/clustertop-agent.socket
+          dest: /etc/systemd/system/clustertop-agent.socket
+        - src: usr/lib/systemd/system/clustertop-agent.service
+          dest: /etc/systemd/system/clustertop-agent.service
+        - src: usr/lib/sysusers.d/clustertop.conf
+          dest: /etc/sysusers.d/clustertop.conf
+      when: clustertop_agent
+      notify: Restart a running clustertop agent
+
+  always:
+    - name: Remove the temporary directory
+      ansible.builtin.file:
+        path: "{{ clustertop_tmp.path }}"
+        state: absent
+      when: clustertop_tmp.path is defined
+      changed_when: false

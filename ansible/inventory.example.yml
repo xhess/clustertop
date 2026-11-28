@@ -1,0 +1,13 @@
+---
+# Copy, adapt and keep your real inventory outside this repository.
+clustertop:
+  hosts:
+    node-a:
+      # Tier 2 agent on this node, usable by the existing user "monitor".
+      clustertop_agent: true
+      clustertop_agent_users: [monitor]
+    node-b:
+  vars:
+    clustertop_version: "2026.11.0.0"  # the release you built
+    clustertop_dist_dir: "{{ inventory_dir }}/../dist/v{{ clustertop_version }}"
+    clustertop_alias: false

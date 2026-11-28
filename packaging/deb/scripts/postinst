@@ -1,0 +1,16 @@
+#!/bin/sh
+# Create the agent user and group. The Tier 2 socket is deliberately not enabled.
+set -e
+
+if [ "$1" = configure ]; then
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers clustertop.conf
+    else
+        echo "clustertop: systemd-sysusers not found; the agent user was not created" >&2
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        # After an upgrade, a running daemon must not keep serving the old binary.
+        systemctl try-restart clustertop-agent.service || true
+    fi
+fi
