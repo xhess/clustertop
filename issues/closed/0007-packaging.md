@@ -1,8 +1,8 @@
 # 0007: Packaging (tarball, .deb, PKGBUILD, Ansible role)
-- Status: in-progress
+- Status: closed
 - Type: chore
 - Opened: 2026-11-22
-- Plan: [plans/0007-packaging.md](plans/0007-packaging.md)
+- Plan: [plans/0007-packaging.md](../plans/0007-packaging.md)
 ## Description
 Implement ADR 0008: static musl tarballs (x86_64, aarch64) with binary `clustertop`, systemd units, sysusers file, man page/README and licenses; `.deb`; Arch `PKGBUILD`; generic inventory-driven Ansible role in `ansible/` (binary + optional Tier 2 units). `ct` symlink only in an optional alias package. Packages with the binary also carry the third-party license texts, and dependency licenses are checked with cargo-deny.
 ## Acceptance criteria
@@ -12,7 +12,7 @@ Implement ADR 0008: static musl tarballs (x86_64, aarch64) with binary `clustert
 - Packages with the binary contain `THIRD-PARTY-LICENSES`; `scripts/check.sh` checks dependency licenses.
 ## Notes
 Depends on 0006 for units. Maintainer repo upload automation may live in packaging dirs only.
-Usage: [packaging/README.md](../packaging/README.md), [ansible/README.md](../ansible/README.md).
+Usage: [packaging/README.md](../../packaging/README.md), [ansible/README.md](../../ansible/README.md).
 
 ### Verification (2026-11-28, tag `v2026.11.0.14`)
 - `scripts/package.sh --allow-missing`: x86_64 tarball, `.deb`, `all` alias `.deb` and Arch recipe built. Binary is static, reports `clustertop 2026.11.14` and contains no build-host home path. Control data and contents listed; no empty `Depends:`. Paths with spaces and shell/sed metacharacters work.
@@ -50,3 +50,5 @@ x86_64 packages of both tags, built with the recipes of `v2026.11.0.17`; the Arc
 - The standard library license collection is untested with rustup and Debian toolchains; they now abort if a text is not found where expected.
 - The musl copyright file comes from the installed `musl` package, which need not be the version in the Rust target's `libc.a`.
 - The static binaries also contain GCC start-up objects from the Rust target (GCC Runtime Library Exception); no text for them is included.
+
+Closed 2026-11-28: acceptance criteria met for x86_64; aarch64 moved to #0027. The other open points above remain untested or undecided.
