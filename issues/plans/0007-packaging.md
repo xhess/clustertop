@@ -1,5 +1,5 @@
 # Plan 0007: Packaging
-Issue: [0007](../0007-packaging.md) · ADRs: 0007, 0008, 0011
+Issue: [0007](../0007-packaging.md) · ADRs: 0007, 0008, 0011, 0012
 
 ## Goal
 One command builds every artifact of ADR 0008 from a release tag, and a generic Ansible role deploys the result.
@@ -13,11 +13,11 @@ One command builds every artifact of ADR 0008 from a release tag, and a generic 
 - **Versions**: artifact and package versions are the tag without `v` (`YYYY.MM.major.minor`). The script checks that the tag's Cargo version follows `docs/versioning.md` and that the built binary reports it.
 - **Binary**: `cargo build --release --locked --target <arch>-unknown-linux-musl`, stripped, host paths remapped. A missing target is an error unless `--allow-missing`; the script never installs toolchains.
 - **Tarball**: `clustertop-<version>-<arch>-linux.tar.gz`, FHS-like tree under one top directory, deterministic metadata.
-- **.deb**: `cargo-deb` metadata kept in `packaging/deb/` and appended to the exported copy of `crates/ct/Cargo.toml`, so the checkout stays untouched. The script removes the empty `Depends:` field. cargo-deb cannot build `Architecture: all`, so the script assembles the alias package itself.
+- **.deb**: `cargo-deb` metadata kept in `packaging/deb/` and appended to the exported copy of `crates/ct/Cargo.toml`, so the checkout stays untouched. The script removes the empty `Depends:` field. cargo-deb cannot build `Architecture: all`, so the script assembles the alias package itself (ADR 0012).
 - **Maintainer**: build-time parameter (`--maintainer` / `CT_MAINTAINER`); the repository holds no address.
 - **Arch**: split `PKGBUILD` (`clustertop`, `clustertop-ct-alias`) building from a source tarball of the tag; `package.sh` fills in version and checksums. `makepkg` runs only on request. `check()` leaves out the socket end-to-end tests (`crates/ct/tests/agent_socket.rs`, unix socket path limit).
 - **Alias**: `ct` symlink only in `clustertop-ct-alias`.
-- **Third-party licenses**: `packaging/third-party-licenses.py` (Python standard library only) writes `THIRD-PARTY-LICENSES` per target from `cargo metadata` of the packaged source; used by `package.sh` and the `PKGBUILD`. A crate without license text stops the build.
+- **Third-party licenses**: `packaging/third-party-licenses.py` (Python 3.11 standard library only; `python` is an accepted build dependency) writes `THIRD-PARTY-LICENSES` per target; used by `package.sh` and the `PKGBUILD` only. Crates come from `cargo metadata` of the packaged source. The standard library stays the distribution toolchain's: its notice, plus the license files from the library sources (`rust-src`, a `makedepends`): bundled components, `vendor/` crates matching the toolchain's `.rlib` files with versions from `library/Cargo.lock`, and LLVM libunwind for musl. Any missing text or a source/toolchain version mismatch stops the package build; the dev build and `scripts/check.sh` do not run the script.
 - **License check**: `deny.toml`; `scripts/check.sh` runs `cargo deny check licenses` offline when cargo-deny is installed.
 - **Ansible**: role `clustertop` installs from a tarball on the controller; agent units and alias are opt-in; no defaults that name hosts, URLs or repositories.
 
@@ -35,4 +35,8 @@ Build from the latest tag; list package contents and control data; check the bin
 ## Risks / open points
 - `clustertop --version` prints the Cargo form of the tag (`2026.11.14` for `v2026.11.0.14`).
 - No project URL is defined yet (`PKGBUILD` has no `url`, the `.deb` no `Homepage`).
-- The toolchain notices (Rust standard library, musl) are whatever the build system ships and may be abridged or absent.
+- The list of standard library crates follows what the toolchain ships, so it can exceed what is linked. Other toolchains than Arch's are untested.
+- The musl copyright file is that of the installed `musl` package, not read from the toolchain's own `libc.a`.
+
+## Changes
+- 2026-11-28: standard library license texts are read from the library sources; missing texts abort instead of warning; ADR 0012.

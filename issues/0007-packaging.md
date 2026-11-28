@@ -22,9 +22,17 @@ Usage: [packaging/README.md](../packaging/README.md), [ansible/README.md](../ans
 - Ansible role: `yamllint`, `ansible-lint` (production profile) and `--syntax-check` pass. Run locally in the throwaway system: defaults, opt-in agent, user and alias, second run without changes, check mode, restart of a running agent on upgrade, refusal of unknown users, a foreign `/usr/bin/ct` and a missing tarball.
 - `cargo deny check licenses` passes offline.
 
+### Standard library license texts (2026-11-28, Arch toolchain, tag `v2026.11.0.15`)
+- `scripts/package.sh --arch x86_64` builds all x86_64 artifacts; `THIRD-PARTY-LICENSES` holds the standard library notice, the bundled components, 12 standard library dependencies, LLVM libunwind and musl.
+- Clean Arch chroot build with `rust-src` from `makedepends`: `check()` passes, both packages install and remove, `clustertop --version` matches, `THIRD-PARTY-LICENSES` has the standard library sections.
+- Aborts tried with an altered copy of the toolchain: missing library sources, dependency or component license text, libunwind license, notice license text, musl copyright file, and a source version differing from the toolchain.
+- `./scripts/check.sh` passes.
+
 ### Not verified / open
 - No install on Debian 13; the `.deb` files were only inspected, not read by `dpkg`.
 - aarch64 was not built (target not installed).
 - The Ansible role was not run over SSH, on Debian or on several nodes.
 - No project URL is defined.
-- Review the toolchain sections of `THIRD-PARTY-LICENSES` before distributing: the tested distribution toolchain ships a standard library notice without the license list of its own dependencies.
+- The standard library license collection is untested with rustup and Debian toolchains; they now abort if a text is not found where expected.
+- The musl copyright file comes from the installed `musl` package, which need not be the version in the Rust target's `libc.a`.
+- The static binaries also contain GCC start-up objects from the Rust target (GCC Runtime Library Exception); no text for them is included.
