@@ -7,6 +7,7 @@
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
+use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,9 @@ fn grid_sleep_duration(now_ms: u64, interval_ms: u64) -> Duration {
 /// Delay of the second process scan when the interval is at least twice as long.
 const EARLY_SCAN_GAP: Duration = Duration::from_secs(1);
 
+/// Delay before asking again while another client's scan is running.
+const BUSY_RETRY: Duration = Duration::from_millis(50);
+
 /// Time until the next scan: the next grid boundary that leaves at least half an
 /// interval, so no delta window gets tiny and a slow scan cannot run back to back.
 fn scan_sleep_duration(now_ms: u64, interval_ms: u64) -> Duration {
@@ -80,7 +84,11 @@ impl<S: Scanner> Scheduled<S> {
         if Instant::now() < self.due {
             return Ok(());
         }
-        if let Some(frame) = self.scanner.frame(Duration::from_millis(every_ms)) {
+        let Poll::Ready(result) = self.scanner.frame(Duration::from_millis(every_ms)) else {
+            self.due = Instant::now() + BUSY_RETRY;
+            return Ok(());
+        };
+        if let Some(frame) = result {
             out.write_all(&frame)?;
             out.flush()?;
         }
@@ -399,6 +407,36 @@ mod tests {
         assert_eq!(scan_sleep_duration(5000, 2000), Duration::from_millis(1000));
         assert_eq!(scan_sleep_duration(6000, 2000), Duration::from_millis(2000));
         assert_eq!(scan_sleep_duration(5500, 2000), Duration::from_millis(2500));
+    }
+
+    /// Busy on the first call, then delivers.
+    struct BusyOnce(bool);
+
+    impl Scanner for BusyOnce {
+        const EARLY_SECOND_RUN: bool = true;
+
+        fn frame(&mut self, _interval: Duration) -> Poll<Option<Vec<u8>>> {
+            if std::mem::replace(&mut self.0, false) {
+                Poll::Pending
+            } else {
+                Poll::Ready(Some(vec![1]))
+            }
+        }
+    }
+
+    #[test]
+    fn a_busy_scan_is_retried_soon_and_still_counts_as_the_first_run() {
+        let mut scan = Scheduled::new(BusyOnce(true));
+        let mut out = Vec::new();
+        scan.run_if_due(&mut out, 60_000).expect("busy");
+        assert!(out.is_empty() && scan.first);
+        assert!(scan.due <= Instant::now() + BUSY_RETRY);
+
+        scan.due = Instant::now();
+        scan.run_if_due(&mut out, 60_000).expect("ready");
+        assert_eq!(out, [1]);
+        assert!(!scan.first);
+        assert!(scan.due <= Instant::now() + EARLY_SCAN_GAP);
     }
 
     #[test]

@@ -7,8 +7,13 @@
 //!
 //! Load: the daemon serves up to 32 clients under `MemoryMax=64M`, and their ticks are
 //! aligned to the same grid. So clients share one recent raw snapshot ([`ScanSource`]),
-//! only one scan, delta or encoding runs at a time, and each client keeps its own delta
-//! baseline with just the data the next delta needs.
+//! only one scan per kind and one delta or encoding run at a time, encoded lists are
+//! small ([`MAX_SCAN_FRAME_BYTES`]) because a stalled client keeps its frame, and each
+//! client keeps its own delta baseline with just the data the next delta needs.
+//!
+//! A read below `/proc` can hang (a process stuck while its memory map is locked), so no
+//! client ever waits for another one's scan: it is told to come back
+//! ([`Poll::Pending`]) and keeps sending samples meanwhile.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -18,7 +23,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
 
 use ct_collect::{
@@ -27,7 +33,7 @@ use ct_collect::{
 };
 use ct_proto::{encode_frame, CgroupSample, Msg, ProcessSample, WireError};
 
-use crate::collector::{push_lossy_terminated, read_capped_into};
+use crate::collector::{push_lossy_terminated, read_capped_into, read_up_to};
 
 /// Oldest snapshot another client may reuse, however long its interval is.
 const MAX_SHARED_AGE: Duration = Duration::from_millis(250);
@@ -38,6 +44,15 @@ static LOCAL: LazyLock<Arc<ScanSource>> =
 
 /// Command line bytes read per process (`head -c 256` in the Tier 0 probe).
 const MAX_CMDLINE_BYTES: u64 = 256;
+
+/// `/etc/passwd` bytes read; hosts with many accounts exceed the usual file limit.
+const MAX_PASSWD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Upper bound for the payload of an encoded process or cgroup list. Every client can
+/// hold one such frame while its socket is stalled, so this times the client limit must
+/// stay well below the daemon's `MemoryMax`.
+const MAX_SCAN_FRAME_BYTES: usize = 1024 * 1024;
+const _: () = assert!(crate::MAX_CLIENTS * MAX_SCAN_FRAME_BYTES <= 32 * 1024 * 1024);
 
 /// Cgroup directory levels below the mount point that are scanned (as in Tier 0).
 const CGROUP_DEPTH: usize = 5;
@@ -88,44 +103,88 @@ impl Roots {
     }
 }
 
-/// The latest raw snapshot of one kind and when it was taken.
-type Cached<T> = Option<(Instant, Arc<T>)>;
-
-#[derive(Debug, Default)]
-struct Cache {
-    processes: Cached<RawProcTick>,
-    cgroups: Cached<RawCgroupTick>,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Returns the cached snapshot if it is younger than `max_age`, else takes a new one.
-fn recent<T>(
-    slot: &mut Cached<T>,
-    max_age: Duration,
-    take: impl FnOnce() -> Option<T>,
-) -> Option<Arc<T>> {
-    if let Some((taken, snapshot)) = slot {
-        if taken.elapsed() < max_age {
-            return Some(Arc::clone(snapshot));
-        }
+#[derive(Debug)]
+struct Slot<T> {
+    /// The latest completed snapshot and when it was completed.
+    latest: Option<(Instant, Arc<T>)>,
+    /// Some client is taking the next one.
+    scanning: bool,
+}
+
+/// The snapshots of one kind. The lock is never held while scanning.
+#[derive(Debug)]
+struct Shared<T>(Mutex<Slot<T>>);
+
+impl<T> Default for Shared<T> {
+    fn default() -> Self {
+        Self(Mutex::new(Slot {
+            latest: None,
+            scanning: false,
+        }))
     }
-    *slot = None;
-    let snapshot = Arc::new(take()?);
-    *slot = Some((Instant::now(), Arc::clone(&snapshot)));
-    Some(snapshot)
+}
+
+/// Releases the claim to scan, also if the scan panics.
+struct Claim<'a, T>(&'a Shared<T>);
+
+impl<T> Drop for Claim<'_, T> {
+    fn drop(&mut self) {
+        lock(&self.0 .0).scanning = false;
+    }
+}
+
+impl<T> Shared<T> {
+    /// A snapshot younger than `max_age` or completed after `since` (when the caller
+    /// started to wait), taking a new one if nobody else is doing so. Never waits for
+    /// another caller: [`Poll::Pending`] means ask again soon. The last snapshot is kept
+    /// during a scan, so a waiting caller cannot miss every result and starve.
+    fn poll(
+        &self,
+        max_age: Duration,
+        since: Instant,
+        take: impl FnOnce() -> Option<T>,
+    ) -> Poll<Option<Arc<T>>> {
+        {
+            let mut slot = lock(&self.0);
+            if let Some((taken, snapshot)) = &slot.latest {
+                if *taken > since || taken.elapsed() < max_age {
+                    return Poll::Ready(Some(Arc::clone(snapshot)));
+                }
+            }
+            if slot.scanning {
+                return Poll::Pending;
+            }
+            slot.scanning = true;
+        }
+        let claim = Claim(self);
+        let snapshot = take().map(Arc::new);
+        lock(&self.0).latest = snapshot.as_ref().map(|s| (Instant::now(), Arc::clone(s)));
+        drop(claim);
+        Poll::Ready(snapshot)
+    }
 }
 
 /// Where the snapshots of all scanners come from.
 #[derive(Debug)]
 pub(crate) struct ScanSource {
     roots: Roots,
-    cache: Mutex<Cache>,
+    processes: Shared<RawProcTick>,
+    cgroups: Shared<RawCgroupTick>,
+    /// Held for delta and encoding (CPU only), to bound peak memory.
+    work: Mutex<()>,
 }
 
 impl ScanSource {
     fn new(roots: Roots) -> Self {
         Self {
             roots,
-            cache: Mutex::default(),
+            processes: Shared::default(),
+            cgroups: Shared::default(),
+            work: Mutex::default(),
         }
     }
 
@@ -149,7 +208,8 @@ pub(crate) trait Scanner {
 
     /// Scans, computes rates against the previous run (zero on the first one) and
     /// encodes the message; `None` if the node could not be read.
-    fn frame(&mut self, interval: Duration) -> Option<Vec<u8>>;
+    /// [`Poll::Pending`] while another client's scan is running: call again soon.
+    fn frame(&mut self, interval: Duration) -> Poll<Option<Vec<u8>>>;
 }
 
 /// `CLK_TCK` and page size from the ELF auxiliary vector; zero if absent.
@@ -191,14 +251,26 @@ fn real_uid(status: &str) -> Option<u32> {
         .ok()
 }
 
+/// The passwd file up to [`MAX_PASSWD_BYTES`], without a line cut off by that limit
+/// (its uid could be a prefix of the real one).
+fn read_passwd(path: &Path) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    read_up_to(path, &mut buf, MAX_PASSWD_BYTES)?;
+    if buf.len() as u64 == MAX_PASSWD_BYTES {
+        let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        buf.truncate(end);
+    }
+    Some(buf)
+}
+
 fn read_proc_tick(roots: &Roots) -> Option<RawProcTick> {
     let mut buf = Vec::with_capacity(8 * 1024);
     read_capped_into(roots.proc.join("self/auxv"), &mut buf);
     let (clk_tck, page_size) = parse_auxv(&buf);
     read_capped_into(roots.proc.join("uptime"), &mut buf)?;
     let mut tick = ProcTickBuilder::new(&String::from_utf8_lossy(&buf), clk_tck, page_size)?;
-    if read_capped_into(&roots.passwd, &mut buf).is_some() {
-        tick.passwd(&String::from_utf8_lossy(&buf));
+    if let Some(passwd) = read_passwd(&roots.passwd) {
+        tick.passwd(&String::from_utf8_lossy(&passwd));
     }
 
     let mut path = roots.proc.clone();
@@ -353,7 +425,7 @@ fn render_cgroup_tick(roots: &Roots) -> String {
     head
 }
 
-/// Encodes `items`; if they exceed the frame limit, keeps the busiest half until they
+/// Encodes `items`; if they exceed [`MAX_SCAN_FRAME_BYTES`], keeps the busiest half until they
 /// fit, so an extreme node degrades the list instead of ending the session.
 fn encode_capped<T>(
     mut items: Vec<T>,
@@ -366,8 +438,9 @@ fn encode_capped<T>(
         let len = items.len();
         let msg = wrap(items);
         match encode_frame(&msg) {
-            Ok(frame) => return Some(frame),
-            Err(WireError::FrameTooLarge(_)) if len > 0 => {
+            // The frame is the payload behind its 4-byte length.
+            Ok(frame) if frame.len() <= 4 + MAX_SCAN_FRAME_BYTES => return Some(frame),
+            Ok(_) | Err(WireError::FrameTooLarge(_)) if len > 0 => {
                 items = unwrap(msg);
                 if !sorted {
                     items.sort_by(busiest_first);
@@ -375,7 +448,7 @@ fn encode_capped<T>(
                 }
                 items.truncate(len / 2);
             }
-            Err(_) => return None,
+            _ => return None,
         }
     }
 }
@@ -438,30 +511,45 @@ fn counters(tick: &RawProcTick) -> RawProcTick {
 pub(crate) struct ProcessScanner {
     source: Arc<ScanSource>,
     prev: Option<RawProcTick>,
+    waiting_since: Option<Instant>,
 }
 
 impl ProcessScanner {
     pub(crate) fn new(source: Arc<ScanSource>) -> Self {
-        Self { source, prev: None }
+        Self {
+            source,
+            prev: None,
+            waiting_since: None,
+        }
     }
 
-    /// Next samples from a snapshot at most `max_age` old.
-    fn samples(&mut self, cache: &mut Cache, max_age: Duration) -> Option<Vec<ProcessSample>> {
-        let roots = &self.source.roots;
-        let cur = recent(&mut cache.processes, max_age, || read_proc_tick(roots))?;
-        let samples = diff_processes(self.prev.as_ref().unwrap_or(&cur), &cur);
-        self.prev = Some(counters(&cur));
-        Some(samples)
+    /// A snapshot at most `max_age` old, or newer than the start of this wait.
+    fn snapshot(&mut self, max_age: Duration) -> Poll<Option<Arc<RawProcTick>>> {
+        let since = *self.waiting_since.get_or_insert_with(Instant::now);
+        let source = &self.source;
+        let snapshot = ready!(source
+            .processes
+            .poll(max_age, since, || read_proc_tick(&source.roots)));
+        self.waiting_since = None;
+        Poll::Ready(snapshot)
+    }
+
+    /// Samples of `cur` against the previous run.
+    fn samples(&mut self, cur: &RawProcTick) -> Vec<ProcessSample> {
+        let samples = diff_processes(self.prev.as_ref().unwrap_or(cur), cur);
+        self.prev = Some(counters(cur));
+        samples
     }
 }
 
 impl Scanner for ProcessScanner {
     const EARLY_SECOND_RUN: bool = true;
 
-    fn frame(&mut self, interval: Duration) -> Option<Vec<u8>> {
+    fn frame(&mut self, interval: Duration) -> Poll<Option<Vec<u8>>> {
+        let snapshot = ready!(self.snapshot(shared_age(interval)));
         let source = Arc::clone(&self.source);
-        let mut cache = source.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        process_frame(self.samples(&mut cache, shared_age(interval))?)
+        let _one_at_a_time = lock(&source.work);
+        Poll::Ready(snapshot.and_then(|cur| process_frame(self.samples(&cur))))
     }
 }
 
@@ -470,32 +558,45 @@ impl Scanner for ProcessScanner {
 pub(crate) struct CgroupScanner {
     source: Arc<ScanSource>,
     prev: Option<Arc<RawCgroupTick>>,
+    waiting_since: Option<Instant>,
 }
 
 impl CgroupScanner {
     pub(crate) fn new(source: Arc<ScanSource>) -> Self {
-        Self { source, prev: None }
+        Self {
+            source,
+            prev: None,
+            waiting_since: None,
+        }
     }
 
-    /// Next samples from a snapshot at most `max_age` old.
-    fn samples(&mut self, cache: &mut Cache, max_age: Duration) -> Option<Vec<CgroupSample>> {
-        let roots = &self.source.roots;
-        let cur = recent(&mut cache.cgroups, max_age, || {
-            parse_cgroup_tick(&render_cgroup_tick(roots)).ok()
-        })?;
+    /// A snapshot at most `max_age` old, or newer than the start of this wait.
+    fn snapshot(&mut self, max_age: Duration) -> Poll<Option<Arc<RawCgroupTick>>> {
+        let since = *self.waiting_since.get_or_insert_with(Instant::now);
+        let source = &self.source;
+        let snapshot = ready!(source.cgroups.poll(max_age, since, || {
+            parse_cgroup_tick(&render_cgroup_tick(&source.roots)).ok()
+        }));
+        self.waiting_since = None;
+        Poll::Ready(snapshot)
+    }
+
+    /// Samples of `cur` against the previous run.
+    fn samples(&mut self, cur: Arc<RawCgroupTick>) -> Vec<CgroupSample> {
         let samples = diff_cgroups(self.prev.as_deref().unwrap_or(&cur), &cur);
         self.prev = Some(cur);
-        Some(samples)
+        samples
     }
 }
 
 impl Scanner for CgroupScanner {
     const EARLY_SECOND_RUN: bool = false;
 
-    fn frame(&mut self, interval: Duration) -> Option<Vec<u8>> {
+    fn frame(&mut self, interval: Duration) -> Poll<Option<Vec<u8>>> {
+        let snapshot = ready!(self.snapshot(shared_age(interval)));
         let source = Arc::clone(&self.source);
-        let mut cache = source.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        cgroup_frame(self.samples(&mut cache, shared_age(interval))?)
+        let _one_at_a_time = lock(&source.work);
+        Poll::Ready(snapshot.and_then(|cur| cgroup_frame(self.samples(cur))))
     }
 }
 
@@ -583,15 +684,25 @@ mod tests {
 
     /// A scan that never reuses a cached snapshot.
     fn processes(scan: &mut ProcessScanner) -> Option<Vec<ProcessSample>> {
-        let source = Arc::clone(&scan.source);
-        let mut cache = source.cache.lock().expect("cache");
-        scan.samples(&mut cache, Duration::ZERO)
+        processes_within(scan, Duration::ZERO)
+    }
+
+    fn processes_within(
+        scan: &mut ProcessScanner,
+        max_age: Duration,
+    ) -> Option<Vec<ProcessSample>> {
+        let Poll::Ready(snapshot) = scan.snapshot(max_age) else {
+            panic!("nobody else is scanning");
+        };
+        let snapshot = snapshot?;
+        Some(scan.samples(&snapshot))
     }
 
     fn cgroups(scan: &mut CgroupScanner) -> Option<Vec<CgroupSample>> {
-        let source = Arc::clone(&scan.source);
-        let mut cache = source.cache.lock().expect("cache");
-        scan.samples(&mut cache, Duration::ZERO)
+        let Poll::Ready(snapshot) = scan.snapshot(Duration::ZERO) else {
+            panic!("nobody else is scanning");
+        };
+        Some(scan.samples(snapshot?))
     }
 
     fn auxv(pairs: &[(usize, usize)]) -> Vec<u8> {
@@ -706,12 +817,9 @@ mod tests {
         let minute = Duration::from_secs(60);
         let mut a = ProcessScanner::new(Arc::clone(&source));
         let mut b = ProcessScanner::new(Arc::clone(&source));
-        a.samples(&mut source.cache.lock().expect("cache"), minute)
-            .expect("a");
+        processes_within(&mut a, minute).expect("a");
         t.process(11, 0, b"later");
-        let seen = b
-            .samples(&mut source.cache.lock().expect("cache"), minute)
-            .expect("b");
+        let seen = processes_within(&mut b, minute).expect("b");
         assert_eq!(seen.len(), 1, "cached snapshot reused");
         assert_eq!(seen[0].command, "app", "strings come from the snapshot");
 
@@ -732,7 +840,7 @@ mod tests {
         assert!(!roots.has_processes());
         assert!(!roots.has_cgroups());
         let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(roots)));
-        assert!(scan.frame(Duration::from_secs(1)).is_none());
+        assert_eq!(scan.frame(Duration::from_secs(1)), Poll::Ready(None));
     }
 
     #[test]
@@ -770,5 +878,96 @@ mod tests {
         };
         assert!(!kept.is_empty() && kept.len() < 40_000);
         assert_eq!(kept[0].pid, 39_999);
+        // One stalled frame per client must fit well within `MemoryMax=64M`.
+        assert!(frame.len() <= 4 + MAX_SCAN_FRAME_BYTES, "{}", frame.len());
+    }
+
+    #[test]
+    fn passwd_is_read_beyond_the_file_limit_without_a_cut_off_line() {
+        let t = Tree::new("passwd");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.process(10, 0, b"app");
+        let filler = "# filler line\n".repeat(10_000);
+        assert!(filler.len() > 64 * 1024);
+        t.write(
+            "passwd",
+            format!("{filler}user-a:x:1000:1000::/:/bin/sh\n").as_bytes(),
+        );
+        let source = Arc::new(ScanSource::new(t.roots()));
+        let mut scan = ProcessScanner::new(Arc::clone(&source));
+        assert_eq!(processes(&mut scan).expect("scan")[0].user, "user-a");
+
+        // The limit falls right after the uid field of an unfinished line.
+        let cut = "user-cut:x:1000";
+        let max = usize::try_from(MAX_PASSWD_BYTES).expect("fits");
+        let mut passwd = vec![b'#'; max - cut.len() - 1];
+        passwd.push(b'\n');
+        passwd.extend_from_slice(format!("{cut}0:1000::/:/bin/sh\n").as_bytes());
+        t.write("passwd", &passwd);
+        assert_eq!(processes(&mut scan).expect("scan")[0].user, "1000");
+    }
+
+    #[test]
+    fn a_hung_scan_blocks_neither_other_clients_nor_other_scans() {
+        let t = Tree::new("hung");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.write("cgroup/cgroup.controllers", b"cpu\n");
+        t.process(10, 0, b"app");
+        // Opening a FIFO blocks until there is a writer, like a stuck cmdline read.
+        let cmdline = t.0.join("proc/10/cmdline");
+        fs::remove_file(&cmdline).expect("remove");
+        let made = std::process::Command::new("mkfifo").arg(&cmdline).status();
+        assert!(made.expect("mkfifo").success());
+
+        let source = Arc::new(ScanSource::new(t.roots()));
+        let mut stuck = ProcessScanner::new(Arc::clone(&source));
+        let stuck = std::thread::spawn(move || stuck.frame(Duration::from_secs(1)));
+        while !lock(&source.processes.0).scanning {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut others: Vec<ProcessScanner> = (0..31)
+            .map(|_| ProcessScanner::new(Arc::clone(&source)))
+            .collect();
+        for other in &mut others {
+            assert_eq!(other.frame(Duration::from_secs(1)), Poll::Pending);
+        }
+        let mut cgroups = CgroupScanner::new(Arc::clone(&source));
+        assert!(matches!(
+            cgroups.frame(Duration::from_secs(1)),
+            Poll::Ready(Some(_))
+        ));
+
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&cmdline)
+                .expect("release"),
+        );
+        assert!(matches!(stuck.join().expect("join"), Poll::Ready(Some(_))));
+        // Everyone who waited gets that result, however long ago it was taken.
+        std::thread::sleep(Duration::from_millis(5));
+        for other in &mut others {
+            let Poll::Ready(Some(_)) = other.snapshot(Duration::ZERO) else {
+                panic!("waiting client starved");
+            };
+        }
+    }
+
+    #[test]
+    fn a_waiting_caller_is_served_even_if_the_next_scan_already_runs() {
+        let shared = Shared::<u32>::default();
+        let since = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        let first = shared.poll(Duration::ZERO, since, || Some(1));
+        assert_eq!(first, Poll::Ready(Some(Arc::new(1))));
+        std::thread::sleep(Duration::from_millis(2));
+        let next = shared.poll(Duration::ZERO, Instant::now(), || {
+            let waiter = shared.poll(Duration::ZERO, since, || unreachable!());
+            assert_eq!(waiter, Poll::Ready(Some(Arc::new(1))));
+            let newcomer = shared.poll(Duration::ZERO, Instant::now(), || unreachable!());
+            assert_eq!(newcomer, Poll::Pending);
+            Some(2)
+        });
+        assert_eq!(next, Poll::Ready(Some(Arc::new(2))));
     }
 }

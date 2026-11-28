@@ -30,12 +30,13 @@ const MAX_FILE_BYTES: u64 = 65_536;
 /// Reads `path` (at most [`MAX_FILE_BYTES`]) into `buf`; missing or unreadable
 /// files return `None` without retaining partial data.
 pub(crate) fn read_capped_into(path: impl AsRef<Path>, buf: &mut Vec<u8>) -> Option<()> {
+    read_up_to(path, buf, MAX_FILE_BYTES)
+}
+
+/// [`read_capped_into`] with an explicit limit.
+pub(crate) fn read_up_to(path: impl AsRef<Path>, buf: &mut Vec<u8>, max: u64) -> Option<()> {
     buf.clear();
-    File::open(path)
-        .ok()?
-        .take(MAX_FILE_BYTES)
-        .read_to_end(buf)
-        .ok()?;
+    File::open(path).ok()?.take(max).read_to_end(buf).ok()?;
     Some(())
 }
 

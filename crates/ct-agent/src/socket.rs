@@ -7,7 +7,8 @@
 //!
 //! Every client gets one thread, its own subscription and its own delta baselines, so
 //! `MemoryMax`/`TasksMax` in the unit are bounded by [`MAX_CLIENTS`]; process and cgroup
-//! scans share recent snapshots and run one at a time to bound load and peak memory.
+//! scans share recent snapshots and run once at a time per kind to bound load and peak
+//! memory.
 
 use std::fs;
 use std::io::{self, Read, Write};

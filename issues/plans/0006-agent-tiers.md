@@ -58,7 +58,9 @@ Deviations from the design above, all recorded here because the ADRs do not cove
 - Processes are built through `ct_collect::ProcTickBuilder` (same field rules as the text parser, but no framing a command line could imitate); cgroups are rendered into the Tier 0 tick format for `parse_cgroup_tick`. `CLK_TCK`/page size come from `/proc/self/auxv`.
 - `Welcome.caps.cgroups` requires cgroup v2 (`/sys/fs/cgroup/cgroup.controllers`).
 - A re-subscribe with an unchanged interval no longer resets the sample baseline. A newly enabled scan answers at once with zero rates; processes follow after 1 s, then both follow the sample grid.
-- Clients share a raw snapshot for at most `min(interval / 4, 250 ms)` and keep their own delta baseline; scans run one at a time. Lists exceeding the 4 MiB frame limit are cut to the busiest entries.
+- Clients share a raw snapshot for at most `min(interval / 4, 250 ms)` and keep their own delta baseline; one scan per kind and one delta/encoding run at a time. Encoded lists are capped at 1 MiB (a stalled client keeps its frame; 32 x 4 MiB would exceed `MemoryMax`) and cut to the busiest entries.
+- No client waits for another one's scan (a `/proc` read can hang): it retries after 50 ms and keeps sending samples; any snapshot completed since it started waiting serves it. Open: the client that runs a hung scan stays blocked, and no new scan of that kind starts until the read returns.
+- Open: baselines are not bounded per daemon. Each client keeps about 100 bytes per process, and cgroup snapshots are only shared by clients that scan together.
 - Runtime container names (`docker ps` / `podman ps`) are not resolved by the agent; that stays client-side.
 - Checked locally with 32 clients, both scans at 500 ms, in a user unit with the service's syscall filter and `MemoryMax=64M`: all samples delivered, no `SIGSYS`, peak about 12 MiB (about 480 processes, 80 cgroups). Not checked with the real system unit and its capabilities.
 
