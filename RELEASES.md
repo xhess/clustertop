@@ -1,5 +1,11 @@
 # Releases
 
+## v2026.11.0.15 (2026-11-28)
+
+### Fixes
+- fix(tui): neutralise control characters before they reach the terminal
+- fix(session): replace invalid UTF-8 in probe output
+
 ## v2026.11.0.14 (2026-11-28)
 
 ### Fixes
