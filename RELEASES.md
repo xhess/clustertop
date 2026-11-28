@@ -1,5 +1,13 @@
 # Releases
 
+## v2026.11.0.17 (2026-11-28)
+
+### Fixes
+- fix(session): reconnect scans that never complete a tick
+- fix(collect): share the cgroup tick budget between subtrees
+- fix(tui): show the omitted cgroup count on the Containers tab
+- fix(session): truncate over-cap scan ticks instead of reconnecting
+
 ## v2026.11.0.16 (2026-11-28)
 
 ### Fixes
