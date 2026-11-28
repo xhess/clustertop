@@ -24,6 +24,25 @@
         0* | 1 | 1.*) ;;
         *) ct_gap=1 ;;
     esac
+    # The first 256 lines of each command line file, behind its path.
+    ct_grep() {
+        LC_ALL=C grep -a -H -m 256 '' "$@" 2>/dev/null
+    }
+    # One `grep` for all files. On a node with so many processes that it cannot be
+    # executed (status 126: the kernel's argument limit), batches of 500 (#0023). Not
+    # always batches: growing "$@" file by file is slow in some shells.
+    ct_cmdlines() {
+        ct_grep /dev/null /proc/[0-9]*/cmdline
+        [ "$?" -ge 126 ] || return 0
+        set -- /dev/null
+        for ct_p in /proc/[0-9]*; do
+            set -- "$@" "$ct_p/cmdline"
+            [ "$#" -gt 500 ] || continue
+            ct_grep "$@"
+            set -- /dev/null
+        done
+        ct_grep "$@"
+    }
     printf 'CTPROCPROBE 2\n'
     while :; do
         # Any local user chooses the bytes of cmdline and comm, newlines included, so no
@@ -32,7 +51,7 @@
         # 256 lines, so -m stops a flood of newlines before each one gets a prefix.
         {
             printf '%s\n' /proc/[0-9]*
-            LC_ALL=C grep -a -H -m 256 '' /dev/null /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' '
+            ct_cmdlines | tr '\0' ' '
         } | LC_ALL=C awk -v hz="$ct_hz" -v pg="$ct_pg" '
         function flush_cmd() {
             if (cmd_pid != "") printf "C %s\t%s\n", cmd_pid, cmd

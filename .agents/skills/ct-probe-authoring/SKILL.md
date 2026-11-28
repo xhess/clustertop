@@ -12,6 +12,7 @@ There are three probe scripts (`probe.sh` for the system, `proc_probe.sh` for pr
 - Allowed tools: shell builtins, `head`, `sleep`, `printf`; `readlink` (cgroup probe, optional); `awk`, `grep`, `tr` and `getconf` (process probe; `getconf` optional). Anything else needs a reason in the commit body. Check for required tools at startup. Do not rely on fractional `sleep`; probe for it once at startup. Parse client-side; use `awk`/`grep`/`tr` only where framing needs it.
 - Must work with GNU and busybox tools; `awk` implementations differ on NUL bytes, so translate them before `awk` sees them.
 - Minimise forks per tick: read many files with one `cat` (e.g. `cat /proc/[0-9]*/stat 2>/dev/null`), never a loop forking per PID.
+- No external command may get a file list that grows with the node: the kernel limits the arguments of one `exec` (at least 128 KiB). `printf` and `for` expand globs inside the shell and are safe. The cgroup probe gives `head` batches by size; the process probe falls back to batches when its single `grep` cannot be executed. Mind that growing `"$@"` item by item is slow in some shells, so keep batches small (#0023).
 - Process scan only when the client requests it (control line on stdin or restart with a flag).
 - Tolerate missing files and permission errors silently (`2>/dev/null`); the client marks data `n/a`.
 - Read-only: never write, never `kill`, never touch anything outside `/proc`, `/sys/fs/cgroup`, `/sys/class/net`, `/etc/os-release`, `/etc/passwd`.
