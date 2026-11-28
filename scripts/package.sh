@@ -95,6 +95,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM
 one_line "$work$repo" || die "paths must not contain line breaks"
+# Everything is built here and moved to $out at the end, so an aborted run leaves
+# $out as it was.
+stage_out=$work/out
+mkdir "$stage_out"
 
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$tag^{commit}")
 export SOURCE_DATE_EPOCH
@@ -129,9 +133,8 @@ sed "s|@VERSION@|$version-1|g; s|@MAINTAINER@|$(sed_repl "$deb_maintainer")|" \
 deb_tar "$alias_dir/control" "$alias_dir/control.tar.xz"
 deb_tar "$alias_dir/data" "$alias_dir/data.tar.xz"
 echo 2.0 > "$alias_dir/debian-binary"
-rm -f "$out/$alias_deb"
 (cd "$alias_dir" && ar rcD alias.deb debian-binary control.tar.xz data.tar.xz)
-install -m644 "$alias_dir/alias.deb" "$out/$alias_deb"
+install -m644 "$alias_dir/alias.deb" "$stage_out/$alias_deb"
 
 # Binaries must not carry paths of the build host.
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
@@ -200,7 +203,7 @@ for arch in $build; do
   note "tarball $name.tar.gz"
   tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
     -C "$work/stage-$arch" -cf "$work/$name.tar" "$name"
-  gzip -9n < "$work/$name.tar" > "$out/$name.tar.gz"
+  gzip -9n < "$work/$name.tar" > "$stage_out/$name.tar.gz"
   artifacts="$artifacts $name.tar.gz"
 
   manifest=$src/crates/ct/Cargo.toml
@@ -216,23 +219,23 @@ for arch in $build; do
   } > "$manifest"
   (cd "$src" && cargo deb --no-build --no-strip --locked -p clustertop --target "$target" \
     --deb-version "$version-1" ${maintainer:+--maintainer "$maintainer"} \
-    --compress-type xz --output "$out/$deb")
+    --compress-type xz --output "$stage_out/$deb")
   # cargo-deb writes an empty "Depends:" line for a static binary; drop it.
   fix=$work/fix-$arch
   mkdir -p "$fix/control"
-  (cd "$fix" && ar x "$out/$deb")
+  (cd "$fix" && ar x "$stage_out/$deb")
   tar -xpJf "$fix/control.tar.xz" -C "$fix/control"
   sed -i '/^Depends:[[:space:]]*$/d' "$fix/control/control"
   deb_tar "$fix/control" "$fix/control.tar.xz"
-  rm -f "$out/$deb"
+  rm -f "$stage_out/$deb"
   (cd "$fix" && ar rcD fixed.deb debian-binary control.tar.xz data.tar.xz)
-  install -m644 "$fix/fixed.deb" "$out/$deb"
+  install -m644 "$fix/fixed.deb" "$stage_out/$deb"
   artifacts="$artifacts $deb"
   cp "$work/Cargo.toml.orig" "$manifest"
 done
 
 note "Arch recipe"
-arch_out=$out/arch
+arch_out=$stage_out/arch
 mkdir -p "$arch_out"
 gzip -9n < "$work/source.tar" > "$arch_out/clustertop-$version.tar.gz"
 cp "$work/clustertop.1" "$arch_out/clustertop.1"
@@ -266,7 +269,15 @@ if [ "$run_makepkg" -eq 1 ]; then
 fi
 
 # shellcheck disable=SC2086 # artifact names contain no spaces
-(cd "$out" && sha256sum $artifacts > SHA256SUMS)
+(cd "$stage_out" && sha256sum $artifacts > SHA256SUMS)
+
+# The old SHA256SUMS goes first and the new one comes last: an interrupted move
+# never leaves checksums that do not belong to the files.
+rm -f "$out/SHA256SUMS"
+mkdir -p "$out/arch"
+for f in $artifacts SHA256SUMS; do
+  mv -f "$stage_out/$f" "$out/$f"
+done
 
 note "done: $out"
 cat "$out/SHA256SUMS"
