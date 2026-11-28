@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use ct_collect::{parse_cgroup_tick, RawCgroupTick, CGROUP_PROBE_SCRIPT};
@@ -146,6 +147,61 @@ fn probe_lists_cgroups_with_unusual_names() {
         got.sort_unstable();
         assert_eq!(got, expected, "LC_ALL={locale}");
         assert!(tick.cgroups.iter().all(|c| c.cpu_usage_usec == 7));
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// cgroupfs refuses newlines in names, but busybox `head` would print them raw (#0018).
+#[test]
+fn probe_skips_names_with_newlines() {
+    let root = std::env::temp_dir().join(format!("ct-newline-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let tree = root.join("tree");
+    for name in ["a\n@E\nx.service", "plain.service"] {
+        fs::create_dir_all(tree.join(name)).expect("dir");
+        fs::write(tree.join(name).join("cpu.stat"), "usage_usec 7\n").expect("cpu.stat");
+        fs::write(tree.join(name).join("cgroup.procs"), "").expect("cgroup.procs");
+    }
+    let tree_str = tree.to_str().expect("utf-8 temp dir");
+    let script = CGROUP_PROBE_SCRIPT.replace("/sys/fs/cgroup", tree_str);
+
+    // The local `head`, and busybox `head` where there is one.
+    let mut paths = vec![std::env::var("PATH").unwrap_or_default()];
+    let candidates = [
+        "/usr/lib/initcpio/busybox",
+        "/bin/busybox",
+        "/usr/bin/busybox",
+    ];
+    if let Some(busybox) = candidates.iter().find(|p| Path::new(p).exists()) {
+        let applets = root.join("applets");
+        fs::create_dir_all(&applets).expect("applets");
+        std::os::unix::fs::symlink(busybox, applets.join("head")).expect("symlink");
+        paths.push(format!("{}:{}", applets.display(), paths[0]));
+    }
+
+    for path in paths {
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .env("CT_ONE_SHOT", "1")
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(script.as_bytes())
+            .expect("write script");
+        let output = child.wait_with_output().expect("wait sh");
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout)
+            .expect("utf-8 output")
+            .replace(tree_str, "/sys/fs/cgroup");
+        assert_eq!(text.lines().filter(|&l| l == "@E").count(), 1, "{path}");
+        let tick = parse_cgroup_tick(&text).expect("parse");
+        assert_eq!(ids(&tick), ["/plain.service"], "{path}");
     }
     let _ = fs::remove_dir_all(&root);
 }

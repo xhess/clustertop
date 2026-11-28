@@ -15,10 +15,10 @@
 //! client ever waits for another one's scan: it is told to come back
 //! ([`Poll::Pending`]) and keeps sending samples meanwhile.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
@@ -28,12 +28,12 @@ use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
 
 use ct_collect::{
-    diff_cgroups, diff_processes, parse_cgroup_tick, ProcTickBuilder, RawCgroupTick, RawProcEntry,
+    diff_cgroups, diff_processes, CgroupTickBuilder, ProcTickBuilder, RawCgroupTick, RawProcEntry,
     RawProcTick,
 };
 use ct_proto::{encode_frame, CgroupSample, Msg, ProcessSample, WireError};
 
-use crate::collector::{push_lossy_terminated, read_capped_into, read_up_to};
+use crate::collector::{read_capped_into, read_up_to};
 
 /// Oldest snapshot another client may reuse, however long its interval is.
 const MAX_SHARED_AGE: Duration = Duration::from_millis(250);
@@ -346,44 +346,39 @@ fn cgroup_dirs(root: &Path) -> Vec<Vec<OsString>> {
     found
 }
 
-/// Appends a `==> label <==` section if `path` can be read.
-fn push_section(out: &mut String, label: &str, path: &Path, buf: &mut Vec<u8>) {
-    if read_capped_into(path, buf).is_some() {
-        let _ = writeln!(out, "==> {label} <==");
-        push_lossy_terminated(out, buf);
-    }
-}
-
 fn netns(roots: &Roots, pid: u32) -> Option<String> {
     let link = fs::read_link(roots.proc.join(format!("{pid}/ns/net"))).ok()?;
     Some(link.to_string_lossy().into_owned())
 }
 
-/// Renders the node's cgroup state in the Tier 0 tick format.
-fn render_cgroup_tick(roots: &Roots) -> String {
+/// The file as text if it can be read; its size is added to `total`.
+fn read_text<'a>(path: &Path, buf: &'a mut Vec<u8>, total: &mut usize) -> Option<Cow<'a, str>> {
+    read_capped_into(path, buf)?;
+    *total += buf.len();
+    Some(String::from_utf8_lossy(buf))
+}
+
+/// Reads the node's cgroup state. The parsed form is built directly, so that no name or
+/// content can act as framing.
+fn read_cgroup_tick(roots: &Roots) -> Option<RawCgroupTick> {
     let mut buf = Vec::with_capacity(8 * 1024);
-    let mut head = String::from("@T ");
-    if read_capped_into(roots.proc.join("uptime"), &mut buf).is_some() {
-        head.push_str(String::from_utf8_lossy(&buf).trim());
-    }
-    head.push('\n');
+    read_capped_into(roots.proc.join("uptime"), &mut buf)?;
+    let mut tick = CgroupTickBuilder::new(&String::from_utf8_lossy(&buf))?;
 
     let host_ns = netns(roots, 1);
     if let Some(ns) = &host_ns {
-        let _ = writeln!(head, "N 1 {ns}");
+        tick.netns(1, ns);
     }
 
-    let mut files = String::new();
-    push_section(
-        &mut files,
-        "/proc/net/dev",
-        &roots.proc.join("net/dev"),
-        &mut buf,
-    );
+    // Bytes of names and contents read, to bound the size of a snapshot.
+    let mut total = 0;
+    if let Some(text) = read_text(&roots.proc.join("net/dev"), &mut buf, &mut total) {
+        tick.host_net(&text);
+    }
 
     let mut seen_pids = HashSet::new();
     for segs in cgroup_dirs(&roots.cgroup) {
-        if head.len() + files.len() >= MAX_CGROUP_TICK_BYTES {
+        if total >= MAX_CGROUP_TICK_BYTES {
             break;
         }
         let dir = segs.iter().fold(roots.cgroup.clone(), |p, s| p.join(s));
@@ -397,32 +392,24 @@ fn render_cgroup_tick(roots: &Roots) -> String {
         if let Some(pid) = first_pid.filter(|&pid| seen_pids.insert(pid)) {
             if host_ns.is_some() {
                 if let Some(ns) = netns(roots, pid) {
-                    let _ = writeln!(head, "N {pid} {ns}");
+                    tick.netns(pid, &ns);
                 }
             }
-            push_section(
-                &mut files,
-                &format!("/proc/{pid}/net/dev"),
-                &roots.proc.join(format!("{pid}/net/dev")),
-                &mut buf,
-            );
+            let path = roots.proc.join(format!("{pid}/net/dev"));
+            if let Some(text) = read_text(&path, &mut buf, &mut total) {
+                tick.pid_net(pid, &text);
+            }
         }
         let rel: Vec<_> = segs.iter().map(|s| s.to_string_lossy()).collect();
         let rel = rel.join("/");
         for file in CGROUP_FILES {
-            push_section(
-                &mut files,
-                &format!("/sys/fs/cgroup/{rel}/{file}"),
-                &dir.join(file),
-                &mut buf,
-            );
+            if let Some(text) = read_text(&dir.join(file), &mut buf, &mut total) {
+                total += rel.len() + file.len();
+                tick.cgroup_file(&rel, file, &text);
+            }
         }
     }
-
-    head.push_str("@F\n");
-    head.push_str(&files);
-    head.push_str("\n@E\n");
-    head
+    Some(tick.finish())
 }
 
 /// Encodes `items`; if they exceed [`MAX_SCAN_FRAME_BYTES`], keeps the busiest half until they
@@ -574,9 +561,9 @@ impl CgroupScanner {
     fn snapshot(&mut self, max_age: Duration) -> Poll<Option<Arc<RawCgroupTick>>> {
         let since = *self.waiting_since.get_or_insert_with(Instant::now);
         let source = &self.source;
-        let snapshot = ready!(source.cgroups.poll(max_age, since, || {
-            parse_cgroup_tick(&render_cgroup_tick(&source.roots)).ok()
-        }));
+        let snapshot = ready!(source
+            .cgroups
+            .poll(max_age, since, || { read_cgroup_tick(&source.roots) }));
         self.waiting_since = None;
         Poll::Ready(snapshot)
     }
@@ -806,6 +793,29 @@ mod tests {
             panic!("expected isolated net, got {:?}", second[0].net);
         };
         assert!((rx_bytes_per_sec - 2000.0).abs() < 1e-9);
+    }
+
+    /// cgroupfs refuses newlines in names; the agent does not rely on that (#0018).
+    #[test]
+    fn cgroup_names_cannot_forge_tick_framing() {
+        let t = Tree::new("forge");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        let names = [
+            "a\n@E\nx.service",
+            "b <==\nusage_usec 999\n==> y.service",
+            "plain.service",
+        ];
+        for name in names {
+            t.cgroup(&format!("system.slice/{name}"), None, 7);
+        }
+
+        let mut scan = CgroupScanner::new(Arc::new(ScanSource::new(t.roots())));
+        let Poll::Ready(Some(tick)) = scan.snapshot(Duration::ZERO) else {
+            panic!("no snapshot");
+        };
+        let ids: Vec<&str> = tick.cgroups.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, names.map(|n| format!("/system.slice/{n}")));
+        assert!(tick.cgroups.iter().all(|c| c.cpu_usage_usec == 7));
     }
 
     #[test]

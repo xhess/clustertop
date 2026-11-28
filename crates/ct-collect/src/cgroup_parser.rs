@@ -231,9 +231,16 @@ fn parse_netns_line(
     let Ok(pid) = pid_s.parse::<u32>() else {
         return;
     };
-    if ns.is_empty() {
-        return;
-    }
+    insert_netns(pid, ns, host_netns, pid_netns);
+}
+
+/// PID 1 stands for the host namespace.
+fn insert_netns(
+    pid: u32,
+    ns: &str,
+    host_netns: &mut Option<String>,
+    pid_netns: &mut HashMap<u32, String>,
+) {
     if pid == 1 {
         *host_netns = Some(ns.to_owned());
     } else {
@@ -329,30 +336,106 @@ fn resolve_file_target(
     }
     if let Some(rel) = path.strip_prefix(CGROUP_FS_PREFIX) {
         if let Some((dir_part, file_name)) = rel.rsplit_once('/') {
-            let kind = match file_name {
-                "cpu.stat" => Some(CgroupFileKind::CpuStat),
-                "memory.current" => Some(CgroupFileKind::MemoryCurrent),
-                "memory.stat" => Some(CgroupFileKind::MemoryStat),
-                "io.stat" => Some(CgroupFileKind::IoStat),
-                "pids.current" => Some(CgroupFileKind::PidsCurrent),
-                "cgroup.procs" => Some(CgroupFileKind::CgroupProcs),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                let id = canonical_cgroup_id(dir_part);
-                let idx = if let Some(&idx) = cgroup_idx.get(&id) {
-                    idx
-                } else {
-                    let idx = cgroups.len();
-                    cgroups.push(RawCgroupEntry::new(id.clone()));
-                    cgroup_idx.insert(id, idx);
-                    idx
-                };
+            if let Some(kind) = file_kind(file_name) {
+                let idx = cgroup_entry(dir_part, cgroups, cgroup_idx);
                 return FileTarget::CgroupFile(idx, kind);
             }
         }
     }
     FileTarget::Ignore
+}
+
+fn file_kind(file_name: &str) -> Option<CgroupFileKind> {
+    match file_name {
+        "cpu.stat" => Some(CgroupFileKind::CpuStat),
+        "memory.current" => Some(CgroupFileKind::MemoryCurrent),
+        "memory.stat" => Some(CgroupFileKind::MemoryStat),
+        "io.stat" => Some(CgroupFileKind::IoStat),
+        "pids.current" => Some(CgroupFileKind::PidsCurrent),
+        "cgroup.procs" => Some(CgroupFileKind::CgroupProcs),
+        _ => None,
+    }
+}
+
+/// Index of the entry for the cgroup directory `dir`, added if new.
+fn cgroup_entry(
+    dir: &str,
+    cgroups: &mut Vec<RawCgroupEntry>,
+    cgroup_idx: &mut HashMap<CgroupId, usize>,
+) -> usize {
+    let id = canonical_cgroup_id(dir);
+    *cgroup_idx.entry(id.clone()).or_insert_with(|| {
+        cgroups.push(RawCgroupEntry::new(id));
+        cgroups.len() - 1
+    })
+}
+
+/// Builds a [`RawCgroupTick`] from already separated file contents.
+///
+/// For collectors that read the files themselves (the agent). It applies the same field
+/// rules as [`parse_cgroup_tick`] without a text framing step, so no name or file
+/// content can be mistaken for a header or section marker.
+#[derive(Debug)]
+pub struct CgroupTickBuilder {
+    tick: RawCgroupTick,
+    cgroup_idx: HashMap<CgroupId, usize>,
+}
+
+impl CgroupTickBuilder {
+    /// Starts a tick from the contents of `/proc/uptime`; `None` if it is not a valid
+    /// uptime.
+    #[must_use]
+    pub fn new(uptime: &str) -> Option<Self> {
+        Some(Self {
+            tick: RawCgroupTick {
+                uptime_secs: parse_uptime_str(uptime)?,
+                host_net: Vec::new(),
+                host_netns: None,
+                pid_netns: HashMap::new(),
+                pid_net: HashMap::new(),
+                cgroups: Vec::new(),
+            },
+            cgroup_idx: HashMap::new(),
+        })
+    }
+
+    /// Adds the target of `/proc/<pid>/ns/net`; PID 1 is the host.
+    pub fn netns(&mut self, pid: u32, ns: &str) {
+        let tick = &mut self.tick;
+        insert_netns(pid, ns, &mut tick.host_netns, &mut tick.pid_netns);
+    }
+
+    /// Sets the contents of the host `/proc/net/dev`.
+    pub fn host_net(&mut self, net_dev: &str) {
+        self.tick.host_net = parse_net_dev(&net_dev.lines().collect::<Vec<_>>());
+    }
+
+    /// Adds the contents of `/proc/<pid>/net/dev`.
+    pub fn pid_net(&mut self, pid: u32, net_dev: &str) {
+        let parsed = parse_net_dev(&net_dev.lines().collect::<Vec<_>>());
+        if !parsed.is_empty() {
+            self.tick.pid_net.insert(pid, parsed);
+        }
+    }
+
+    /// Adds the contents of `file` in the cgroup directory `dir` (relative to
+    /// `/sys/fs/cgroup`, without a leading slash). Unknown files are ignored.
+    pub fn cgroup_file(&mut self, dir: &str, file: &str, content: &str) {
+        let Some(kind) = file_kind(file) else {
+            return;
+        };
+        let cgroups = &mut self.tick.cgroups;
+        let idx = cgroup_entry(&format!("/{dir}"), cgroups, &mut self.cgroup_idx);
+        for line in content.lines() {
+            parse_cgroup_file_line(&mut cgroups[idx], kind, line);
+        }
+    }
+
+    /// Returns the finished tick.
+    #[must_use]
+    pub fn finish(self) -> RawCgroupTick {
+        self.tick
+    }
 }
 
 fn parse_cgroup_file_line(entry: &mut RawCgroupEntry, kind: CgroupFileKind, line: &str) {

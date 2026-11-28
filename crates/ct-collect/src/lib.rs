@@ -8,7 +8,8 @@ mod proc_parser;
 
 pub use cgroup_classify::{canonical_cgroup_id, classify_cgroup, CgroupClassification};
 pub use cgroup_parser::{
-    diff_cgroups, parse_cgroup_header, parse_cgroup_tick, RawCgroupEntry, RawCgroupTick,
+    diff_cgroups, parse_cgroup_header, parse_cgroup_tick, CgroupTickBuilder, RawCgroupEntry,
+    RawCgroupTick,
 };
 pub use delta::delta;
 pub use parser::{parse_header, parse_tick, ParseError};

@@ -9,6 +9,8 @@
             fi
             ;;
     esac
+    ct_nl='
+'
     ct_has_rl=0
     if command -v readlink >/dev/null 2>&1; then
         ct_has_rl=1
@@ -34,6 +36,8 @@
             /sys/fs/cgroup/*/*/*/*/*
         do
             [ -d "$ct_d" ] && [ -f "$ct_d/cpu.stat" ] || continue
+            # A newline in a name would split its `head` header (cgroupfs refuses one).
+            case "$ct_d" in *"$ct_nl"*) continue ;; esac
             ct_pid=""
             if read -r ct_pid <"$ct_d/cgroup.procs" 2>/dev/null; then
                 case "$ct_pid" in
