@@ -28,10 +28,11 @@
     while :; do
         # Any local user chooses the bytes of cmdline and comm, newlines included, so no
         # line may start with them. grep prefixes every line of every cmdline with its
-        # path; awk joins the lines of a file again (first 256 bytes).
+        # path; awk joins the lines of a file again (first 256 bytes). Those span at most
+        # 256 lines, so -m stops a flood of newlines before each one gets a prefix.
         {
             printf '%s\n' /proc/[0-9]*
-            LC_ALL=C grep -a -H '' /dev/null /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' '
+            LC_ALL=C grep -a -H -m 256 '' /dev/null /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' '
         } | LC_ALL=C awk -v hz="$ct_hz" -v pg="$ct_pg" '
         function flush_cmd() {
             if (cmd_pid != "") printf "C %s\t%s\n", cmd_pid, cmd
@@ -51,10 +52,11 @@
             close("/etc/passwd")
         }
         /^\/proc\/[0-9]+\/cmdline:/ {
-            split($0, part, "/")
-            if (part[3] != cmd_pid) {
+            match($0, /^\/proc\/[0-9]+/)
+            pid = substr($0, 7, RLENGTH - 6)
+            if (pid != cmd_pid) {
                 flush_cmd()
-                cmd_pid = part[3]
+                cmd_pid = pid
                 cmd = ""
                 sep = ""
                 used = 0

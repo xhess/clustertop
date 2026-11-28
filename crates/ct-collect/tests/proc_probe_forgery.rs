@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -149,4 +150,38 @@ fn argv_and_comm_cannot_forge_framing_with_busybox() {
     }
     assert_nothing_forged(&[busybox, "sh"], Some(&applets), "busybox");
     let _ = fs::remove_dir_all(&applets);
+}
+
+/// A flood of newlines in argv must not multiply into one prefixed line each (#0016).
+#[test]
+fn newline_floods_are_cut_at_the_source() {
+    let dir = temp_dir("flood");
+    let log = dir.join("grep.out");
+    let wrapper = dir.join("grep");
+    let script = format!(
+        "#!/bin/sh\nPATH=/usr/bin:/bin\ngrep \"$@\" | tee {}\n",
+        log.display()
+    );
+    fs::write(&wrapper, script).expect("wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let flood = Victim::spawn(Path::new("/bin/sh"), &"\n".repeat(100_000));
+    let pid = flood.0.id();
+    let tick = first_tick(&["sh"], Some(&dir));
+
+    let prefix = format!("/proc/{pid}/cmdline:").into_bytes();
+    let lines = fs::read(&log)
+        .expect("grep output")
+        .split(|&b| b == b'\n')
+        .filter(|l| l.starts_with(&prefix))
+        .count();
+    assert!((1..=256).contains(&lines), "{lines} lines");
+    let seen = tick
+        .processes
+        .iter()
+        .find(|p| p.pid == pid)
+        .expect("victim");
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("cmdline");
+    assert_eq!(seen.command, agent_command(&cmdline));
+    let _ = fs::remove_dir_all(&dir);
 }
