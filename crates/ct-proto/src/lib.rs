@@ -31,7 +31,7 @@ pub fn is_terminal_unsafe(c: char) -> bool {
 pub const PROBE_SCRIPT_VERSION: u32 = 1;
 
 /// Version of the Tier 0 on-demand POSIX `sh` process probe script output format.
-pub const PROC_PROBE_SCRIPT_VERSION: u32 = 1;
+pub const PROC_PROBE_SCRIPT_VERSION: u32 = 2;
 
 /// Version of the Tier 0 on-demand POSIX `sh` cgroup probe script output format.
 pub const CGROUP_PROBE_SCRIPT_VERSION: u32 = 1;

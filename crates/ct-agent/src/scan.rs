@@ -298,7 +298,7 @@ fn read_proc_tick(roots: &Roots) -> Option<RawProcTick> {
                 let cgroup_text = String::from_utf8_lossy(&cgroup);
                 tick.process(
                     uid,
-                    stat_text.lines().next().unwrap_or_default(),
+                    &stat_text,
                     &String::from_utf8_lossy(&cmdline),
                     cgroup_text.lines().find_map(|l| l.strip_prefix("0::")),
                 );

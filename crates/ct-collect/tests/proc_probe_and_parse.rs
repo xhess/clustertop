@@ -4,7 +4,7 @@ use ct_collect::{
 
 fn debian_proc_tick_1() -> &'static str {
     "\
-CTPROCPROBE 1
+CTPROCPROBE 2
 @T 1000.00 100 4096
 U 0 root
 U 1000 alice
@@ -13,17 +13,9 @@ P 0\t1 (systemd) S 0 1 1 0 -1 4194560 100 0 0 0 10 5 0 0 20 0 1 0 10 1048576 102
 P 0\t2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 0 0 0 20 0 1 0 12 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 P 1000\t420 (foo (bar) baz) R 1 420 420 0 -1 4194304 50 0 0 0 150 50 0 0 20 0 1 0 5000 8388608 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0
 P 65534\t555 (dnsmasq) S 1 555 555 0 -1 4194304 10 0 0 0 20 10 0 0 20 0 1 0 6000 4194304 512 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-@C
-==> /dev/null <==
-
-==> /proc/1/cmdline <==
-/sbin/init 
-==> /proc/2/cmdline <==
-
-==> /proc/420/cmdline <==
-/usr/bin/python3 -m http.server 
-==> /proc/555/cmdline <==
-/usr/sbin/dnsmasq 
+C 1\t/sbin/init 
+C 420\t/usr/bin/python3 -m http.server 
+C 555\t/usr/sbin/dnsmasq 
 @E
 "
 }
@@ -37,35 +29,29 @@ U 65534 nobody
 P 0\t1 (systemd) S 0 1 1 0 -1 4194560 100 0 0 0 12 7 0 0 20 0 1 0 10 1048576 1024 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 P 1000\t420 (foo (bar) baz) R 1 420 420 0 -1 4194304 50 0 0 0 250 100 0 0 20 0 1 0 5000 8388608 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0
 P 1000\t555 (sleep) S 1 555 555 0 -1 4194304 10 0 0 0 90 10 0 0 20 0 1 0 9999 4194304 256 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-@C
-==> /proc/1/cmdline <==
-/sbin/init
-==> /proc/420/cmdline <==
-/usr/bin/python3 -m http.server
-==> /proc/555/cmdline <==
-/bin/sleep 10
+C 1\t/sbin/init
+C 420\t/usr/bin/python3 -m http.server
+C 555\t/bin/sleep 10
 @E
 "
 }
 
 fn arch_proc_tick() -> &'static str {
     "\
-CTPROCPROBE 1
+CTPROCPROBE 2
 @T 54321.50 100 4096
 U 0 root
 U 999 systemd-journal
 P 0\t1 (systemd) S 0 1 1 0 -1 4194560 0 0 0 0 50 25 0 0 20 0 1 0 1 16777216 2048 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 P 1500\t314 (Web Content (1)) S 1 314 314 0 -1 4194304 0 0 0 0 100 50 0 0 20 0 8 0 8000 67108864 8192 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 2 0 0 0 0 0 0 0 0 0 0 0 0 0
-@C
-==> /proc/1/cmdline <==
-/usr/lib/systemd/systemd --switched-root
+C 1\t/usr/lib/systemd/systemd --switched-root
 @E
 "
 }
 
 #[test]
 fn parses_proc_header_and_rejects_invalid() {
-    assert_eq!(parse_proc_header("CTPROCPROBE 1").unwrap(), 1);
+    assert_eq!(parse_proc_header("CTPROCPROBE 2").unwrap(), 2);
     assert!(matches!(
         parse_proc_header("CTPROBE 1"),
         Err(ParseError::InvalidHeader(_))
@@ -194,7 +180,7 @@ fn proc_probe_script_executes_against_local_proc_and_parses() {
     let mut reader = BufReader::new(stdout);
     let mut header = String::new();
     reader.read_line(&mut header).expect("read header");
-    assert_eq!(parse_proc_header(&header).expect("valid proc header"), 1);
+    assert_eq!(parse_proc_header(&header).expect("valid proc header"), 2);
 
     let mut tick_buf = String::new();
     let mut line = String::new();
@@ -228,7 +214,7 @@ fn parses_cgroup_v2_lines_into_process_sample() {
     use ct_proto::CgroupId;
 
     let tick_with_cgroups = "\
-CTPROCPROBE 1
+CTPROCPROBE 2
 @T 1000.00 100 4096
 U 0 root
 U 1000 alice
@@ -236,11 +222,8 @@ P 0\t1 (systemd) S 0 1 1 0 -1 4194560 100 0 0 0 10 5 0 0 20 0 1 0 10 1048576 102
 G 1\t/init.scope
 P 1000\t420 (worker) R 1 420 420 0 -1 4194304 50 0 0 0 150 50 0 0 20 0 1 0 5000 8388608 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0
 G 420\t/lxc.payload.app-01/system.slice/worker.service
-@C
-==> /proc/1/cmdline <==
-/sbin/init
-==> /proc/420/cmdline <==
-/usr/bin/worker
+C 1\t/sbin/init
+C 420\t/usr/bin/worker
 @E
 ";
     let t1 = parse_proc_tick(tick_with_cgroups).expect("parse tick with G lines");
@@ -265,11 +248,10 @@ G 420\t/lxc.payload.app-01/system.slice/worker.service
 #[test]
 fn diff_handles_comm_with_spaces_parens_and_fractional_dt() {
     let a = "\
-CTPROCPROBE 1
+CTPROCPROBE 2
 @T 100.00 100 4096
 U 1000 alice
 P 1000\t77 (my (odd) job) R 1 77 77 0 -1 4194304 0 0 0 0 100 20 0 0 20 0 1 0 500 8388608 4096 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0
-@C
 @E
 ";
     let b = a

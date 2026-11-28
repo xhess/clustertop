@@ -89,8 +89,6 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
     let mut cmdline_map: HashMap<u32, String> = HashMap::new();
     let mut cgroup_map: HashMap<u32, CgroupId> = HashMap::new();
     let mut raw_procs: Vec<(u32, &str)> = Vec::new();
-    let mut in_cmdline = false;
-    let mut cur_cmd_pid: Option<u32> = None;
 
     for raw_line in input.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -110,8 +108,6 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
             clk_tck = hz;
             page_size = pg;
             saw_start = true;
-            in_cmdline = false;
-            cur_cmd_pid = None;
             continue;
         }
 
@@ -121,17 +117,6 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
         }
 
         if !saw_start {
-            continue;
-        }
-
-        if line == "@C" {
-            in_cmdline = true;
-            cur_cmd_pid = None;
-            continue;
-        }
-
-        if in_cmdline {
-            parse_cmdline_line(line, &mut cur_cmd_pid, &mut cmdline_map);
             continue;
         }
 
@@ -152,6 +137,13 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
 
         if let Some(rest) = line.strip_prefix("G ") {
             parse_cgroup_line(rest, &mut cgroup_map);
+            continue;
+        }
+
+        if let Some((pid, command)) = line.strip_prefix("C ").and_then(|r| r.split_once('\t')) {
+            if let Ok(pid) = pid.parse::<u32>() {
+                cmdline_map.insert(pid, command.to_owned());
+            }
         }
     }
 
@@ -242,34 +234,6 @@ fn parse_t_marker(
     Ok((up, clk_tck, page_size))
 }
 
-fn parse_cmdline_line(
-    line: &str,
-    cur_cmd_pid: &mut Option<u32>,
-    cmdline_map: &mut HashMap<u32, String>,
-) {
-    if let Some(path) = line
-        .strip_prefix("==> ")
-        .and_then(|s| s.strip_suffix(" <=="))
-    {
-        *cur_cmd_pid = parse_cmdline_header_pid(path.trim());
-    } else if let Some(pid) = *cur_cmd_pid {
-        if !line.trim().is_empty() {
-            append_cmdline(cmdline_map.entry(pid).or_default(), line);
-        }
-    }
-}
-
-/// Appends one line of a command line: trimmed, blank lines skipped, joined by spaces.
-fn append_cmdline(command: &mut String, line: &str) {
-    let trimmed = line.trim();
-    if !trimmed.is_empty() {
-        if !command.is_empty() {
-            command.push(' ');
-        }
-        command.push_str(trimmed);
-    }
-}
-
 /// Replaces the `[comm]` fallback with `cmd` unless `cmd` is blank.
 fn apply_cmdline(entry: &mut RawProcEntry, cmd: String) {
     let trimmed = cmd.trim();
@@ -281,13 +245,6 @@ fn apply_cmdline(entry: &mut RawProcEntry, cmd: String) {
     } else {
         trimmed.to_owned()
     };
-}
-
-fn parse_cmdline_header_pid(path: &str) -> Option<u32> {
-    path.strip_prefix("/proc/")?
-        .strip_suffix("/cmdline")?
-        .parse::<u32>()
-        .ok()
 }
 
 fn parse_stat_line(
@@ -328,7 +285,7 @@ fn parse_stat_line(
         cpu_ticks: utime.saturating_add(stime),
         start_ticks,
         mem_bytes: rss_pages.saturating_mul(page_size),
-        command: format!("[{comm}]"),
+        command: format!("[{}]", comm.replace('\n', " ")),
         cgroup: None,
     })
 }
@@ -378,19 +335,16 @@ impl ProcTickBuilder {
         }
     }
 
-    /// Adds one process: real `uid`, the first line of `stat`, the `cmdline` text with
-    /// NULs already replaced by spaces, and the cgroup v2 path (the `0::` line without
-    /// its prefix). Malformed `stat` lines are skipped.
+    /// Adds one process: real `uid`, the whole of `stat` (`comm` may contain newlines),
+    /// the `cmdline` text with NULs already replaced by spaces, and the cgroup v2 path
+    /// (the `0::` line without its prefix). Newlines become spaces, as in the Tier 0
+    /// probe. Malformed `stat` contents are skipped.
     pub fn process(&mut self, uid: u32, stat_line: &str, cmdline: &str, cgroup: Option<&str>) {
         let Some(mut entry) = parse_stat_line(uid, stat_line, self.tick.page_size, &self.uid_map)
         else {
             return;
         };
-        let mut command = String::new();
-        for line in cmdline.lines() {
-            append_cmdline(&mut command, line);
-        }
-        apply_cmdline(&mut entry, command);
+        apply_cmdline(&mut entry, cmdline.replace('\n', " "));
         entry.cgroup = cgroup.and_then(process_cgroup_id);
         self.tick.processes.push(entry);
     }
@@ -470,8 +424,8 @@ mod tests {
         let stat_b = "8 (kthread) I 2 0 0 0 -1 0 0 0 0 0 0 1 0 0 20 0 1 0 9 0 0 0";
         let text = format!(
             "@T 50.5 250 8192\nU 0 root\nU 1000 user-a\nU 1000 shadowed\nP 1000\t{stat_a}\n\
-             G 7\t/system.slice/app.service\nP 4242\t{stat_b}\n@C\n\
-             ==> /proc/7/cmdline <==\n/usr/bin/app --x \n second \n\n==> /proc/8/cmdline <==\n\n@E\n"
+             G 7\t/system.slice/app.service\nP 4242\t{stat_b}\n\
+             C 7\t/usr/bin/app --x   second \nC 8\t \n@E\n"
         );
         let parsed = parse_proc_tick(&text).expect("text tick");
 
@@ -491,7 +445,7 @@ mod tests {
         let built = b.finish();
 
         assert_eq!(built, parsed);
-        assert_eq!(built.processes[0].command, "/usr/bin/app --x second");
+        assert_eq!(built.processes[0].command, "/usr/bin/app --x   second");
         assert_eq!(built.processes[1].command, "[kthread]");
         assert_eq!(built.processes[1].user, "4242");
     }
@@ -504,6 +458,15 @@ mod tests {
         let tick = b.finish();
         assert_eq!((tick.clk_tck, tick.page_size), (100, 4096));
         assert_eq!(tick.processes[0].command, "x @E ==> /proc/1/cmdline <== y");
+
+        let mut b = ProcTickBuilder::new("1.0", 0, 0).expect("uptime");
+        b.process(
+            0,
+            "7 (a\n@E) S 1 7 7 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 3 4096 5 0\n",
+            "",
+            None,
+        );
+        assert_eq!(b.finish().processes[0].command, "[a @E]");
         assert!(ProcTickBuilder::new("nonsense", 100, 4096).is_none());
     }
 }

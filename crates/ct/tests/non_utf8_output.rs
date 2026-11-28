@@ -86,11 +86,10 @@ sleep 5
 async fn process_scan_survives_command_line_cut_mid_character() {
     // `\303` is the first byte of a two-byte character, as `head -c 256` leaves it.
     let script = r"
-printf 'CTPROCPROBE 1\n'
+printf 'CTPROCPROBE 2\n'
 printf '@T 10.0 100 4096\n'
 printf 'P 0\t42 (app) S 1 42 42 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 100 1000 10 0\n'
-printf '@C\n'
-printf '==> /proc/42/cmdline <==\n/usr/bin/app caf\303\n@E\n'
+printf 'C 42\t/usr/bin/app caf\303\n@E\n'
 sleep 5
 ";
     let (tx, mut rx) = mpsc::channel(16);

@@ -1,6 +1,8 @@
 # shellcheck shell=sh
 {
-    command -v awk >/dev/null 2>&1 || exit 1
+    for ct_tool in awk grep tr; do
+        command -v "$ct_tool" >/dev/null 2>&1 || exit 1
+    done
     : "${CT_INTERVAL:=2}"
     case "$CT_INTERVAL" in
         *.*)
@@ -22,9 +24,18 @@
         0* | 1 | 1.*) ;;
         *) ct_gap=1 ;;
     esac
-    printf 'CTPROCPROBE 1\n'
+    printf 'CTPROCPROBE 2\n'
     while :; do
-        printf '%s\n' /proc/[0-9]* | LC_ALL=C awk -v hz="$ct_hz" -v pg="$ct_pg" '
+        # Any local user chooses the bytes of cmdline and comm, newlines included, so no
+        # line may start with them. grep prefixes every line of every cmdline with its
+        # path; awk joins the lines of a file again (first 256 bytes).
+        {
+            printf '%s\n' /proc/[0-9]*
+            LC_ALL=C grep -a -H '' /dev/null /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' '
+        } | LC_ALL=C awk -v hz="$ct_hz" -v pg="$ct_pg" '
+        function flush_cmd() {
+            if (cmd_pid != "") printf "C %s\t%s\n", cmd_pid, cmd
+        }
         BEGIN {
             if ((getline up < "/proc/uptime") > 0) {
                 split(up, u, /[ \t]+/)
@@ -39,6 +50,21 @@
             }
             close("/etc/passwd")
         }
+        /^\/proc\/[0-9]+\/cmdline:/ {
+            split($0, part, "/")
+            if (part[3] != cmd_pid) {
+                flush_cmd()
+                cmd_pid = part[3]
+                cmd = ""
+                sep = ""
+                used = 0
+            }
+            seg = substr($0, index($0, ":") + 1)
+            if (used < 256) cmd = cmd sep substr(seg, 1, 256 - used)
+            used += length(seg) + 1
+            sep = " "
+            next
+        }
         {
             dir = $0
             sfile = dir "/stat"
@@ -46,6 +72,8 @@
                 close(sfile)
                 next
             }
+            # comm may contain newlines: the whole file is one record.
+            while ((getline more < sfile) > 0) stat_line = stat_line " " more
             close(sfile)
             found_uid = 0
             uid = 0
@@ -76,10 +104,9 @@
             }
             close(cfile)
         }
+        END { flush_cmd() }
         ' 2>/dev/null || exit 0
-        printf '@C\n'
-        head -c 256 /dev/null /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' '
-        printf '\n@E\n'
+        printf '@E\n'
         sleep "$ct_gap" || exit 0
         ct_gap="$CT_INTERVAL"
     done
