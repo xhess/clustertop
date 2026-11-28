@@ -26,7 +26,7 @@ Instructions for AI assistants and human contributors.
 - Reference issues as `#NNNN` in commit bodies; move closed issues to `issues/closed/`.
 
 ## Skills
-Project skills in `.agents/skills/`: `ct-development`, `ct-issues-adrs`, `ct-release`, `ct-probe-authoring`. `CLAUDE.md`/`GEMINI.md` only point here.
+Project skills in `.agents/skills/`: `ct-development`, `ct-issues-adrs`, `ct-release`, `ct-probe-authoring`, `handoff` (write `HANDOFF.md` at session end), `weiter` (session start, status check). `.claude/skills` is a symlink to that directory; `CLAUDE.md`/`GEMINI.md` only point here.
 
 ## Build
 `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace`; release: musl target.
