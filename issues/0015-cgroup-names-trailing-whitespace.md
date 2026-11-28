@@ -8,3 +8,4 @@
 - Whitespace inside path segments is preserved; a test covers it.
 ## Notes
 Found in the review of 0012. Needs write access to the parent cgroup.
+Related (by code reading, unconfirmed): names differing only in invalid UTF-8 bytes get the same `CgroupId` after lossy decoding.
