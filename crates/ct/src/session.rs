@@ -32,6 +32,11 @@ const MAX_TICK_BYTES: usize = 512 * 1024;
 /// are unsubscribed one may still be running, so this holds until the next sample.
 const SCAN_STALL_GRACE: Duration = Duration::from_secs(10);
 
+/// Stale windows a Tier 0 scan may keep sending without completing a tick before it is
+/// reconnected, though never less than [`SCAN_STALL_GRACE`]. A silent scan is dropped
+/// after one window.
+const SCAN_TICK_WINDOWS: u32 = 5;
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -74,6 +79,12 @@ impl SessionConfig {
     fn stale_window(self) -> Duration {
         let secs = self.interval_secs * self.stale_multiplier;
         Duration::try_from_secs_f64(secs.max(0.1)).unwrap_or(Duration::from_secs(86_400))
+    }
+
+    fn scan_tick_timeout(self) -> Duration {
+        self.stale_window()
+            .saturating_mul(SCAN_TICK_WINDOWS)
+            .max(SCAN_STALL_GRACE)
     }
 }
 
@@ -1318,6 +1329,9 @@ async fn run_connected_proc_probe(
     let stale_window = config.stale_window();
     let stale_sleep = tokio::time::sleep(stale_window);
     tokio::pin!(stale_sleep);
+    let tick_timeout = config.scan_tick_timeout();
+    let tick_sleep = tokio::time::sleep(tick_timeout);
+    tokio::pin!(tick_sleep);
     let mut prev_tick: Option<RawProcTick> = None;
     let mut buf = ProcTickBuffer::default();
     let mut in_tick = false;
@@ -1327,6 +1341,10 @@ async fn run_connected_proc_probe(
         let next = tokio::select! {
             res = probe.read_line_into(&mut line_buf) => Some(res),
             () = &mut stale_sleep => None,
+            () = &mut tick_sleep => {
+                let _ = probe.kill_and_finish().await;
+                return true;
+            }
             () = tx.closed() => return false,
         };
 
@@ -1385,6 +1403,7 @@ async fn run_connected_proc_probe(
         }
         saw_activity = false;
         stale_sleep.as_mut().reset(Instant::now() + stale_window);
+        tick_sleep.as_mut().reset(Instant::now() + tick_timeout);
     }
 }
 
@@ -1458,6 +1477,9 @@ async fn run_connected_cgroup_probe<T: Transport>(
     let stale_window = config.stale_window();
     let stale_sleep = tokio::time::sleep(stale_window);
     tokio::pin!(stale_sleep);
+    let tick_timeout = config.scan_tick_timeout();
+    let tick_sleep = tokio::time::sleep(tick_timeout);
+    tokio::pin!(tick_sleep);
     let mut prev_tick: Option<RawCgroupTick> = None;
     let mut buf = CgroupTickBuffer::default();
     let mut in_tick = false;
@@ -1467,6 +1489,10 @@ async fn run_connected_cgroup_probe<T: Transport>(
         let next = tokio::select! {
             res = probe.read_line_into(&mut line_buf) => Some(res),
             () = &mut stale_sleep => None,
+            () = &mut tick_sleep => {
+                let _ = probe.kill_and_finish().await;
+                return true;
+            }
             () = tx.closed() => return false,
         };
 
@@ -1528,6 +1554,7 @@ async fn run_connected_cgroup_probe<T: Transport>(
         }
         saw_activity = false;
         stale_sleep.as_mut().reset(Instant::now() + stale_window);
+        tick_sleep.as_mut().reset(Instant::now() + tick_timeout);
     }
 }
 

@@ -1,9 +1,12 @@
-//! An over-cap scan tick is truncated instead of ending the scan session (#0020).
+//! An over-cap scan tick is truncated instead of ending the scan session, and a stream
+//! that never completes a tick is reconnected (#0020).
 
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clustertop::session::{
@@ -13,6 +16,7 @@ use clustertop::transport::{spawn_command, SpawnedProbe, Transport};
 use ct_proto::{NodeId, ProcessSample};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 /// Prints a prepared probe stream and then stays connected.
 #[derive(Clone)]
@@ -119,4 +123,93 @@ async fn over_cap_cgroup_list_is_truncated_and_counted() {
     };
     assert!(omitted > 0 && !cgroups.is_empty());
     assert_eq!(cgroups.len() + omitted, count);
+}
+
+/// Runs a shell script as the probe and counts the connections.
+#[derive(Clone)]
+struct ShellTransport {
+    script: String,
+    spawns: Arc<AtomicUsize>,
+}
+
+impl Transport for ShellTransport {
+    fn spawn_script(
+        &self,
+        _node: &NodeId,
+        _script: &str,
+        interval_secs: f64,
+    ) -> io::Result<SpawnedProbe> {
+        self.spawns.fetch_add(1, Ordering::SeqCst);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &self.script]);
+        spawn_command(cmd, interval_secs)
+    }
+}
+
+/// Runs a scan manager against `script` until `done(spawns, results)` or `limit`.
+/// Returns the number of connections and of delivered results.
+async fn run_scan(
+    script: &str,
+    cgroups: bool,
+    limit: Duration,
+    done: fn(usize, usize) -> bool,
+) -> (usize, usize) {
+    let transport = ShellTransport {
+        script: script.to_owned(),
+        spawns: Arc::default(),
+    };
+    let spawns = Arc::clone(&transport.spawns);
+    let (tx, mut rx) = mpsc::channel(16);
+    let (_visible_tx, visible_rx) = watch::channel(true);
+    let nodes = vec![NodeId::new("node-a")];
+    let make = move |_: &NodeId| transport.clone();
+    // Stale window: 600 ms.
+    let config = SessionConfig::new(0.2);
+    let manager = if cgroups {
+        tokio::spawn(run_cgroup_scan_manager(nodes, make, config, tx, visible_rx))
+    } else {
+        tokio::spawn(run_proc_scan_manager(nodes, make, config, tx, visible_rx))
+    };
+    let end = Instant::now() + limit;
+    let mut results = 0;
+    while Instant::now() < end && !done(spawns.load(Ordering::SeqCst), results) {
+        if let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            results += 1;
+        }
+    }
+    manager.abort();
+    (spawns.load(Ordering::SeqCst), results)
+}
+
+/// Keeps talking, and even starts new ticks, but never ends one.
+async fn never_ending_tick_reconnects(header: &str, cgroups: bool) {
+    let script = format!(
+        "echo '{header}'; while :; do echo '@T 1.0 100 4096' || exit; sleep 0.1; \
+         echo 'U 0 root' || exit; sleep 0.1; done"
+    );
+    let (spawns, results) = run_scan(&script, cgroups, Duration::from_secs(25), |s, _| s > 1).await;
+    assert!(spawns > 1, "still on the first connection");
+    assert_eq!(results, 0);
+}
+
+#[tokio::test]
+async fn process_scan_without_tick_end_reconnects() {
+    never_ending_tick_reconnects("CTPROCPROBE 2", false).await;
+}
+
+#[tokio::test]
+async fn cgroup_scan_without_tick_end_reconnects() {
+    never_ending_tick_reconnects("CTCGPROBE 1", true).await;
+}
+
+/// Every tick takes over two stale windows, for longer in total than a stalled stream
+/// is given.
+#[tokio::test]
+async fn slow_ticks_keep_the_connection() {
+    let script = "echo 'CTPROCPROBE 2'; while :; do echo '@T 1.0 100 4096' || exit; \
+                  for i in 1 2 3 4 5 6 7; do sleep 0.2; echo 'U 0 root' || exit; done; \
+                  echo '@E' || exit; done";
+    let (spawns, results) = run_scan(script, false, Duration::from_secs(13), |_, _| false).await;
+    assert_eq!(spawns, 1);
+    assert!(results >= 7, "{results}");
 }
