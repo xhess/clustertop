@@ -1,0 +1,10 @@
+---
+# try-restart: a daemon that is not running stays stopped (socket activation).
+# The systemd_service module has no equivalent.
+- name: Restart a running clustertop agent
+  ansible.builtin.command:  # noqa: command-instead-of-module
+    argv: [systemctl, try-restart, clustertop-agent.service]
+  changed_when: true
+  when:
+    - ansible_facts['service_mgr'] == 'systemd'
+    - clustertop_agent

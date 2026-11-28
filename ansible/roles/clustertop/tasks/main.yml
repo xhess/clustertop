@@ -1,0 +1,31 @@
+---
+- name: Check the supported systems and the settings
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['system'] == 'Linux'
+      - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+      - clustertop_agent_users | length == 0 or clustertop_agent
+      - not clustertop_agent or ansible_facts['service_mgr'] == 'systemd'
+    fail_msg: >-
+      Needs Linux on x86_64 or aarch64; the agent needs systemd, and
+      clustertop_agent_users needs clustertop_agent.
+
+- name: Check that the tarball exists on the controller
+  ansible.builtin.assert:
+    that:
+      - clustertop_tarball is file
+    fail_msg: >-
+      No tarball at "{{ clustertop_tarball }}". Set clustertop_version and
+      clustertop_dist_dir, or clustertop_tarball.
+
+- name: Install the program
+  ansible.builtin.include_tasks: install.yml
+
+- name: Set up the Tier 2 agent
+  ansible.builtin.include_tasks: agent.yml
+  # In check mode the units and the group may not exist yet.
+  when: clustertop_agent and not ansible_check_mode
+
+- name: Set up the ct alias
+  ansible.builtin.include_tasks: alias.yml
+  when: clustertop_alias

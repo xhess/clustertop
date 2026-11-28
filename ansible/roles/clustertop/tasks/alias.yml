@@ -1,0 +1,22 @@
+---
+# "ct" is also the name of other programs: never replace one of them.
+- name: Look for an existing ct command
+  ansible.builtin.stat:
+    path: /usr/bin/ct
+    follow: false
+  register: clustertop_ct
+
+- name: Refuse to replace another ct command
+  ansible.builtin.assert:
+    that:
+      - >-
+        not clustertop_ct.stat.exists or
+        (clustertop_ct.stat.islnk and
+        clustertop_ct.stat.lnk_target == 'clustertop')
+    fail_msg: /usr/bin/ct exists and is not a link to clustertop.
+
+- name: Create the ct alias
+  ansible.builtin.file:
+    src: clustertop
+    dest: /usr/bin/ct
+    state: link
