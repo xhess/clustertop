@@ -27,7 +27,8 @@ One command builds every artifact of ADR 0008 from a release tag, and a generic 
 - [x] Ansible role, example playbook and inventory.
 - [x] Third-party license bundling and dependency license check.
 - [x] Verification notes, issue update.
-- [ ] Clean install on Debian 13; aarch64 build.
+- [x] Clean install on Debian 13; upgrade, alias and Ansible-over-SSH tests.
+- [ ] aarch64 build (low priority, not blocking).
 
 ## Testing
 Build from the latest tag; list package contents and control data; check the binary is static; sysusers and units against a scratch root; clean Arch chroot build; `ansible-playbook --syntax-check`, `ansible-lint`, `yamllint`, and the role against a throwaway system. Results are in the issue.
