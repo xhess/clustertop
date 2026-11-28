@@ -19,7 +19,7 @@ Combined CPU/memory/disk/network graphs, a merged process table and a per-contai
 
 | Tier | Remote needs | Mechanism |
 |---|---|---|
-| 0 | `sh` + `/proc` | embedded probe script streamed via `ssh -T` |
+| 0 | `sh`, `/proc`, GNU or busybox tools | embedded probe script streamed via `ssh -T` |
 | 1 | `clustertop` in `$PATH` | `ssh node` runs `clustertop agent --auto` (`agent --stdio` serves the same protocol directly) |
 | 2 | `clustertop` + systemd units | read-only daemon (user `clustertop`) on a unix socket for group `clustertop` (ADR 0007), bridged by `clustertop agent --connect` |
 

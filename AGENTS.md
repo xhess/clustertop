@@ -10,7 +10,7 @@ Instructions for AI assistants and human contributors.
 2. **Read-only.** The program, probes and agent must never modify remote state. No kill/restart/write APIs, ever, without a new ADR.
 3. **Linux only**, cgroup v2 first. No non-Linux support.
 4. **No history/persistence** of metrics. Live window only (ring buffers).
-5. Remote side: Tier 0 needs only POSIX `sh` + `/proc`. Never upload files to remote disks.
+5. Remote side: Tier 0 needs only POSIX `sh`, `/proc` and the common tools of GNU or busybox (ADR 0013). Never upload files to remote disks.
 6. The agent daemon must stay minimal: unix socket only, no network port, hardening via systemd.
 
 ## Documentation hierarchy
