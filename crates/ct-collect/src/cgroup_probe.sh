@@ -64,7 +64,8 @@
                 "$ct_d/cgroup.procs"
         done
         printf '@F\n'
-        head -c 65536 "$@" 2>/dev/null
+        # C locale: non-ASCII header paths come out as ASCII escapes, never as broken UTF-8.
+        LC_ALL=C head -c 65536 "$@" 2>/dev/null
         printf '\n@E\n'
         [ "${CT_ONE_SHOT:-0}" = "1" ] && exit 0
         sleep "$CT_INTERVAL" || exit 0

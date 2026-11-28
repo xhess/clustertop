@@ -351,6 +351,18 @@ deadbeef0000\t
     }
 
     #[tokio::test]
+    async fn non_utf8_runtime_name_keeps_the_other_names() {
+        let node = NodeId::new("node-a");
+        let transport =
+            ScriptedShTransport::new("printf 'a1b2c3d4e5f6\\tweb\\377\\n1234567890ab\\tapp-01\\n'");
+        let names = fetch_runtime_names(&node, &transport, Duration::from_secs(2))
+            .await
+            .expect("names");
+        assert_eq!(names["a1b2c3d4e5f6"], "web\u{fffd}");
+        assert_eq!(names["1234567890ab"], "app-01");
+    }
+
+    #[tokio::test]
     async fn maybe_refresh_skips_spawn_without_docker_or_podman() {
         let node = NodeId::new("node-a");
         let transport = ScriptedShTransport::new("printf 'a1b2c3d4e5f6\\tweb-01\\n'");

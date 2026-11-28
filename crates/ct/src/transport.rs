@@ -12,6 +12,9 @@ use tokio::task::JoinHandle;
 /// Maximum number of trailing stderr bytes retained per probe process.
 pub const MAX_STDERR_BYTES: usize = 4096;
 
+/// Longest stdout line accepted from a probe; its `head` calls cap each file at 64 KiB.
+pub const MAX_LINE_BYTES: usize = 512 * 1024;
+
 /// Exit status and captured stderr tail of a completed probe process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeExit {
@@ -34,15 +37,23 @@ impl SpawnedProbe {
     /// Reads the next line from the probe's stdout into `buf` (reusing its allocation),
     /// stripping any trailing `\n` or `\r\n`. Returns `Ok(None)` on EOF.
     ///
+    /// Invalid UTF-8 (cut multibyte characters, raw names) is replaced with U+FFFD.
+    ///
     /// Cancel-safe: partial bytes read before cancellation remain buffered internally
     /// and are completed on the next call.
     ///
     /// # Errors
     ///
-    /// Returns an `io::Error` if reading from stdout fails or the line is not valid UTF-8.
+    /// Returns an `io::Error` if reading from stdout fails or the line exceeds
+    /// [`MAX_LINE_BYTES`].
     pub async fn read_line_into(&mut self, buf: &mut String) -> io::Result<Option<usize>> {
         buf.clear();
-        let _ = self.stdout.read_until(b'\n', &mut self.line_buf).await?;
+        // One byte over the limit tells a too long line from one that just fits.
+        let room = (MAX_LINE_BYTES + 1).saturating_sub(self.line_buf.len());
+        let _ = (&mut self.stdout)
+            .take(room as u64)
+            .read_until(b'\n', &mut self.line_buf)
+            .await?;
         if self.line_buf.is_empty() {
             return Ok(None);
         }
@@ -52,22 +63,23 @@ impl SpawnedProbe {
                 self.line_buf.pop();
             }
         }
-        let res = match std::str::from_utf8(&self.line_buf) {
-            Ok(s) => {
-                buf.push_str(s);
-                Ok(Some(buf.len()))
-            }
-            Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err)),
-        };
+        if self.line_buf.len() > MAX_LINE_BYTES {
+            self.line_buf.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "probe line too long",
+            ));
+        }
+        buf.push_str(&String::from_utf8_lossy(&self.line_buf));
         self.line_buf.clear();
-        res
+        Ok(Some(buf.len()))
     }
 
     /// Reads the next line from the probe's stdout, or `None` on EOF.
     ///
     /// # Errors
     ///
-    /// Returns an `io::Error` if reading from stdout fails or the line is not valid UTF-8.
+    /// Returns the errors of [`SpawnedProbe::read_line_into`].
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
         let mut line = String::new();
         self.read_line_into(&mut line)

@@ -1,8 +1,10 @@
 //! GNU `head` shell-quotes unusual header paths; busybox `head` and the agent do not (#0012).
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::process::{Command, Stdio};
 
 use ct_collect::{parse_cgroup_tick, RawCgroupTick, CGROUP_PROBE_SCRIPT};
@@ -84,6 +86,7 @@ fn probe_lists_cgroups_with_unusual_names() {
         r"a\x2d'b.service",
         "a\"$b`.service",
         "node-ä.service",
+        "ü 'q' \\x2d 日本.service",
         "a\tb.service",
         "plain.service",
     ];
@@ -94,10 +97,16 @@ fn probe_lists_cgroups_with_unusual_names() {
         fs::write(root.join(name).join("cpu.stat"), "usage_usec 7\n").expect("cpu.stat");
         fs::write(root.join(name).join("cgroup.procs"), "").expect("cgroup.procs");
     }
+    // Not UTF-8 at all: replaced, like the agent does.
+    let raw = root.join(OsStr::from_bytes(b"raw\xff.service"));
+    fs::create_dir_all(&raw).expect("dir");
+    fs::write(raw.join("cpu.stat"), "usage_usec 7\n").expect("cpu.stat");
+    fs::write(raw.join("cgroup.procs"), "").expect("cgroup.procs");
     let root_str = root.to_str().expect("utf-8 temp dir");
     let script = CGROUP_PROBE_SCRIPT.replace("/sys/fs/cgroup", root_str);
 
     let mut expected: Vec<String> = names.iter().map(|n| format!("/{n}")).collect();
+    expected.push("/raw\u{fffd}.service".to_owned());
     expected.sort();
 
     for locale in ["C", "C.UTF-8"] {
@@ -117,6 +126,16 @@ fn probe_lists_cgroups_with_unusual_names() {
             .expect("write script");
         let output = child.wait_with_output().expect("wait sh");
         assert!(output.status.success());
+
+        // `head` runs in the C locale whatever the session locale is.
+        assert!(
+            output
+                .stdout
+                .split(|&b| b == b'\n')
+                .filter(|line| line.starts_with(b"==> "))
+                .all(<[u8]>::is_ascii),
+            "LC_ALL={locale}"
+        );
 
         // The temp root needs no escaping, so it appears literally even in quoted headers.
         let text = String::from_utf8(output.stdout)
