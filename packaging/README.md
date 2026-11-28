@@ -12,7 +12,8 @@ scripts/package.sh --makepkg                # also build the Arch packages on th
 ```
 
 Needs git, cargo with the `<arch>-unknown-linux-musl` targets, `cargo-deb`, `readelf`, `ar`,
-`xz`, `python3` and the usual shell tools. Cross builds link with `rust-lld` unless
+`xz`, `python3` (3.11 or newer) and the usual shell tools, plus what the
+[third-party licenses](#third-party-licenses) are read from. Cross builds link with `rust-lld` unless
 `CARGO_TARGET_<TARGET>_LINKER` says otherwise; the version of a cross-built binary is only checked
 if `qemu-<arch>` is available.
 
@@ -56,14 +57,20 @@ during the build, offline, from `cargo metadata` of the packaged source for the 
 
 - the license, copyright and notice files of every crate reachable over normal dependencies
   (procedural macros included); build and dev dependencies are left out;
-- the Rust standard library notices of the toolchain in use;
-- for musl targets, the musl copyright file.
+- the Rust standard library notice of the toolchain in use and the license texts it refers to;
+- the license files of the third-party code in the standard library: the components with their own
+  files below `library/`, and every crate from outside the Rust source tree for which the toolchain
+  ships a library for the target (versions from the library's `Cargo.lock`, texts from its
+  `vendor/` directory). This may list more than what ends up in the binary;
+- for musl targets, LLVM libunwind and the musl copyright file.
 
-A crate without a license text stops the build. The toolchain notices are only what the build
-system ships: the script looks in the Rust sysroot and the usual distribution paths, warns if
-something is missing and says so in the file. Set `CT_MUSL_COPYRIGHT` to the path of musl's
-`COPYRIGHT` file if it is not installed in a standard place. Check these two sections before
-distributing artifacts; some distribution toolchains ship an abridged standard library notice.
+The texts are only taken from the build system, so it needs the Rust library sources matching the
+toolchain (Arch package `rust-src`, a `makedepends` of the `PKGBUILD`; with rustup the component
+`rust-src`) and, for musl targets, musl's `COPYRIGHT` (Arch package `musl`, or set
+`CT_MUSL_COPYRIGHT` to the file). **Any missing text stops the package build**, as do library
+sources whose crate versions differ from the ones named in the toolchain's libraries. Only packaging
+runs this script; `cargo build`, `cargo test` and `scripts/check.sh` need none of it. It is tested
+with the Arch distribution toolchain.
 
 Which licenses dependencies may have is set in [`deny.toml`](../deny.toml);
 `scripts/check.sh` runs `cargo deny check licenses` offline, and skips it if `cargo-deny` is not

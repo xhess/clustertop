@@ -9,7 +9,7 @@ pkgdesc='Read-only multi-node btop-like TUI over SSH'
 arch=('x86_64' 'aarch64')
 license=('MIT OR Apache-2.0')
 # glibc and libgcc: namcap wants the dependencies of split packages listed here too.
-makedepends=('cargo' 'python' 'glibc' 'libgcc')
+makedepends=('cargo' 'rust-src' 'python' 'glibc' 'libgcc')
 options=('!debug')
 # All files are provided by scripts/package.sh next to this PKGBUILD.
 source=("clustertop-$pkgver.tar.gz" 'clustertop.1' 'third-party-licenses.py')

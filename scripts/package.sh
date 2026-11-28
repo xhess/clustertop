@@ -7,7 +7,8 @@
 #   --makepkg               also build the Arch packages for this host with makepkg
 #   --maintainer 'N <A>'    package maintainer, name and address (or env CT_MAINTAINER)
 # Needs: git, cargo with the <arch>-unknown-linux-musl target(s), cargo-deb, readelf,
-# ar, xz, python3, sha256sum.
+# ar, xz, python3 (3.11+), sha256sum; for the license texts the Rust library
+# sources (rust-src) and musl's copyright file. A missing license text aborts.
 # Program, units, README and licenses come from the tag; the recipes in
 # packaging/ (man, deb, arch, third-party-licenses.py) come from this checkout.
 set -eu
@@ -36,7 +37,7 @@ while [ $# -gt 0 ]; do
     --allow-missing) allow_missing=1 ;;
     --makepkg) run_makepkg=1 ;;
     --maintainer) [ $# -ge 2 ] || die "--maintainer needs a value"; maintainer=$2; shift ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     -*) die "unknown option: $1" ;;
     *) [ -z "$tag" ] || die "only one tag allowed"; tag=$1 ;;
   esac
