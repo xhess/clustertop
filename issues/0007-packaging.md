@@ -1,7 +1,8 @@
 # 0007: Packaging (tarball, .deb, PKGBUILD, Ansible role)
-- Status: open
+- Status: in-progress
 - Type: chore
 - Opened: 2026-11-22
+- Plan: [plans/0007-packaging.md](plans/0007-packaging.md)
 ## Description
 Implement ADR 0008: static musl tarballs (x86_64, aarch64) with binary `clustertop`, systemd units, sysusers file, man page/README and licenses; `.deb`; Arch `PKGBUILD`; generic inventory-driven Ansible role in `ansible/` (binary + optional Tier 2 units). `ct` symlink only in an optional alias package.
 ## Acceptance criteria
