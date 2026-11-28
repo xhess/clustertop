@@ -30,6 +30,10 @@ checkout that runs the script, so older tags can be packaged too.
 | `arch/` | `PKGBUILD` with its source files (packages `clustertop`, `clustertop-ct-alias`) |
 | `SHA256SUMS` | checksums |
 
+Artifacts are built in a temporary directory and moved into the output directory at the end, so an
+aborted run leaves the artifacts and `SHA256SUMS` there as they were. `SHA256SUMS` lists the
+artifacts of the last complete run only.
+
 `<version>` is the tag without `v`. `clustertop --version` prints the Cargo form of it
 ([versioning](../docs/versioning.md)).
 
@@ -44,9 +48,10 @@ tools expect an address, so set it for packages you distribute.
 ## Arch package
 
 Copy `arch/` to a build machine and build it with `makepkg`, preferably in a clean chroot.
-`check()` runs the workspace tests **except** the socket end-to-end tests
-(`crates/ct/tests/agent_socket.rs`): below a package build directory their socket paths exceed the
-unix socket path limit. They still run with `cargo test` in a checkout.
+`check()` runs the workspace tests **except** two socket test files,
+`crates/ct/tests/agent_socket.rs` and `crates/ct-agent/tests/socket.rs`: below a package build
+directory their socket paths can exceed the unix socket path limit. Each file is skipped as a
+whole. Both still run with `cargo test` in a checkout.
 
 ## Third-party licenses
 
