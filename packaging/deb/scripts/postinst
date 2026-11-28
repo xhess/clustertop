@@ -14,3 +14,5 @@ if [ "$1" = configure ]; then
         systemctl try-restart clustertop-agent.service || true
     fi
 fi
+
+#DEBHELPER#

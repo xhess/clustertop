@@ -27,6 +27,17 @@ deb_tar() {
   tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
     --format=gnu -C "$1" -cf - . | xz -9 > "$2"
 }
+# check_maintainer_scripts CONTROL_DIR SOURCE_DIR: the package must hold exactly
+# the maintainer scripts of the source directory, byte for byte (issue 0029).
+check_maintainer_scripts() {
+  for s in preinst postinst prerm postrm config; do
+    if [ -f "$2/$s" ]; then
+      cmp -s "$2/$s" "$1/$s" || die "packaged maintainer script differs from its source: $s"
+    else
+      [ ! -e "$1/$s" ] || die "unexpected maintainer script in package: $s"
+    fi
+  done
+}
 
 tag=; out=; arches=; allow_missing=0; run_makepkg=0
 maintainer=${CT_MAINTAINER:-}
@@ -226,6 +237,7 @@ for arch in $build; do
   (cd "$fix" && ar x "$stage_out/$deb")
   tar -xpJf "$fix/control.tar.xz" -C "$fix/control"
   sed -i '/^Depends:[[:space:]]*$/d' "$fix/control/control"
+  check_maintainer_scripts "$fix/control" "$recipes/deb/scripts"
   deb_tar "$fix/control" "$fix/control.tar.xz"
   rm -f "$stage_out/$deb"
   (cd "$fix" && ar rcD fixed.deb debian-binary control.tar.xz data.tar.xz)

@@ -1,13 +1,18 @@
-//! Guards the hard rules in the systemd units (AGENTS.md rules 2 and 6, ADR 0007).
+//! Guards the hard rules in the systemd units (AGENTS.md rules 2 and 6, ADR 0007)
+//! and the debhelper token of the .deb maintainer scripts.
 
 use std::fs;
 use std::path::PathBuf;
 
-fn unit(name: &str) -> String {
+fn packaging_file(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packaging/systemd")
+        .join("../../packaging")
         .join(name);
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn unit(name: &str) -> String {
+    packaging_file(&format!("systemd/{name}"))
 }
 
 /// Non-comment `Key=value` lines.
@@ -96,4 +101,14 @@ fn sysusers_creates_group_and_user() {
     assert!(lines
         .iter()
         .any(|l| l.starts_with("u clustertop -:clustertop ")));
+}
+
+#[test]
+fn maintainer_scripts_have_one_debhelper_token_on_its_own_line() {
+    for name in ["postinst", "prerm", "postrm"] {
+        let text = packaging_file(&format!("deb/scripts/{name}"));
+        // debhelper replaces every occurrence, also one inside a comment.
+        assert_eq!(text.matches("#DEBHELPER#").count(), 1, "{name}");
+        assert!(text.lines().any(|l| l == "#DEBHELPER#"), "{name}");
+    }
 }

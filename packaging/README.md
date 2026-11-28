@@ -37,6 +37,32 @@ artifacts of the last complete run only.
 `<version>` is the tag without `v`. `clustertop --version` prints the Cargo form of it
 ([versioning](../docs/versioning.md)).
 
+## Maintainer scripts and debhelper builds
+
+[`deb/scripts/`](deb/scripts) holds `postinst`, `prerm` and `postrm`. Each has one `#DEBHELPER#`
+line, so a debhelper-based build can use them unchanged. `scripts/package.sh` (cargo-deb, no
+systemd snippets configured) ships them byte for byte, the line staying a comment, and stops if a
+packaged maintainer script differs from its source.
+
+A debhelper build is not provided here. If you write one:
+
+- Take the scripts as they are. Do not append a second `#DEBHELPER#` line.
+- Do not let debhelper enable or start the agent, which is opt-in:
+  `dh_installsystemd --no-enable --no-start --no-stop-on-upgrade`. Without the last option an
+  upgrade stops an enabled agent and leaves it stopped.
+- Ship [`THIRD-PARTY-LICENSES`](#third-party-licenses) in `usr/share/doc/clustertop/`. Generate it
+  during the build, with the toolchain and `<triple>` that build the binary, once the crates are
+  available offline:
+
+  ```sh
+  python3 -I packaging/third-party-licenses.py --manifest-path Cargo.toml \
+    --target <triple> --out THIRD-PARTY-LICENSES
+  ```
+
+  The needs and limits of [Third-party licenses](#third-party-licenses) apply. With Debian 13's
+  own `rustc` and `rust-src` (1.85) the script stops, because those library sources lack license
+  files it requires.
+
 ## Maintainer address
 
 The repository contains no address. Give one at build time with `--maintainer` or the
