@@ -13,7 +13,7 @@ pub use cgroup_parser::{
 pub use delta::delta;
 pub use parser::{parse_header, parse_tick, ParseError};
 pub use proc_parser::{
-    diff_processes, parse_proc_header, parse_proc_tick, RawProcEntry, RawProcTick,
+    diff_processes, parse_proc_header, parse_proc_tick, ProcTickBuilder, RawProcEntry, RawProcTick,
 };
 
 /// Embedded Tier 0 POSIX `sh` probe script (v1).

@@ -1,10 +1,11 @@
 //! `clustertop agent`: read-only local collector and protocol server (Tier 1 and 2).
 //!
-//! The agent opens a fixed set of `/proc` files and speaks the closed message set of
+//! The agent reads a fixed set of `/proc`, cgroup and `/etc/passwd` files and speaks the closed message set of
 //! `ct_proto::Msg`. It has no write, kill, exec or file-read request (AGENTS.md rule 2).
 //! It is synchronous and uses only `std` threads to stay small.
 
 mod collector;
+mod scan;
 mod session;
 mod socket;
 

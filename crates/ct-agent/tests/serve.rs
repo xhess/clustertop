@@ -169,6 +169,138 @@ fn resubscribe_changes_the_interval() {
     assert!(samples >= 1, "re-subscribe should start sampling");
 }
 
+fn subscribe_scans(interval_ms: u32, processes: bool, cgroups: bool) -> Msg {
+    Msg::Subscribe(Subscribe {
+        interval_ms,
+        scans: Scans { processes, cgroups },
+    })
+}
+
+fn count(msgs: &[Msg]) -> (usize, usize, usize) {
+    msgs.iter().fold((0, 0, 0), |(s, p, c), m| match m {
+        Msg::Sample(_) => (s + 1, p, c),
+        Msg::Processes(_) => (s, p + 1, c),
+        Msg::Cgroups(_) => (s, p, c + 1),
+        _ => (s, p, c),
+    })
+}
+
+/// Like [`ScriptInput`] but releases each message at its own time offset.
+struct TimedInput {
+    queue: VecDeque<(Duration, Msg)>,
+    start: Instant,
+    run_for: Duration,
+}
+
+impl Input for TimedInput {
+    fn recv(&mut self, timeout: Duration) -> io::Result<Recv> {
+        let now = self.start.elapsed();
+        if self.queue.front().is_some_and(|(at, _)| *at <= now) {
+            return Ok(Recv::Msg(self.queue.pop_front().expect("front").1));
+        }
+        let next = self.queue.front().map_or(self.run_for, |(at, _)| *at);
+        if self.queue.is_empty() && now >= self.run_for {
+            return Ok(Recv::Eof);
+        }
+        thread::sleep(timeout.min(next.saturating_sub(now)));
+        Ok(Recv::Timeout)
+    }
+}
+
+fn decode(bytes: &[u8]) -> Vec<Msg> {
+    let mut dec = FrameDecoder::new();
+    dec.push(bytes);
+    std::iter::from_fn(|| dec.next_msg().expect("decode")).collect()
+}
+
+#[test]
+fn announced_caps_match_this_node() {
+    let caps = AgentInfo::current(false).caps;
+    assert!(caps.processes);
+    assert_eq!(
+        caps.cgroups,
+        std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+    );
+}
+
+#[test]
+fn subscribed_processes_arrive_with_this_process() {
+    let out = run(
+        vec![hello(1, 1), subscribe_scans(200, true, false)],
+        Duration::from_millis(900),
+    );
+    let (samples, processes, cgroups) = count(&out);
+    assert!(samples >= 1 && processes >= 2, "{samples} {processes}");
+    assert_eq!(cgroups, 0);
+    let me = std::process::id();
+    let last = out
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Msg::Processes(p) => Some(p),
+            _ => None,
+        })
+        .expect("processes");
+    assert!(last.iter().any(|p| p.pid == me));
+}
+
+#[test]
+fn subscribed_cgroups_arrive_where_cgroup_v2_exists() {
+    let out = run(
+        vec![hello(1, 1), subscribe_scans(200, false, true)],
+        Duration::from_millis(900),
+    );
+    let (_, processes, cgroups) = count(&out);
+    assert_eq!(processes, 0);
+    if AgentInfo::current(false).caps.cgroups {
+        assert!(cgroups >= 2, "{cgroups}");
+    } else {
+        assert_eq!(cgroups, 0);
+    }
+}
+
+#[test]
+fn unannounced_scans_are_ignored() {
+    let mut info = AgentInfo::current(false);
+    info.caps.processes = false;
+    info.caps.cgroups = false;
+    let mut input = ScriptInput::new(
+        vec![hello(1, 1), subscribe_scans(100, true, true)],
+        Duration::from_millis(500),
+    );
+    let mut out = Vec::new();
+    serve_connection(&mut input, &mut out, &info).expect("serve");
+    let (samples, processes, cgroups) = count(&decode(&out));
+    assert!(samples >= 1);
+    assert_eq!((processes, cgroups), (0, 0));
+}
+
+#[test]
+fn resubscribe_switches_scans_without_interrupting_samples() {
+    let ms = Duration::from_millis;
+    let mut input = TimedInput {
+        queue: [
+            (ms(0), hello(1, 1)),
+            (ms(0), subscribe_scans(200, false, false)),
+            (ms(700), subscribe_scans(200, true, false)),
+            (ms(1400), subscribe_scans(200, false, false)),
+        ]
+        .into(),
+        start: Instant::now(),
+        run_for: ms(2100),
+    };
+    let mut out = Vec::new();
+    serve_connection(&mut input, &mut out, &AgentInfo::current(false)).expect("serve");
+    let msgs = decode(&out);
+    let is_scan = |m: &Msg| matches!(m, Msg::Processes(_));
+    let first = msgs.iter().position(is_scan).expect("scan switched on");
+    let last = msgs.iter().rposition(is_scan).expect("scan");
+    assert!(count(&msgs[..first]).0 >= 1, "no scan before subscribing");
+    assert!(count(&msgs[last..]).0 >= 2, "scan switched off again");
+    // Samples keep their baseline: one per interval, none lost to the switches.
+    assert!(count(&msgs).0 >= 8, "{:?}", count(&msgs));
+}
+
 #[test]
 fn eof_before_hello_is_a_clean_exit() {
     let out = run(vec![], Duration::from_millis(0));

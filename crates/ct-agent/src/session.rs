@@ -11,11 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ct_proto::{
-    answer_hello, encode_frame, AgentCaps, FrameDecoder, Msg, Reject, RejectReason, WireError,
-    PROTOCOL_MIN_VERSION, PROTOCOL_VERSION,
+    answer_hello, encode_frame, AgentCaps, FrameDecoder, Msg, Reject, RejectReason, Subscribe,
+    WireError, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION,
 };
 
 use crate::collector::{now_unix_ms, LocalCollector};
+use crate::scan::{CgroupScanner, ProcessScanner, Roots, ScanSource, Scanner};
 
 /// How long a client may take to send `Hello` and `Subscribe` before the agent exits.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,6 +44,147 @@ fn grid_sleep_duration(now_ms: u64, interval_ms: u64) -> Duration {
         remaining_ms = remaining_ms.saturating_add(interval_ms);
     }
     Duration::from_millis(remaining_ms)
+}
+
+/// Delay of the second process scan when the interval is at least twice as long.
+const EARLY_SCAN_GAP: Duration = Duration::from_secs(1);
+
+/// Time until the next scan: the next grid boundary that leaves at least half an
+/// interval, so no delta window gets tiny and a slow scan cannot run back to back.
+fn scan_sleep_duration(now_ms: u64, interval_ms: u64) -> Duration {
+    let sleep = grid_sleep_duration(now_ms, interval_ms);
+    if sleep < Duration::from_millis(interval_ms / 2) {
+        sleep + Duration::from_millis(interval_ms)
+    } else {
+        sleep
+    }
+}
+
+/// A subscribed scan: its state and when it runs next.
+struct Scheduled<S> {
+    scanner: S,
+    due: Instant,
+    first: bool,
+}
+
+impl<S: Scanner> Scheduled<S> {
+    fn new(scanner: S) -> Self {
+        Self {
+            scanner,
+            due: Instant::now(),
+            first: true,
+        }
+    }
+
+    fn run_if_due<W: Write>(&mut self, out: &mut W, every_ms: u64) -> io::Result<()> {
+        if Instant::now() < self.due {
+            return Ok(());
+        }
+        if let Some(frame) = self.scanner.frame(Duration::from_millis(every_ms)) {
+            out.write_all(&frame)?;
+            out.flush()?;
+        }
+        let early = S::EARLY_SECOND_RUN
+            && self.first
+            && Duration::from_millis(every_ms) >= 2 * EARLY_SCAN_GAP;
+        self.first = false;
+        self.due = Instant::now()
+            + if early {
+                EARLY_SCAN_GAP
+            } else {
+                scan_sleep_duration(now_unix_ms(), every_ms)
+            };
+        Ok(())
+    }
+}
+
+/// Keeps `slot` in step with the subscription: a newly wanted scan starts now, an
+/// unwanted one is dropped with its state, a running one follows a new interval.
+fn update_scan<S: Scanner>(
+    slot: &mut Option<Scheduled<S>>,
+    wanted: bool,
+    new_interval_ms: Option<u64>,
+    make: impl FnOnce() -> S,
+) {
+    match slot {
+        _ if !wanted => *slot = None,
+        None => *slot = Some(Scheduled::new(make())),
+        Some(running) => {
+            if let Some(every_ms) = new_interval_ms {
+                running.due = Instant::now() + scan_sleep_duration(now_unix_ms(), every_ms);
+            }
+        }
+    }
+}
+
+/// Everything one client is subscribed to.
+#[derive(Default)]
+struct Stream {
+    interval_ms: Option<u64>,
+    collector: LocalCollector,
+    next_sample: Option<Instant>,
+    processes: Option<Scheduled<ProcessScanner>>,
+    cgroups: Option<Scheduled<CgroupScanner>>,
+}
+
+impl Stream {
+    /// Applies a (re-)subscription. The sample baseline is only discarded when the
+    /// interval changes, so switching scans does not interrupt the samples. Scans the
+    /// agent did not announce are ignored.
+    fn subscribe(&mut self, sub: Subscribe, caps: AgentCaps) {
+        let every_ms = u64::from(sub.interval_ms);
+        let changed = self.interval_ms != Some(every_ms);
+        if changed {
+            self.interval_ms = Some(every_ms);
+            self.collector.reset();
+            self.next_sample = Some(Instant::now());
+        }
+        let new_interval = changed.then_some(every_ms);
+        update_scan(
+            &mut self.processes,
+            sub.scans.processes && caps.processes,
+            new_interval,
+            || ProcessScanner::new(ScanSource::local()),
+        );
+        update_scan(
+            &mut self.cgroups,
+            sub.scans.cgroups && caps.cgroups,
+            new_interval,
+            || CgroupScanner::new(ScanSource::local()),
+        );
+    }
+
+    /// When the next sample or scan is due; `None` before the first subscription.
+    fn next_due(&self) -> Option<Instant> {
+        [
+            self.next_sample,
+            self.processes.as_ref().map(|s| s.due),
+            self.cgroups.as_ref().map(|s| s.due),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Sends whatever is due.
+    fn run_due<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        let Some(every_ms) = self.interval_ms else {
+            return Ok(());
+        };
+        if self.next_sample.is_some_and(|due| Instant::now() >= due) {
+            if let Some(sample) = self.collector.tick() {
+                send(out, &Msg::Sample(sample))?;
+            }
+            self.next_sample = Some(Instant::now() + grid_sleep_duration(now_unix_ms(), every_ms));
+        }
+        if let Some(scan) = &mut self.processes {
+            scan.run_if_due(out, every_ms)?;
+        }
+        if let Some(scan) = &mut self.cgroups {
+            scan.run_if_due(out, every_ms)?;
+        }
+        Ok(())
+    }
 }
 
 /// Result of waiting for the next client message.
@@ -141,11 +283,12 @@ impl AgentInfo {
     /// Info for this build with the given `privileged` flag.
     #[must_use]
     pub fn current(privileged: bool) -> Self {
+        let roots = Roots::default();
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             caps: AgentCaps {
-                processes: false,
-                cgroups: false,
+                processes: roots.has_processes(),
+                cgroups: roots.has_cgroups(),
                 privileged,
             },
         }
@@ -216,28 +359,26 @@ pub fn serve_connection_with_timeout<I: Input, W: Write>(
         return Ok(());
     }
 
-    let mut collector = LocalCollector::new();
-    let mut interval_ms: Option<u64> = None;
-    let mut next_due = Instant::now();
+    let mut stream = Stream::default();
 
     loop {
-        let wait = match interval_ms {
-            Some(_) => next_due.saturating_duration_since(Instant::now()),
-            None => handshake_deadline.saturating_duration_since(Instant::now()),
-        };
+        // Never zero: `Input::recv` must get a chance to read even when work is overdue.
+        let wait = stream
+            .next_due()
+            .unwrap_or(handshake_deadline)
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
         match input.recv(wait)? {
             Recv::Msg(Msg::Subscribe(sub)) => {
                 if !sub.is_valid() {
                     return reject(out, RejectReason::InvalidSubscribe);
                 }
-                interval_ms = Some(u64::from(sub.interval_ms));
-                collector.reset();
-                next_due = Instant::now();
+                stream.subscribe(sub, info.caps);
             }
             Recv::Msg(_) => return reject(out, RejectReason::UnexpectedMessage),
             Recv::Eof => return Ok(()),
             Recv::Timeout => {
-                if interval_ms.is_none() {
+                if stream.interval_ms.is_none() && Instant::now() >= handshake_deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "no Subscribe within the handshake timeout",
@@ -245,21 +386,20 @@ pub fn serve_connection_with_timeout<I: Input, W: Write>(
                 }
             }
         }
-        if let Some(every_ms) = interval_ms {
-            let now = Instant::now();
-            if now >= next_due {
-                if let Some(sample) = collector.tick() {
-                    send(out, &Msg::Sample(sample))?;
-                }
-                next_due = Instant::now() + grid_sleep_duration(now_unix_ms(), every_ms);
-            }
-        }
+        stream.run_due(out)?;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_sleep_leaves_at_least_half_an_interval() {
+        assert_eq!(scan_sleep_duration(5000, 2000), Duration::from_millis(1000));
+        assert_eq!(scan_sleep_duration(6000, 2000), Duration::from_millis(2000));
+        assert_eq!(scan_sleep_duration(5500, 2000), Duration::from_millis(2500));
+    }
 
     #[test]
     fn grid_sleep_aligns_to_wall_clock_boundaries() {

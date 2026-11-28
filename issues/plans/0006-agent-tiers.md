@@ -31,7 +31,9 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 - [x] `agent --connect` / `--auto` bridge.
 - [x] systemd units + sysusers in `packaging/systemd/`, documented in README.
 - [x] Tier badge in UI: `UP (TierN)` and "agent too old/new" on fallback.
-- [ ] Scans over the agent: `Subscribe.scans` and `Msg::Processes`/`Msg::Cgroups` exist in the protocol, but `Welcome.caps` announces `processes=false, cgroups=false` and the client keeps the separate Tier 0 scan sessions. Needs the agent-side process/cgroup collectors and sharing one agent connection between the sample and scan managers.
+- [ ] Scans over the agent:
+  - [x] Slice 1, agent side: the agent collects processes and cgroups itself, follows `Subscribe.scans` (also on re-subscribe) and announces `Welcome.caps.processes/cgroups`.
+  - [ ] Slice 2, client side: share one agent connection between the sample and scan managers; keep the Tier 0 scan sessions for nodes without the capability.
 
 ## Testing
 Protocol round-trip and version-skew tests. Agent tests against the local `/proc`. A systemd unit test in a throwaway VM/container (manual checklist): non-member denied, member allowed, `systemd-analyze security clustertop-agent.service` score recorded.
@@ -50,6 +52,15 @@ Deviations from the design above, all recorded here because the ADRs do not cove
 - `SessionConfig::new` keeps Tier 0 (existing tests and fakes); the CLI/TUI pass the configured tier (`Auto` by default).
 - `systemd-analyze security --offline=yes packaging/systemd/clustertop-agent.service`: exposure 1.5 OK. `systemd-analyze verify` only complains that `/usr/bin/clustertop` is not installed on the build host.
 - `systemd-socket-activate -l <path> clustertop agent --serve` was used locally to confirm the `LISTEN_FDS` path (Welcome with `privileged=true`).
+
+## Implementation notes (2026-11-28, scans slice 1)
+- No protocol version bump: `Scans`, `Msg::Processes`/`Msg::Cgroups` are already part of version 1. An older agent announces no capability and ignores the flags; an older client never sets them.
+- Processes are built through `ct_collect::ProcTickBuilder` (same field rules as the text parser, but no framing a command line could imitate); cgroups are rendered into the Tier 0 tick format for `parse_cgroup_tick`. `CLK_TCK`/page size come from `/proc/self/auxv`.
+- `Welcome.caps.cgroups` requires cgroup v2 (`/sys/fs/cgroup/cgroup.controllers`).
+- A re-subscribe with an unchanged interval no longer resets the sample baseline. A newly enabled scan answers at once with zero rates; processes follow after 1 s, then both follow the sample grid.
+- Clients share a raw snapshot for at most `min(interval / 4, 250 ms)` and keep their own delta baseline; scans run one at a time. Lists exceeding the 4 MiB frame limit are cut to the busiest entries.
+- Runtime container names (`docker ps` / `podman ps`) are not resolved by the agent; that stays client-side.
+- Checked locally with 32 clients, both scans at 500 ms, in a user unit with the service's syscall filter and `MemoryMax=64M`: all samples delivered, no `SIGSYS`, peak about 12 MiB (about 480 processes, 80 cgroups). Not checked with the real system unit and its capabilities.
 
 ## Manual remote checklist (not done)
 - Real ssh node with `clustertop` installed: `UP (Tier1)`; node without it: `UP (Tier0)`; node with a fish login shell.

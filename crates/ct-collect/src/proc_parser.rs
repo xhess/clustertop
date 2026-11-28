@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use ct_proto::{CgroupId, ProcessSample, PROC_PROBE_SCRIPT_VERSION};
 
 use crate::cgroup_classify::canonical_cgroup_id;
-use crate::parser::ParseError;
+use crate::parser::{parse_uptime_str, ParseError};
 
 const DEFAULT_CLK_TCK: u64 = 100;
 const DEFAULT_PAGE_SIZE: u64 = 4096;
@@ -165,14 +165,11 @@ pub fn parse_proc_tick(input: &str) -> Result<RawProcTick, ParseError> {
 
     let mut processes = Vec::with_capacity(raw_procs.len());
     for (uid, stat_line) in raw_procs {
-        if let Some(entry) = parse_stat_line(
-            uid,
-            stat_line,
-            page_size,
-            &uid_map,
-            &mut cmdline_map,
-            &mut cgroup_map,
-        ) {
+        if let Some(mut entry) = parse_stat_line(uid, stat_line, page_size, &uid_map) {
+            if let Some(cmd) = cmdline_map.remove(&entry.pid) {
+                apply_cmdline(&mut entry, cmd);
+            }
+            entry.cgroup = cgroup_map.remove(&entry.pid);
             processes.push(entry);
         }
     }
@@ -201,12 +198,16 @@ fn parse_cgroup_line(rest: &str, cgroup_map: &mut HashMap<u32, CgroupId>) {
     let mut parts = rest.splitn(2, '\t');
     if let (Some(pid_s), Some(cg_path)) = (parts.next(), parts.next()) {
         if let Ok(pid) = pid_s.trim().parse::<u32>() {
-            let trimmed = cg_path.trim();
-            if !trimmed.is_empty() {
-                cgroup_map.insert(pid, canonical_cgroup_id(trimmed));
+            if let Some(id) = process_cgroup_id(cg_path) {
+                cgroup_map.insert(pid, id);
             }
         }
     }
+}
+
+fn process_cgroup_id(path: &str) -> Option<CgroupId> {
+    let trimmed = path.trim();
+    (!trimmed.is_empty()).then(|| canonical_cgroup_id(trimmed))
 }
 
 fn parse_t_marker(
@@ -252,15 +253,34 @@ fn parse_cmdline_line(
     {
         *cur_cmd_pid = parse_cmdline_header_pid(path.trim());
     } else if let Some(pid) = *cur_cmd_pid {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            let entry = cmdline_map.entry(pid).or_default();
-            if !entry.is_empty() {
-                entry.push(' ');
-            }
-            entry.push_str(trimmed);
+        if !line.trim().is_empty() {
+            append_cmdline(cmdline_map.entry(pid).or_default(), line);
         }
     }
+}
+
+/// Appends one line of a command line: trimmed, blank lines skipped, joined by spaces.
+fn append_cmdline(command: &mut String, line: &str) {
+    let trimmed = line.trim();
+    if !trimmed.is_empty() {
+        if !command.is_empty() {
+            command.push(' ');
+        }
+        command.push_str(trimmed);
+    }
+}
+
+/// Replaces the `[comm]` fallback with `cmd` unless `cmd` is blank.
+fn apply_cmdline(entry: &mut RawProcEntry, cmd: String) {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    entry.command = if trimmed.len() == cmd.len() {
+        cmd
+    } else {
+        trimmed.to_owned()
+    };
 }
 
 fn parse_cmdline_header_pid(path: &str) -> Option<u32> {
@@ -275,8 +295,6 @@ fn parse_stat_line(
     stat_line: &str,
     page_size: u64,
     uid_map: &HashMap<u32, String>,
-    cmdline_map: &mut HashMap<u32, String>,
-    cgroup_map: &mut HashMap<u32, CgroupId>,
 ) -> Option<RawProcEntry> {
     let open_paren = stat_line.find('(')?;
     let close_paren = stat_line.rfind(')')?;
@@ -300,16 +318,6 @@ fn parse_stat_line(
         .get(&uid)
         .cloned()
         .unwrap_or_else(|| uid.to_string());
-    let command = match cmdline_map.remove(&pid) {
-        Some(cmd) if !cmd.trim().is_empty() => {
-            if cmd.trim().len() == cmd.len() {
-                cmd
-            } else {
-                cmd.trim().to_owned()
-            }
-        }
-        _ => format!("[{comm}]"),
-    };
 
     Some(RawProcEntry {
         pid,
@@ -320,9 +328,78 @@ fn parse_stat_line(
         cpu_ticks: utime.saturating_add(stime),
         start_ticks,
         mem_bytes: rss_pages.saturating_mul(page_size),
-        command,
-        cgroup: cgroup_map.remove(&pid),
+        command: format!("[{comm}]"),
+        cgroup: None,
     })
+}
+
+/// Builds a [`RawProcTick`] from already separated per-process `/proc` contents.
+///
+/// For collectors that read `/proc` themselves (the agent). It applies the same field
+/// rules as [`parse_proc_tick`] without a text framing step, so no file content can be
+/// mistaken for a section marker.
+#[derive(Debug)]
+pub struct ProcTickBuilder {
+    tick: RawProcTick,
+    uid_map: HashMap<u32, String>,
+}
+
+impl ProcTickBuilder {
+    /// Starts a tick from the contents of `/proc/uptime`; `None` if it is not a valid
+    /// uptime. Zero `clk_tck` or `page_size` select the defaults.
+    #[must_use]
+    pub fn new(uptime: &str, clk_tck: u64, page_size: u64) -> Option<Self> {
+        let or_default = |v, default| if v > 0 { v } else { default };
+        Some(Self {
+            tick: RawProcTick {
+                uptime_secs: parse_uptime_str(uptime)?,
+                clk_tck: or_default(clk_tck, DEFAULT_CLK_TCK),
+                page_size: or_default(page_size, DEFAULT_PAGE_SIZE),
+                processes: Vec::new(),
+            },
+            uid_map: HashMap::new(),
+        })
+    }
+
+    /// Adds the contents of `/etc/passwd`; call before [`ProcTickBuilder::process`].
+    pub fn passwd(&mut self, passwd: &str) {
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            let (Some(name), Some(_), Some(uid)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let name = name.trim();
+            if let Ok(uid) = uid.parse::<u32>() {
+                if !name.is_empty() {
+                    self.uid_map.entry(uid).or_insert_with(|| name.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Adds one process: real `uid`, the first line of `stat`, the `cmdline` text with
+    /// NULs already replaced by spaces, and the cgroup v2 path (the `0::` line without
+    /// its prefix). Malformed `stat` lines are skipped.
+    pub fn process(&mut self, uid: u32, stat_line: &str, cmdline: &str, cgroup: Option<&str>) {
+        let Some(mut entry) = parse_stat_line(uid, stat_line, self.tick.page_size, &self.uid_map)
+        else {
+            return;
+        };
+        let mut command = String::new();
+        for line in cmdline.lines() {
+            append_cmdline(&mut command, line);
+        }
+        apply_cmdline(&mut entry, command);
+        entry.cgroup = cgroup.and_then(process_cgroup_id);
+        self.tick.processes.push(entry);
+    }
+
+    /// Returns the finished tick.
+    #[must_use]
+    pub fn finish(self) -> RawProcTick {
+        self.tick
+    }
 }
 
 /// Computes per-process CPU percentages and metadata from two consecutive [`RawProcTick`]s.
@@ -381,4 +458,52 @@ pub fn diff_processes(prev: &RawProcTick, cur: &RawProcTick) -> Vec<ProcessSampl
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_matches_the_text_parser() {
+        let stat_a = "7 (work (a) er) S 1 7 7 0 -1 0 0 0 0 0 11 22 0 0 20 0 1 0 333 4096 5 0";
+        let stat_b = "8 (kthread) I 2 0 0 0 -1 0 0 0 0 0 0 1 0 0 20 0 1 0 9 0 0 0";
+        let text = format!(
+            "@T 50.5 250 8192\nU 0 root\nU 1000 user-a\nU 1000 shadowed\nP 1000\t{stat_a}\n\
+             G 7\t/system.slice/app.service\nP 4242\t{stat_b}\n@C\n\
+             ==> /proc/7/cmdline <==\n/usr/bin/app --x \n second \n\n==> /proc/8/cmdline <==\n\n@E\n"
+        );
+        let parsed = parse_proc_tick(&text).expect("text tick");
+
+        let mut b = ProcTickBuilder::new("50.5 99.0\n", 250, 8192).expect("uptime");
+        b.passwd(
+            "root:x:0:0::/root:/bin/sh\n# comment\nuser-a:x:1000:1000::/:/bin/sh\n\
+             shadowed:x:1000:1000::/:/bin/sh\n",
+        );
+        b.process(
+            1000,
+            stat_a,
+            "/usr/bin/app --x \n second ",
+            Some("/system.slice/app.service"),
+        );
+        b.process(4242, stat_b, "", None);
+        b.process(0, "garbage", "ignored", None);
+        let built = b.finish();
+
+        assert_eq!(built, parsed);
+        assert_eq!(built.processes[0].command, "/usr/bin/app --x second");
+        assert_eq!(built.processes[1].command, "[kthread]");
+        assert_eq!(built.processes[1].user, "4242");
+    }
+
+    #[test]
+    fn builder_cmdline_cannot_inject_markers() {
+        let stat = "7 (a) S 1 7 7 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 3 4096 5 0";
+        let mut b = ProcTickBuilder::new("1.0", 0, 0).expect("uptime");
+        b.process(0, stat, "x\n@E\n==> /proc/1/cmdline <==\ny", None);
+        let tick = b.finish();
+        assert_eq!((tick.clk_tck, tick.page_size), (100, 4096));
+        assert_eq!(tick.processes[0].command, "x @E ==> /proc/1/cmdline <== y");
+        assert!(ProcTickBuilder::new("nonsense", 100, 4096).is_none());
+    }
 }

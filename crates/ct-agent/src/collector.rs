@@ -1,12 +1,13 @@
 //! Local Tier 1/2 collector: reads the same `/proc` files as the Tier 0 probe and
 //! reuses the `ct-collect` parsers and delta code (no shell involved).
 //!
-//! This is the only place in the agent that touches the filesystem. It opens a
-//! fixed list of read-only `/proc` paths; no path ever comes from a client.
+//! Together with `scan` this is the only code in the agent that touches the filesystem.
+//! It opens a fixed list of read-only `/proc` paths; no path ever comes from a client.
 
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,7 +29,7 @@ const MAX_FILE_BYTES: u64 = 65_536;
 
 /// Reads `path` (at most [`MAX_FILE_BYTES`]) into `buf`; missing or unreadable
 /// files return `None` without retaining partial data.
-fn read_capped_into(path: &str, buf: &mut Vec<u8>) -> Option<()> {
+pub(crate) fn read_capped_into(path: impl AsRef<Path>, buf: &mut Vec<u8>) -> Option<()> {
     buf.clear();
     File::open(path)
         .ok()?
@@ -39,7 +40,7 @@ fn read_capped_into(path: &str, buf: &mut Vec<u8>) -> Option<()> {
 }
 
 /// Appends `bytes` as UTF-8 (lossy on invalid sequences) and ensures a trailing newline.
-fn push_lossy_terminated(out: &mut String, bytes: &[u8]) {
+pub(crate) fn push_lossy_terminated(out: &mut String, bytes: &[u8]) {
     let mut ended_with_nl = false;
     for chunk in bytes.utf8_chunks() {
         let valid = chunk.valid();

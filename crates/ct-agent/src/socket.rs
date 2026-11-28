@@ -5,8 +5,9 @@
 //! [`bind_socket`] with well-defined permissions. Access control is the socket mode and
 //! group (ADR 0007); the daemon itself performs no authentication.
 //!
-//! Every client gets one thread, its own subscription and its own delta baseline, so
-//! `MemoryMax`/`TasksMax` in the unit are bounded by [`MAX_CLIENTS`].
+//! Every client gets one thread, its own subscription and its own delta baselines, so
+//! `MemoryMax`/`TasksMax` in the unit are bounded by [`MAX_CLIENTS`]; process and cgroup
+//! scans share recent snapshots and run one at a time to bound load and peak memory.
 
 use std::fs;
 use std::io::{self, Read, Write};

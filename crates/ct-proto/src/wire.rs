@@ -520,6 +520,50 @@ mod tests {
     }
 
     #[test]
+    fn scan_snapshots_round_trip() {
+        let processes = Msg::Processes(vec![crate::ProcessSample {
+            pid: 7,
+            ppid: 1,
+            uid: 1000,
+            user: "user-a".to_owned(),
+            cpu_pct: 150.0,
+            mem_bytes: 4096,
+            state: 'R',
+            command: "app --flag".to_owned(),
+            cgroup: Some(crate::CgroupId::new("/system.slice/app.service")),
+        }]);
+        let cgroup = |net| crate::CgroupSample {
+            id: crate::CgroupId::new("/lxc.payload.app-01"),
+            kind: crate::CgroupKind::IncusLxc,
+            name: "app-01".to_owned(),
+            runtime_id: None,
+            parent: Some(crate::CgroupId::new("/a")),
+            cpu_pct: 1.5,
+            mem_bytes: 3,
+            mem_anon_bytes: 2,
+            mem_file_bytes: 1,
+            io_read_bytes_per_sec: 4.0,
+            io_write_bytes_per_sec: 5.0,
+            pids: 6,
+            net,
+        };
+        let cgroups = Msg::Cgroups(vec![
+            cgroup(crate::CgroupNet::Host),
+            cgroup(crate::CgroupNet::Unreadable),
+            cgroup(crate::CgroupNet::Isolated {
+                rx_bytes_per_sec: 1.0,
+                tx_bytes_per_sec: 2.0,
+                ifaces: vec![],
+            }),
+        ]);
+        let mut dec = FrameDecoder::new();
+        for m in [processes, cgroups] {
+            dec.push(&encode_frame(&m).expect("encode"));
+            assert_eq!(dec.next_msg().expect("decode"), Some(m));
+        }
+    }
+
+    #[test]
     fn decoder_handles_byte_by_byte_delivery() {
         let bytes = encode_frame(&Msg::Sample(sample())).expect("encode");
         let mut dec = FrameDecoder::new();

@@ -1,0 +1,774 @@
+//! On-demand process and cgroup scans for Tier 1/2, the equivalent of the Tier 0
+//! `proc_probe.sh` and `cgroup_probe.sh` without a shell.
+//!
+//! Parsing, classification and deltas are the `ct-collect` code used by the client for
+//! Tier 0, so the results mean the same on every tier. Only fixed paths below `/proc`,
+//! `/sys/fs/cgroup` and `/etc/passwd` are opened for reading; nothing is written.
+//!
+//! Load: the daemon serves up to 32 clients under `MemoryMax=64M`, and their ticks are
+//! aligned to the same grid. So clients share one recent raw snapshot ([`ScanSource`]),
+//! only one scan, delta or encoding runs at a time, and each client keeps its own delta
+//! baseline with just the data the next delta needs.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ct_collect::{
+    diff_cgroups, diff_processes, parse_cgroup_tick, ProcTickBuilder, RawCgroupTick, RawProcEntry,
+    RawProcTick,
+};
+use ct_proto::{encode_frame, CgroupSample, Msg, ProcessSample, WireError};
+
+use crate::collector::{push_lossy_terminated, read_capped_into};
+
+/// Oldest snapshot another client may reuse, however long its interval is.
+const MAX_SHARED_AGE: Duration = Duration::from_millis(250);
+
+/// The node this process runs on, shared by all clients.
+static LOCAL: LazyLock<Arc<ScanSource>> =
+    LazyLock::new(|| Arc::new(ScanSource::new(Roots::default())));
+
+/// Command line bytes read per process (`head -c 256` in the Tier 0 probe).
+const MAX_CMDLINE_BYTES: u64 = 256;
+
+/// Cgroup directory levels below the mount point that are scanned (as in Tier 0).
+const CGROUP_DEPTH: usize = 5;
+
+/// Upper bound for one cgroup tick text; further cgroups are left out.
+const MAX_CGROUP_TICK_BYTES: usize = 4 * 1024 * 1024;
+
+const CGROUP_FILES: [&str; 6] = [
+    "cpu.stat",
+    "memory.current",
+    "memory.stat",
+    "io.stat",
+    "pids.current",
+    "cgroup.procs",
+];
+
+const AT_PAGESZ: usize = 6;
+const AT_CLKTCK: usize = 17;
+
+/// Where the scans read from; anything but the default is for tests.
+#[derive(Debug, Clone)]
+pub(crate) struct Roots {
+    proc: PathBuf,
+    cgroup: PathBuf,
+    passwd: PathBuf,
+}
+
+impl Default for Roots {
+    fn default() -> Self {
+        Self {
+            proc: PathBuf::from("/proc"),
+            cgroup: PathBuf::from("/sys/fs/cgroup"),
+            passwd: PathBuf::from("/etc/passwd"),
+        }
+    }
+}
+
+impl Roots {
+    /// Whether process scans can work: `/proc` of this process is readable.
+    pub(crate) fn has_processes(&self) -> bool {
+        File::open(self.proc.join("uptime")).is_ok()
+            && File::open(self.proc.join("self/stat")).is_ok()
+    }
+
+    /// Whether cgroup scans can work: a unified (v2) hierarchy is mounted.
+    pub(crate) fn has_cgroups(&self) -> bool {
+        File::open(self.cgroup.join("cgroup.controllers")).is_ok()
+    }
+}
+
+/// The latest raw snapshot of one kind and when it was taken.
+type Cached<T> = Option<(Instant, Arc<T>)>;
+
+#[derive(Debug, Default)]
+struct Cache {
+    processes: Cached<RawProcTick>,
+    cgroups: Cached<RawCgroupTick>,
+}
+
+/// Returns the cached snapshot if it is younger than `max_age`, else takes a new one.
+fn recent<T>(
+    slot: &mut Cached<T>,
+    max_age: Duration,
+    take: impl FnOnce() -> Option<T>,
+) -> Option<Arc<T>> {
+    if let Some((taken, snapshot)) = slot {
+        if taken.elapsed() < max_age {
+            return Some(Arc::clone(snapshot));
+        }
+    }
+    *slot = None;
+    let snapshot = Arc::new(take()?);
+    *slot = Some((Instant::now(), Arc::clone(&snapshot)));
+    Some(snapshot)
+}
+
+/// Where the snapshots of all scanners come from.
+#[derive(Debug)]
+pub(crate) struct ScanSource {
+    roots: Roots,
+    cache: Mutex<Cache>,
+}
+
+impl ScanSource {
+    fn new(roots: Roots) -> Self {
+        Self {
+            roots,
+            cache: Mutex::default(),
+        }
+    }
+
+    /// The source for this node.
+    pub(crate) fn local() -> Arc<Self> {
+        Arc::clone(&LOCAL)
+    }
+}
+
+/// How old a shared snapshot may be for a client sampling every `interval`; well below
+/// the minimum time between two of its scans, so it never sees one snapshot twice.
+fn shared_age(interval: Duration) -> Duration {
+    (interval / 4).min(MAX_SHARED_AGE)
+}
+
+/// A scan that produces one encoded wire frame per run.
+pub(crate) trait Scanner {
+    /// Whether the second run follows early (as `proc_probe.sh` does), so that the
+    /// first CPU percentages do not take a whole long interval.
+    const EARLY_SECOND_RUN: bool;
+
+    /// Scans, computes rates against the previous run (zero on the first one) and
+    /// encodes the message; `None` if the node could not be read.
+    fn frame(&mut self, interval: Duration) -> Option<Vec<u8>>;
+}
+
+/// `CLK_TCK` and page size from the ELF auxiliary vector; zero if absent.
+fn parse_auxv(bytes: &[u8]) -> (u64, u64) {
+    const WORD: usize = std::mem::size_of::<usize>();
+    let word = |b: &[u8]| b.try_into().map_or(0, usize::from_ne_bytes);
+    let (mut clk_tck, mut page_size) = (0, 0);
+    for pair in bytes.chunks_exact(2 * WORD) {
+        let value = word(&pair[WORD..]) as u64;
+        match word(&pair[..WORD]) {
+            AT_CLKTCK => clk_tck = value,
+            AT_PAGESZ => page_size = value,
+            _ => {}
+        }
+    }
+    (clk_tck, page_size)
+}
+
+/// Process directory names in the order of the shell glob `/proc/[0-9]*`.
+fn pid_names(proc: &Path) -> Vec<String> {
+    let Ok(dir) = fs::read_dir(proc) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = dir
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn real_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn read_proc_tick(roots: &Roots) -> Option<RawProcTick> {
+    let mut buf = Vec::with_capacity(8 * 1024);
+    read_capped_into(roots.proc.join("self/auxv"), &mut buf);
+    let (clk_tck, page_size) = parse_auxv(&buf);
+    read_capped_into(roots.proc.join("uptime"), &mut buf)?;
+    let mut tick = ProcTickBuilder::new(&String::from_utf8_lossy(&buf), clk_tck, page_size)?;
+    if read_capped_into(&roots.passwd, &mut buf).is_some() {
+        tick.passwd(&String::from_utf8_lossy(&buf));
+    }
+
+    let mut path = roots.proc.clone();
+    let (mut stat, mut status, mut cgroup, mut cmdline) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for pid in pid_names(&roots.proc) {
+        path.push(&pid);
+        // A process may exit at any point; whatever is gone is simply left out.
+        let alive = read_capped_into(path.join("stat"), &mut stat).is_some()
+            && read_capped_into(path.join("status"), &mut status).is_some();
+        if alive {
+            if let Some(uid) = real_uid(&String::from_utf8_lossy(&status)) {
+                read_capped_into(path.join("cgroup"), &mut cgroup);
+                cmdline.clear();
+                if let Ok(file) = File::open(path.join("cmdline")) {
+                    // A failed read keeps what was read, like `head`.
+                    let _ = file.take(MAX_CMDLINE_BYTES).read_to_end(&mut cmdline);
+                }
+                for b in &mut cmdline {
+                    if *b == 0 {
+                        *b = b' ';
+                    }
+                }
+                let stat_text = String::from_utf8_lossy(&stat);
+                let cgroup_text = String::from_utf8_lossy(&cgroup);
+                tick.process(
+                    uid,
+                    stat_text.lines().next().unwrap_or_default(),
+                    &String::from_utf8_lossy(&cmdline),
+                    cgroup_text.lines().find_map(|l| l.strip_prefix("0::")),
+                );
+            }
+        }
+        path.pop();
+    }
+    Some(tick.finish())
+}
+
+/// Cgroup directories up to [`CGROUP_DEPTH`], shallow levels first, each level sorted
+/// (the order of the Tier 0 globs). Hidden entries and symlinks are skipped.
+fn cgroup_dirs(root: &Path) -> Vec<Vec<OsString>> {
+    let mut found = Vec::new();
+    let mut level: Vec<Vec<OsString>> = vec![Vec::new()];
+    for _ in 0..CGROUP_DEPTH {
+        let mut next = Vec::new();
+        for parent in &level {
+            let path = parent.iter().fold(root.to_path_buf(), |p, s| p.join(s));
+            let Ok(dir) = fs::read_dir(path) else {
+                continue;
+            };
+            for entry in dir.flatten() {
+                let name = entry.file_name();
+                if entry.file_type().is_ok_and(|t| t.is_dir())
+                    && !name.as_encoded_bytes().starts_with(b".")
+                {
+                    let mut child = parent.clone();
+                    child.push(name);
+                    next.push(child);
+                }
+            }
+        }
+        next.sort_by_cached_key(|segs| {
+            OsString::from_vec(
+                segs.iter()
+                    .map(|s| s.as_encoded_bytes())
+                    .collect::<Vec<_>>()
+                    .join(&b'/'),
+            )
+        });
+        found.extend_from_slice(&next);
+        level = next;
+    }
+    found
+}
+
+/// Appends a `==> label <==` section if `path` can be read.
+fn push_section(out: &mut String, label: &str, path: &Path, buf: &mut Vec<u8>) {
+    if read_capped_into(path, buf).is_some() {
+        let _ = writeln!(out, "==> {label} <==");
+        push_lossy_terminated(out, buf);
+    }
+}
+
+fn netns(roots: &Roots, pid: u32) -> Option<String> {
+    let link = fs::read_link(roots.proc.join(format!("{pid}/ns/net"))).ok()?;
+    Some(link.to_string_lossy().into_owned())
+}
+
+/// Renders the node's cgroup state in the Tier 0 tick format.
+fn render_cgroup_tick(roots: &Roots) -> String {
+    let mut buf = Vec::with_capacity(8 * 1024);
+    let mut head = String::from("@T ");
+    if read_capped_into(roots.proc.join("uptime"), &mut buf).is_some() {
+        head.push_str(String::from_utf8_lossy(&buf).trim());
+    }
+    head.push('\n');
+
+    let host_ns = netns(roots, 1);
+    if let Some(ns) = &host_ns {
+        let _ = writeln!(head, "N 1 {ns}");
+    }
+
+    let mut files = String::new();
+    push_section(
+        &mut files,
+        "/proc/net/dev",
+        &roots.proc.join("net/dev"),
+        &mut buf,
+    );
+
+    let mut seen_pids = HashSet::new();
+    for segs in cgroup_dirs(&roots.cgroup) {
+        if head.len() + files.len() >= MAX_CGROUP_TICK_BYTES {
+            break;
+        }
+        let dir = segs.iter().fold(roots.cgroup.clone(), |p, s| p.join(s));
+        if !dir.join("cpu.stat").is_file() {
+            continue;
+        }
+        let first_pid = read_capped_into(dir.join("cgroup.procs"), &mut buf).and_then(|()| {
+            let end = buf.iter().position(|&b| b == b'\n')?;
+            std::str::from_utf8(&buf[..end]).ok()?.parse::<u32>().ok()
+        });
+        if let Some(pid) = first_pid.filter(|&pid| seen_pids.insert(pid)) {
+            if host_ns.is_some() {
+                if let Some(ns) = netns(roots, pid) {
+                    let _ = writeln!(head, "N {pid} {ns}");
+                }
+            }
+            push_section(
+                &mut files,
+                &format!("/proc/{pid}/net/dev"),
+                &roots.proc.join(format!("{pid}/net/dev")),
+                &mut buf,
+            );
+        }
+        let rel: Vec<_> = segs.iter().map(|s| s.to_string_lossy()).collect();
+        let rel = rel.join("/");
+        for file in CGROUP_FILES {
+            push_section(
+                &mut files,
+                &format!("/sys/fs/cgroup/{rel}/{file}"),
+                &dir.join(file),
+                &mut buf,
+            );
+        }
+    }
+
+    head.push_str("@F\n");
+    head.push_str(&files);
+    head.push_str("\n@E\n");
+    head
+}
+
+/// Encodes `items`; if they exceed the frame limit, keeps the busiest half until they
+/// fit, so an extreme node degrades the list instead of ending the session.
+fn encode_capped<T>(
+    mut items: Vec<T>,
+    wrap: fn(Vec<T>) -> Msg,
+    unwrap: fn(Msg) -> Vec<T>,
+    busiest_first: fn(&T, &T) -> Ordering,
+) -> Option<Vec<u8>> {
+    let mut sorted = false;
+    loop {
+        let len = items.len();
+        let msg = wrap(items);
+        match encode_frame(&msg) {
+            Ok(frame) => return Some(frame),
+            Err(WireError::FrameTooLarge(_)) if len > 0 => {
+                items = unwrap(msg);
+                if !sorted {
+                    items.sort_by(busiest_first);
+                    sorted = true;
+                }
+                items.truncate(len / 2);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn busier(a: (f64, u64), b: (f64, u64)) -> Ordering {
+    b.0.total_cmp(&a.0).then(b.1.cmp(&a.1))
+}
+
+fn process_frame(samples: Vec<ProcessSample>) -> Option<Vec<u8>> {
+    encode_capped(
+        samples,
+        Msg::Processes,
+        |m| match m {
+            Msg::Processes(v) => v,
+            _ => Vec::new(),
+        },
+        |a, b| busier((a.cpu_pct, a.mem_bytes), (b.cpu_pct, b.mem_bytes)),
+    )
+}
+
+fn cgroup_frame(samples: Vec<CgroupSample>) -> Option<Vec<u8>> {
+    encode_capped(
+        samples,
+        Msg::Cgroups,
+        |m| match m {
+            Msg::Cgroups(v) => v,
+            _ => Vec::new(),
+        },
+        |a, b| busier((a.cpu_pct, a.mem_bytes), (b.cpu_pct, b.mem_bytes)),
+    )
+}
+
+/// The part of a process snapshot the next delta needs: no strings.
+fn counters(tick: &RawProcTick) -> RawProcTick {
+    RawProcTick {
+        uptime_secs: tick.uptime_secs,
+        clk_tck: tick.clk_tck,
+        page_size: tick.page_size,
+        processes: tick
+            .processes
+            .iter()
+            .map(|p| RawProcEntry {
+                pid: p.pid,
+                ppid: p.ppid,
+                uid: p.uid,
+                user: String::new(),
+                state: p.state,
+                cpu_ticks: p.cpu_ticks,
+                start_ticks: p.start_ticks,
+                mem_bytes: p.mem_bytes,
+                command: String::new(),
+                cgroup: None,
+            })
+            .collect(),
+    }
+}
+
+/// One client's process scan.
+#[derive(Debug)]
+pub(crate) struct ProcessScanner {
+    source: Arc<ScanSource>,
+    prev: Option<RawProcTick>,
+}
+
+impl ProcessScanner {
+    pub(crate) fn new(source: Arc<ScanSource>) -> Self {
+        Self { source, prev: None }
+    }
+
+    /// Next samples from a snapshot at most `max_age` old.
+    fn samples(&mut self, cache: &mut Cache, max_age: Duration) -> Option<Vec<ProcessSample>> {
+        let roots = &self.source.roots;
+        let cur = recent(&mut cache.processes, max_age, || read_proc_tick(roots))?;
+        let samples = diff_processes(self.prev.as_ref().unwrap_or(&cur), &cur);
+        self.prev = Some(counters(&cur));
+        Some(samples)
+    }
+}
+
+impl Scanner for ProcessScanner {
+    const EARLY_SECOND_RUN: bool = true;
+
+    fn frame(&mut self, interval: Duration) -> Option<Vec<u8>> {
+        let source = Arc::clone(&self.source);
+        let mut cache = source.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        process_frame(self.samples(&mut cache, shared_age(interval))?)
+    }
+}
+
+/// One client's cgroup scan.
+#[derive(Debug)]
+pub(crate) struct CgroupScanner {
+    source: Arc<ScanSource>,
+    prev: Option<Arc<RawCgroupTick>>,
+}
+
+impl CgroupScanner {
+    pub(crate) fn new(source: Arc<ScanSource>) -> Self {
+        Self { source, prev: None }
+    }
+
+    /// Next samples from a snapshot at most `max_age` old.
+    fn samples(&mut self, cache: &mut Cache, max_age: Duration) -> Option<Vec<CgroupSample>> {
+        let roots = &self.source.roots;
+        let cur = recent(&mut cache.cgroups, max_age, || {
+            parse_cgroup_tick(&render_cgroup_tick(roots)).ok()
+        })?;
+        let samples = diff_cgroups(self.prev.as_deref().unwrap_or(&cur), &cur);
+        self.prev = Some(cur);
+        Some(samples)
+    }
+}
+
+impl Scanner for CgroupScanner {
+    const EARLY_SECOND_RUN: bool = false;
+
+    fn frame(&mut self, interval: Duration) -> Option<Vec<u8>> {
+        let source = Arc::clone(&self.source);
+        let mut cache = source.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cgroup_frame(self.samples(&mut cache, shared_age(interval))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use ct_proto::{CgroupKind, CgroupNet, FrameDecoder};
+
+    use super::*;
+
+    /// A throwaway fake `/proc` + cgroup tree.
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ct-scan-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("tree");
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, content: &[u8]) {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+            fs::write(path, content).expect("write");
+        }
+
+        fn netns(&self, pid: u32, ns: &str) {
+            let dir = self.0.join(format!("proc/{pid}/ns"));
+            fs::create_dir_all(&dir).expect("ns dir");
+            let _ = fs::remove_file(dir.join("net"));
+            symlink(ns, dir.join("net")).expect("symlink");
+        }
+
+        fn roots(&self) -> Roots {
+            Roots {
+                proc: self.0.join("proc"),
+                cgroup: self.0.join("cgroup"),
+                passwd: self.0.join("passwd"),
+            }
+        }
+
+        fn process(&self, pid: u32, utime: u64, cmdline: &[u8]) {
+            let stat =
+                format!("{pid} (app) S 1 1 1 0 -1 0 0 0 0 0 {utime} 0 0 0 20 0 1 0 77 4096 3 0\n");
+            self.write(&format!("proc/{pid}/stat"), stat.as_bytes());
+            self.write(
+                &format!("proc/{pid}/status"),
+                b"Name:\tapp\nUid:\t1000\t0\t0\t0\n",
+            );
+            self.write(&format!("proc/{pid}/cmdline"), cmdline);
+            self.write(
+                &format!("proc/{pid}/cgroup"),
+                b"1:cpu:/old\n0::/system.slice/app.service\n",
+            );
+        }
+
+        fn net_dev(&self, rel: &str, iface: &str, rx: u64) {
+            let text = format!(
+                "Inter-| Receive | Transmit\n face |bytes\n{iface}: {rx} 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0\n"
+            );
+            self.write(rel, text.as_bytes());
+        }
+
+        fn cgroup(&self, rel: &str, pid: Option<u32>, usage_usec: u64) {
+            let dir = format!("cgroup/{rel}");
+            self.write(
+                &format!("{dir}/cpu.stat"),
+                format!("usage_usec {usage_usec}\n").as_bytes(),
+            );
+            self.write(&format!("{dir}/memory.current"), b"2048\n");
+            self.write(&format!("{dir}/memory.stat"), b"anon 1024\nfile 512\n");
+            self.write(&format!("{dir}/pids.current"), b"1\n");
+            let procs = pid.map_or_else(String::new, |p| format!("{p}\n"));
+            self.write(&format!("{dir}/cgroup.procs"), procs.as_bytes());
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A scan that never reuses a cached snapshot.
+    fn processes(scan: &mut ProcessScanner) -> Option<Vec<ProcessSample>> {
+        let source = Arc::clone(&scan.source);
+        let mut cache = source.cache.lock().expect("cache");
+        scan.samples(&mut cache, Duration::ZERO)
+    }
+
+    fn cgroups(scan: &mut CgroupScanner) -> Option<Vec<CgroupSample>> {
+        let source = Arc::clone(&scan.source);
+        let mut cache = source.cache.lock().expect("cache");
+        scan.samples(&mut cache, Duration::ZERO)
+    }
+
+    fn auxv(pairs: &[(usize, usize)]) -> Vec<u8> {
+        pairs
+            .iter()
+            .flat_map(|(k, v)| [k.to_ne_bytes(), v.to_ne_bytes()].concat())
+            .collect()
+    }
+
+    #[test]
+    fn auxv_yields_clock_and_page_size() {
+        let bytes = auxv(&[(3, 9), (AT_PAGESZ, 16384), (AT_CLKTCK, 250), (0, 0)]);
+        assert_eq!(parse_auxv(&bytes), (250, 16384));
+        assert_eq!(parse_auxv(b"short"), (0, 0));
+    }
+
+    #[test]
+    fn process_scan_of_a_fixture_tree() {
+        let t = Tree::new("proc");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.write(
+            "proc/self/auxv",
+            &auxv(&[(AT_PAGESZ, 4096), (AT_CLKTCK, 100)]),
+        );
+        t.write("passwd", b"user-a:x:1000:1000::/:/bin/sh\n");
+        t.process(10, 100, b"/usr/bin/app\0--flag\0");
+        t.process(9, 0, &[b'x'; 400]);
+        // Exited between readdir and read: no stat file.
+        fs::create_dir_all(t.0.join("proc/11")).expect("empty pid dir");
+
+        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(t.roots())));
+        let first = processes(&mut scan).expect("first");
+        assert_eq!(
+            first.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [10, 9],
+            "glob order"
+        );
+        let p = &first[0];
+        assert_eq!(p.user, "user-a");
+        assert_eq!(p.command, "/usr/bin/app --flag");
+        assert_eq!(p.mem_bytes, 3 * 4096);
+        assert_eq!(
+            p.cgroup.as_ref().map(ct_proto::CgroupId::as_str),
+            Some("/system.slice/app.service")
+        );
+        assert_eq!(first[1].command.len(), 256);
+        assert!(first.iter().all(|p| p.cpu_pct == 0.0));
+
+        t.write("proc/uptime", b"102.00 0.00\n");
+        t.process(10, 200, b"/usr/bin/app\0--flag\0");
+        let second = processes(&mut scan).expect("second");
+        // 100 ticks at 100 Hz over 2 s.
+        assert!((second[0].cpu_pct - 50.0).abs() < 1e-9, "{:?}", second[0]);
+        assert_eq!(second[0].command, "/usr/bin/app --flag");
+        assert_eq!(second[0].user, "user-a");
+    }
+
+    #[test]
+    fn cgroup_scan_classifies_and_separates_network_namespaces() {
+        let t = Tree::new("cgroup");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.write("cgroup/cgroup.controllers", b"cpu memory\n");
+        t.netns(1, "net:[1]");
+        t.net_dev("proc/net/dev", "eth0", 10);
+        t.cgroup("system.slice/app.service", Some(20), 1_000_000);
+        t.netns(20, "net:[1]");
+        t.net_dev("proc/20/net/dev", "eth0", 10);
+        t.cgroup("lxc.payload.app-01", Some(30), 0);
+        t.netns(30, "net:[2]");
+        t.net_dev("proc/30/net/dev", "eth0", 1000);
+        t.cgroup("system.slice/idle.service", None, 0);
+
+        let roots = t.roots();
+        assert!(roots.has_cgroups());
+        let mut scan = CgroupScanner::new(Arc::new(ScanSource::new(roots)));
+        let first = cgroups(&mut scan).expect("first");
+        let ids: Vec<&str> = first.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "/lxc.payload.app-01",
+                "/system.slice/app.service",
+                "/system.slice/idle.service"
+            ]
+        );
+        assert_eq!(first[0].kind, CgroupKind::IncusLxc);
+        assert_eq!(first[0].name, "app-01");
+        assert_eq!(first[0].mem_anon_bytes, 1024);
+        assert_eq!(first[1].net, CgroupNet::Host);
+        assert_eq!(first[2].net, CgroupNet::Unreadable);
+
+        t.write("proc/uptime", b"102.00 0.00\n");
+        t.cgroup("system.slice/app.service", Some(20), 2_000_000);
+        t.net_dev("proc/30/net/dev", "eth0", 5000);
+        let second = cgroups(&mut scan).expect("second");
+        assert!((second[1].cpu_pct - 50.0).abs() < 1e-9);
+        let CgroupNet::Isolated {
+            rx_bytes_per_sec, ..
+        } = second[0].net
+        else {
+            panic!("expected isolated net, got {:?}", second[0].net);
+        };
+        assert!((rx_bytes_per_sec - 2000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn clients_share_a_recent_snapshot_but_not_their_baseline() {
+        let t = Tree::new("shared");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.process(10, 100, b"app");
+        let source = Arc::new(ScanSource::new(t.roots()));
+        let minute = Duration::from_secs(60);
+        let mut a = ProcessScanner::new(Arc::clone(&source));
+        let mut b = ProcessScanner::new(Arc::clone(&source));
+        a.samples(&mut source.cache.lock().expect("cache"), minute)
+            .expect("a");
+        t.process(11, 0, b"later");
+        let seen = b
+            .samples(&mut source.cache.lock().expect("cache"), minute)
+            .expect("b");
+        assert_eq!(seen.len(), 1, "cached snapshot reused");
+        assert_eq!(seen[0].command, "app", "strings come from the snapshot");
+
+        t.write("proc/uptime", b"102.00 0.00\n");
+        t.process(10, 300, b"app");
+        let fresh = processes(&mut a).expect("fresh");
+        assert_eq!(fresh.len(), 2, "expired snapshot is retaken");
+        assert!((fresh[0].cpu_pct - 100.0).abs() < 1e-9, "{:?}", fresh[0]);
+
+        assert_eq!(shared_age(Duration::from_millis(100)).as_millis(), 25);
+        assert_eq!(shared_age(Duration::from_secs(5)), MAX_SHARED_AGE);
+    }
+
+    #[test]
+    fn missing_hierarchy_or_proc_is_reported() {
+        let t = Tree::new("none");
+        let roots = t.roots();
+        assert!(!roots.has_processes());
+        assert!(!roots.has_cgroups());
+        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(roots)));
+        assert!(scan.frame(Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn local_proc_yields_this_process() {
+        let me = std::process::id();
+        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(Roots::default())));
+        let procs = processes(&mut scan).expect("scan");
+        let p = procs.iter().find(|p| p.pid == me).expect("own pid");
+        assert!(p.mem_bytes > 0);
+        assert_ne!(p.command, "");
+        let tick = read_proc_tick(&Roots::default()).expect("tick");
+        assert!(tick.clk_tck > 0 && tick.page_size >= 4096);
+    }
+
+    #[test]
+    fn oversized_lists_are_cut_to_the_busiest_entries() {
+        let samples: Vec<ProcessSample> = (0..40_000_u32)
+            .map(|pid| ProcessSample {
+                pid,
+                ppid: 1,
+                uid: 0,
+                user: "root".to_owned(),
+                cpu_pct: f64::from(pid),
+                mem_bytes: 1,
+                state: 'S',
+                command: "x".repeat(200),
+                cgroup: None,
+            })
+            .collect();
+        let frame = process_frame(samples).expect("frame");
+        let mut dec = FrameDecoder::new();
+        dec.push(&frame);
+        let Ok(Some(Msg::Processes(kept))) = dec.next_msg() else {
+            panic!("expected Processes");
+        };
+        assert!(!kept.is_empty() && kept.len() < 40_000);
+        assert_eq!(kept[0].pid, 39_999);
+    }
+}
