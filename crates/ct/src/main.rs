@@ -12,7 +12,9 @@ use clustertop::config::{
     load_config_target, resolve_config_target, Config, ConfigError, EffectiveNode, NodeConfig,
     NodeTier, MAX_INTERVAL_SECS,
 };
-use clustertop::headless::{all_succeeded, collect_once_with_intervals, OnceTarget};
+use clustertop::headless::{
+    all_succeeded, collect_once_with_intervals, to_terminal_json, OnceTarget,
+};
 use clustertop::scan_route::ScanHub;
 use clustertop::session::{
     run_cgroup_scan_manager_routed, run_proc_scan_manager_routed, ManagedNodeSpec, ScanTarget,
@@ -320,7 +322,7 @@ async fn async_main(cli: Cli) -> ExitCode {
     let ok = all_succeeded(&results);
 
     if cli.json {
-        match serde_json::to_string_pretty(&results) {
+        match to_terminal_json(&results) {
             Ok(json) => println!("{json}"),
             Err(err) => {
                 eprintln!("error: failed to serialize JSON output: {err}");

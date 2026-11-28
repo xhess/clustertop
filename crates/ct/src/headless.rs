@@ -1,8 +1,9 @@
 //! Headless `--once` collection runner for `clustertop`.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
-use ct_proto::{DownReason, NodeId, NodeSample, NodeState};
+use ct_proto::{is_terminal_unsafe, DownReason, NodeId, NodeSample, NodeState};
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -164,6 +165,29 @@ where
     results
 }
 
+/// Pretty JSON for `--once --json` that is safe to print on a terminal.
+///
+/// `serde_json` escapes only C0 controls. DEL, C1 and bidi characters are written as
+/// `\uXXXX` too, so decoded values are unchanged.
+///
+/// # Errors
+///
+/// Returns the `serde_json` serialisation error.
+pub fn to_terminal_json(results: &[OnceNodeResult]) -> serde_json::Result<String> {
+    let json = serde_json::to_string_pretty(results)?;
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        // Raw characters below DEL are JSON layout: string contents are already escaped.
+        if c >= '\u{7f}' && is_terminal_unsafe(c) {
+            // All of them are in the BMP: one UTF-16 unit.
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 /// Returns `true` if `results` is non-empty and every node produced a sample
 /// and ended in [`NodeState::Up`].
 #[must_use]
@@ -172,4 +196,31 @@ pub fn all_succeeded(results: &[OnceNodeResult]) -> bool {
         && results
             .iter()
             .all(|r| r.sample.is_some() && matches!(r.state, NodeState::Up { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_and_text_output_carry_no_terminal_unsafe_characters() {
+        let evil = "a\u{1b}b\u{7f}c\u{9b}d\u{202e}e\u{2066}f\nü";
+        let results = vec![OnceNodeResult {
+            node: NodeId::new("node-a"),
+            state: NodeState::Down {
+                reason: DownReason::ProbeError(evil.to_owned()),
+                retry_at_ms: 0,
+            },
+            sample: None,
+        }];
+
+        let json = to_terminal_json(&results).expect("json");
+        assert!(!json.chars().any(|c| c != '\n' && is_terminal_unsafe(c)));
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        assert_eq!(value[0]["state"]["Down"]["reason"]["ProbeError"], evil);
+
+        // The text output prints states with `Debug`.
+        let text = format!("{:?}", results[0].state);
+        assert!(!text.chars().any(is_terminal_unsafe), "{text}");
+    }
 }

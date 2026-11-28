@@ -9,6 +9,24 @@ pub use wire::*;
 
 use serde::{Deserialize, Serialize};
 
+/// Whether `c` must not reach a terminal unescaped: control characters (C0, DEL, C1),
+/// line/paragraph separators and bidirectional formatting characters.
+///
+/// Remote strings may contain any of these. They are neutralised where they leave the
+/// program (TUI buffer, JSON output), not in the data model, so identifiers stay intact.
+#[must_use]
+pub fn is_terminal_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// Version of the Tier 0 POSIX `sh` probe script output format.
 pub const PROBE_SCRIPT_VERSION: u32 = 1;
 

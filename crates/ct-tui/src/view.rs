@@ -6,9 +6,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use ct_proto::{
-    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, CpuModes, DiskSample, MemSample,
-    NodeId, NodeSample, NodeState, ProcessSample,
+    is_terminal_unsafe, CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, CpuModes,
+    DiskSample, MemSample, NodeId, NodeSample, NodeState, ProcessSample,
 };
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -51,6 +52,32 @@ fn visible_nodes(state: &TuiState) -> Vec<(usize, &NodeId, &NodeView)> {
 ///
 /// Degrades gracefully on tiny terminals (down to `20x5` or smaller) without panicking.
 pub fn render(frame: &mut Frame, state: &TuiState) {
+    render_screen(frame, state);
+    // Last step on purpose: every string drawn above, from any source, passes through here.
+    sanitize_buffer(frame.buffer_mut());
+}
+
+/// Keeps [`is_terminal_unsafe`] characters away from the terminal. Controls take a column
+/// and become U+FFFD; the zero-width bidi characters are dropped.
+fn sanitize_buffer(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        let symbol = cell.symbol();
+        if !symbol.chars().any(is_terminal_unsafe) {
+            continue;
+        }
+        if symbol.chars().any(char::is_control) {
+            cell.set_char('\u{fffd}');
+        } else {
+            let mut kept: String = symbol.chars().filter(|&c| !is_terminal_unsafe(c)).collect();
+            if kept.is_empty() {
+                kept.push(' ');
+            }
+            cell.set_symbol(&kept);
+        }
+    }
+}
+
+fn render_screen(frame: &mut Frame, state: &TuiState) {
     let area = frame.area();
     let theme = &state.theme;
     let truecolor = state.truecolor;
