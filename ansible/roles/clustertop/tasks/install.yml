@@ -11,9 +11,30 @@
       register: clustertop_tmp
       changed_when: false
 
+    # Verify the copy on the node: these are the bytes that get unpacked.
+    - name: Copy the tarball to the node
+      ansible.builtin.copy:
+        src: "{{ clustertop_tarball }}"
+        dest: "{{ clustertop_tmp.path }}/clustertop.tar.gz"
+        mode: "0600"
+      changed_when: false
+
+    - name: Compute the checksum of the tarball
+      ansible.builtin.stat:
+        path: "{{ clustertop_tmp.path }}/clustertop.tar.gz"
+        checksum_algorithm: sha256
+      register: clustertop_copy
+
+    - name: Verify the tarball against SHA256SUMS
+      ansible.builtin.assert:
+        that:
+          - clustertop_copy.stat.checksum == clustertop_checksum
+        fail_msg: The tarball does not match its checksum in SHA256SUMS.
+
     - name: Unpack the tarball
       ansible.builtin.unarchive:
-        src: "{{ clustertop_tarball }}"
+        src: "{{ clustertop_tmp.path }}/clustertop.tar.gz"
+        remote_src: true
         dest: "{{ clustertop_tmp.path }}"
         extra_opts: [--strip-components=1]
       changed_when: false
