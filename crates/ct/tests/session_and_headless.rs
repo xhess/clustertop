@@ -228,7 +228,9 @@ async fn proc_scan_manager_spawns_only_while_visible() {
         .expect("timed out waiting for process event")
         .expect("channel closed unexpectedly");
     match ev {
-        NodeEvent::Processes { node, processes } => {
+        NodeEvent::Processes {
+            node, processes, ..
+        } => {
             assert_eq!(node, NodeId::new("node-a"));
             assert!(!processes.is_empty(), "expected at least one local process");
         }

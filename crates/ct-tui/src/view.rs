@@ -1767,11 +1767,25 @@ fn shorten_command_basename(cmd: &str) -> Cow<'_, str> {
     }
 }
 
-fn process_panel_title(state: &TuiState, total_rows: usize) -> String {
+/// A list count for a panel title, saying when the scan had to leave entries out.
+fn list_count(shown: usize, omitted: usize) -> String {
+    if omitted == 0 {
+        shown.to_string()
+    } else {
+        format!("{shown}, {omitted} omitted")
+    }
+}
+
+fn process_panel_title(
+    state: &TuiState,
+    visible: &[(usize, &NodeId, &NodeView)],
+    total_rows: usize,
+) -> String {
     let dir_arrow = if state.proc_sort_desc { "↓" } else { "↑" };
+    let omitted = visible.iter().map(|(_, _, v)| v.processes_omitted).sum();
     let mut title = format!(
         "Processes ({}) [{}{}]",
-        total_rows,
+        list_count(total_rows, omitted),
         state.proc_sort.label(),
         dir_arrow
     );
@@ -1852,7 +1866,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         usize::from(inner_h.saturating_sub(1))
     };
     let (rows, total_rows) = build_process_rows(&visible, state, max_rows);
-    let title = process_panel_title(state, total_rows);
+    let title = process_panel_title(state, &visible, total_rows);
 
     let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
@@ -1937,7 +1951,7 @@ fn render_side_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) 
         usize::from(inner_h.saturating_sub(1))
     };
     let (rows, total_rows) = build_process_rows(&visible, state, max_rows);
-    let title = process_panel_title(state, total_rows);
+    let title = process_panel_title(state, &visible, total_rows);
 
     let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
@@ -2867,10 +2881,16 @@ pub(crate) fn selected_cgroup_target(state: &TuiState) -> Option<(NodeId, Cgroup
     Some((row.node.clone(), row.cg.id.clone()))
 }
 
-fn containers_panel_title(state: &TuiState, count: usize) -> String {
+fn containers_panel_title(
+    state: &TuiState,
+    visible: &[(usize, &NodeId, &NodeView)],
+    count: usize,
+) -> String {
     let dir_arrow = if state.cgroup_sort_desc { "↓" } else { "↑" };
+    let omitted = visible.iter().map(|(_, _, v)| v.cgroups_omitted).sum();
     let mut title = format!(
-        "Containers ({count}) [grp:{}] [{}{dir_arrow}]",
+        "Containers ({}) [grp:{}] [{}{dir_arrow}]",
+        list_count(count, omitted),
         state.cgroup_group.label(),
         state.cgroup_sort.label(),
     );
@@ -2963,7 +2983,7 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
     let (items, selectable) = build_cgroup_display_items(state);
-    let title = containers_panel_title(state, selectable.len());
+    let title = containers_panel_title(state, &visible_nodes(state), selectable.len());
 
     let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
@@ -3062,9 +3082,10 @@ fn render_side_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState)
     );
 
     let dir_arrow = if state.cgroup_sort_desc { "↓" } else { "↑" };
+    let omitted = visible.iter().map(|(_, _, v)| v.cgroups_omitted).sum();
     let mut title = format!(
         "Containers ({}) [{}{dir_arrow}]",
-        rows.len(),
+        list_count(rows.len(), omitted),
         state.cgroup_sort.label(),
     );
     if state.cgroup_kind_filter != CgroupKindFilter::All {

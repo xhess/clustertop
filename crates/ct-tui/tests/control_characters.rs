@@ -83,6 +83,7 @@ fn scans(st: &mut TuiState) {
             command: evil("cm"),
             cgroup: Some(CgroupId::new(evil("/cg"))),
         }],
+        omitted: 0,
     });
     st.apply_event(NodeEvent::Cgroups {
         node: up,
@@ -105,6 +106,7 @@ fn scans(st: &mut TuiState) {
                 ifaces: sample().net,
             },
         }],
+        omitted: 0,
     });
 }
 

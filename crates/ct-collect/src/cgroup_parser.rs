@@ -252,7 +252,7 @@ fn insert_netns(
 ///
 /// Unquoted paths (busybox `head`, the agent) are absolute, so a leading quote is unambiguous.
 /// A malformed quoted word is returned unchanged.
-fn unquote_header_path(path: &str) -> Cow<'_, str> {
+pub(crate) fn unquote_header_path(path: &str) -> Cow<'_, str> {
     if !path.starts_with(['\'', '"']) {
         return Cow::Borrowed(path);
     }

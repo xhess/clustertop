@@ -5,6 +5,7 @@ mod cgroup_parser;
 mod delta;
 mod parser;
 mod proc_parser;
+mod tick_buffer;
 
 pub use cgroup_classify::{canonical_cgroup_id, classify_cgroup, CgroupClassification};
 pub use cgroup_parser::{
@@ -16,6 +17,7 @@ pub use parser::{parse_header, parse_tick, ParseError};
 pub use proc_parser::{
     diff_processes, parse_proc_header, parse_proc_tick, ProcTickBuilder, RawProcEntry, RawProcTick,
 };
+pub use tick_buffer::{CgroupTickBuffer, ProcTickBuffer};
 
 /// Embedded Tier 0 POSIX `sh` probe script (v1).
 ///

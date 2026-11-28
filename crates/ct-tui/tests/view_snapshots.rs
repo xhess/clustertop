@@ -249,11 +249,13 @@ fn state(node_count: usize, theme: Theme) -> TuiState {
         st.apply_event(NodeEvent::Processes {
             node: id.clone(),
             processes: node_processes(i),
+            omitted: 0,
         });
         for tick in 0..3 {
             st.apply_event(NodeEvent::Cgroups {
                 node: id.clone(),
                 cgroups: node_cgroups(tick),
+                omitted: 0,
             });
         }
     }

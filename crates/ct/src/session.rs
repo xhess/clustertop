@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ct_collect::{
     delta, diff_cgroups, diff_processes, parse_cgroup_header, parse_cgroup_tick, parse_header,
-    parse_proc_header, parse_proc_tick, parse_tick, RawCgroupTick, RawProcTick,
-    CGROUP_PROBE_SCRIPT, PROBE_SCRIPT, PROC_PROBE_SCRIPT,
+    parse_proc_header, parse_proc_tick, parse_tick, CgroupTickBuffer, ProcTickBuffer,
+    RawCgroupTick, RawProcTick, CGROUP_PROBE_SCRIPT, PROBE_SCRIPT, PROC_PROBE_SCRIPT,
 };
 pub use ct_proto::NodeEvent;
 use ct_proto::{
@@ -26,9 +26,6 @@ use crate::transport::{agent_prelude, ProbeExit, SpawnedAgent, SpawnedProbe, Tra
 
 /// Maximum size of a single accumulated probe tick buffer (512 KiB, above 6 x 64 KiB `head` output).
 const MAX_TICK_BYTES: usize = 512 * 1024;
-
-/// Maximum size of a single accumulated on-demand process/cgroup tick buffer (2 MiB).
-const MAX_PROC_TICK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Minimum silence before an agent with subscribed scans is dropped: it scans and
 /// samples in one thread, so a slow scan delays everything behind it. After the scans
@@ -436,6 +433,7 @@ async fn forward_agent_cgroups<T: Transport>(
         let event = NodeEvent::Cgroups {
             node: session.node.clone(),
             cgroups,
+            omitted: 0,
         };
         if session.tx.send(event).await.is_err() {
             break;
@@ -490,6 +488,7 @@ async fn send_processes(
     tx.send(NodeEvent::Processes {
         node: node.clone(),
         processes,
+        omitted: 0,
     })
     .await
     .is_ok()
@@ -1320,7 +1319,7 @@ async fn run_connected_proc_probe(
     let stale_sleep = tokio::time::sleep(stale_window);
     tokio::pin!(stale_sleep);
     let mut prev_tick: Option<RawProcTick> = None;
-    let mut buf = String::new();
+    let mut buf = ProcTickBuffer::default();
     let mut in_tick = false;
     let mut saw_activity = false;
 
@@ -1349,9 +1348,7 @@ async fn run_connected_proc_probe(
         if line.starts_with("@T ") {
             saw_activity = false;
             stale_sleep.as_mut().reset(Instant::now() + stale_window);
-            buf.clear();
-            buf.push_str(line);
-            buf.push('\n');
+            buf.start(line);
             in_tick = true;
             continue;
         }
@@ -1361,38 +1358,33 @@ async fn run_connected_proc_probe(
             continue;
         }
 
-        if buf.len().saturating_add(line.len()).saturating_add(1) > MAX_PROC_TICK_BYTES {
-            let _ = probe.kill_and_finish().await;
-            return true;
+        if line != "@E" {
+            buf.push(line);
+            continue;
         }
-
-        buf.push_str(line);
-        buf.push('\n');
-
-        if line == "@E" {
-            in_tick = false;
-            if let Ok(cur) = parse_proc_tick(&buf) {
-                let processes = match &prev_tick {
-                    Some(prev) => diff_processes(prev, &cur),
-                    None => diff_processes(&cur, &cur),
-                };
-                prev_tick = Some(cur);
-                *attempt = 0;
-                if tx
-                    .send(NodeEvent::Processes {
-                        node: node.clone(),
-                        processes,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
+        in_tick = false;
+        let (text, omitted) = buf.finish();
+        if let Ok(cur) = parse_proc_tick(&text) {
+            let processes = match &prev_tick {
+                Some(prev) => diff_processes(prev, &cur),
+                None => diff_processes(&cur, &cur),
+            };
+            prev_tick = Some(cur);
+            *attempt = 0;
+            if tx
+                .send(NodeEvent::Processes {
+                    node: node.clone(),
+                    processes,
+                    omitted,
+                })
+                .await
+                .is_err()
+            {
+                return false;
             }
-            buf.clear();
-            saw_activity = false;
-            stale_sleep.as_mut().reset(Instant::now() + stale_window);
         }
+        saw_activity = false;
+        stale_sleep.as_mut().reset(Instant::now() + stale_window);
     }
 }
 
@@ -1467,7 +1459,7 @@ async fn run_connected_cgroup_probe<T: Transport>(
     let stale_sleep = tokio::time::sleep(stale_window);
     tokio::pin!(stale_sleep);
     let mut prev_tick: Option<RawCgroupTick> = None;
-    let mut buf = String::new();
+    let mut buf = CgroupTickBuffer::default();
     let mut in_tick = false;
     let mut saw_activity = false;
 
@@ -1496,9 +1488,7 @@ async fn run_connected_cgroup_probe<T: Transport>(
         if line.starts_with("@T ") {
             saw_activity = false;
             stale_sleep.as_mut().reset(Instant::now() + stale_window);
-            buf.clear();
-            buf.push_str(line);
-            buf.push('\n');
+            buf.start(line);
             in_tick = true;
             continue;
         }
@@ -1508,41 +1498,36 @@ async fn run_connected_cgroup_probe<T: Transport>(
             continue;
         }
 
-        if buf.len().saturating_add(line.len()).saturating_add(1) > MAX_PROC_TICK_BYTES {
-            let _ = probe.kill_and_finish().await;
-            return true;
+        if line != "@E" {
+            buf.push(line);
+            continue;
         }
-
-        buf.push_str(line);
-        buf.push('\n');
-
-        if line == "@E" {
-            in_tick = false;
-            if let Ok(cur) = parse_cgroup_tick(&buf) {
-                let mut cgroups = match &prev_tick {
-                    Some(prev) => diff_cgroups(prev, &cur),
-                    None => diff_cgroups(&cur, &cur),
-                };
-                prev_tick = Some(cur);
-                name_cache
-                    .maybe_refresh_and_enrich(node, transport, &mut cgroups)
-                    .await;
-                *attempt = 0;
-                if tx
-                    .send(NodeEvent::Cgroups {
-                        node: node.clone(),
-                        cgroups,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
+        in_tick = false;
+        let (text, omitted) = buf.finish();
+        if let Ok(cur) = parse_cgroup_tick(&text) {
+            let mut cgroups = match &prev_tick {
+                Some(prev) => diff_cgroups(prev, &cur),
+                None => diff_cgroups(&cur, &cur),
+            };
+            prev_tick = Some(cur);
+            name_cache
+                .maybe_refresh_and_enrich(node, transport, &mut cgroups)
+                .await;
+            *attempt = 0;
+            if tx
+                .send(NodeEvent::Cgroups {
+                    node: node.clone(),
+                    cgroups,
+                    omitted,
+                })
+                .await
+                .is_err()
+            {
+                return false;
             }
-            buf.clear();
-            saw_activity = false;
-            stale_sleep.as_mut().reset(Instant::now() + stale_window);
         }
+        saw_activity = false;
+        stale_sleep.as_mut().reset(Instant::now() + stale_window);
     }
 }
 

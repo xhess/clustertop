@@ -946,6 +946,7 @@ fn sample_processes_state() -> TuiState {
                 cgroup: None,
             },
         ],
+        omitted: 0,
     });
     state.apply_event(NodeEvent::Processes {
         node: NodeId::new("node-b"),
@@ -960,6 +961,7 @@ fn sample_processes_state() -> TuiState {
             command: "postgres: writer".to_owned(),
             cgroup: None,
         }],
+        omitted: 0,
     });
     state
 }
@@ -981,6 +983,7 @@ fn tree_mode_shows_processes_in_ppid_cycle() {
     state.apply_event(NodeEvent::Processes {
         node: NodeId::new("node-b"),
         processes: vec![mk(500, 501, "cycle-alpha"), mk(501, 500, "cycle-beta")],
+        omitted: 0,
     });
     state.show_processes = true;
     state.toggle_proc_tree();
@@ -1221,6 +1224,7 @@ fn sample_cgroups_state() -> TuiState {
                     ct_proto::CgroupNet::Host,
                 ),
             ],
+            omitted: 0,
         });
         state.apply_event(NodeEvent::Cgroups {
             node: NodeId::new("node-b"),
@@ -1253,8 +1257,7 @@ fn sample_cgroups_state() -> TuiState {
                         ifaces: Vec::new(),
                     },
                 ),
-            ],
-        });
+            ], omitted: 0, });
     }
 
     state
@@ -1423,6 +1426,7 @@ fn container_enter_drills_down_to_filtered_processes_and_esc_clears() {
                 cgroup: Some(ct_proto::CgroupId::new("/system.slice/ssh.service")),
             },
         ],
+        omitted: 0,
     });
 
     // Top row by CPU desc is web-01 (45.0%). Press Enter to drill down.
@@ -1556,6 +1560,7 @@ fn containers_tab_page_up_and_page_down_navigation() {
     state.apply_event(NodeEvent::Cgroups {
         node: NodeId::new("node-a"),
         cgroups,
+        omitted: 0,
     });
     // Switch to Containers tab (index 2 for 1 node).
     state.handle_key(KeyEvent::from(KeyCode::Char('3')));
@@ -1601,6 +1606,7 @@ fn containers_selection_follows_container_across_resort() {
     state.apply_event(NodeEvent::Cgroups {
         node: NodeId::new("node-a"),
         cgroups,
+        omitted: 0,
     });
     state.handle_key(KeyEvent::from(KeyCode::Char('3')));
     state.handle_key(KeyEvent::from(KeyCode::Down));
@@ -2077,6 +2083,7 @@ fn tree_hides_kernel_threads_by_default_and_x_toggles_them() {
             mk(31, 2, "[rcu_gp]", 0),
             mk(77, 1, "user-daemon", 1 << 20),
         ],
+        omitted: 0,
     });
     state.handle_key(KeyEvent::from(KeyCode::Char('p')));
     state.handle_key(KeyEvent::from(KeyCode::Char('T')));
@@ -2122,6 +2129,7 @@ fn process_node_column_fits_longest_node_name() {
             command: "svc".to_owned(),
             cgroup: None,
         }],
+        omitted: 0,
     });
     state.show_processes = true;
     let screen = render_to_string(&state, 120, 40);
@@ -2185,6 +2193,7 @@ fn containers_children_render_directly_under_their_parent_with_branch_glyphs() {
                 0.0,
             ),
         ],
+        omitted: 0,
     });
     state.select_tab(state.containers_tab_index());
     let screen = render_to_string(&state, 140, 20);
@@ -2219,6 +2228,7 @@ fn non_container_rows_without_net_data_show_dash_not_na() {
             3,
             CgroupNet::Unreadable,
         )],
+        omitted: 0,
     });
     state.select_tab(state.containers_tab_index());
     let screen = render_to_string(&state, 140, 12);
@@ -2383,6 +2393,7 @@ fn processes_seven_digit_pid_aligns_header_and_rows() {
                 cgroup: None,
             },
         ],
+        omitted: 0,
     });
     state.handle_key(KeyEvent::from(KeyCode::Char('p')));
     let screen = render_to_string(&state, 120, 30);
@@ -2438,6 +2449,7 @@ fn process_per_node_limit_n_key_limits_each_node_fairly() {
             mk(103, 10.0, "a-low3"),
             mk(104, 5.0, "a-low4"),
         ],
+        omitted: 0,
     });
     state.apply_event(NodeEvent::Processes {
         node: NodeId::new("node-b"),
@@ -2446,6 +2458,7 @@ fn process_per_node_limit_n_key_limits_each_node_fairly() {
             mk(202, 20.0, "b-top2"),
             mk(203, 2.0, "b-low3"),
         ],
+        omitted: 0,
     });
     state.handle_key(KeyEvent::from(KeyCode::Char('p')));
     assert_eq!(state.proc_per_node_limit, None);
@@ -2518,6 +2531,7 @@ fn process_basename_b_key_strips_exe_path_and_keeps_args_and_kthreads() {
             mk(30, 2, 1.0, 0, "[kworker/0:1-events]"),
             mk(40, 1, 0.5, 8 * 1024 * 1024, "python3 /srv/app/worker.py"),
         ],
+        omitted: 0,
     });
     state.handle_key(KeyEvent::from(KeyCode::Char('p')));
     assert!(!state.proc_basename);
@@ -2673,6 +2687,7 @@ fn overview_side_pane_processes_layout_controls_and_tiny_sizes() {
                 cgroup: None,
             },
         ],
+        omitted: 0,
     });
     state.apply_event(NodeEvent::Processes {
         node: NodeId::new("node-b"),
@@ -2687,6 +2702,7 @@ fn overview_side_pane_processes_layout_controls_and_tiny_sizes() {
             command: "postgres: writer".to_owned(),
             cgroup: None,
         }],
+        omitted: 0,
     });
 
     let buf_procs = render_to_buffer(&state, 120, 36);
@@ -2732,6 +2748,7 @@ fn overview_side_pane_containers_layout_kind_filter_and_tiny_sizes() {
     state.apply_event(NodeEvent::Cgroups {
         node: NodeId::new("node-a"),
         cgroups: side_pane_sample_cgroups(),
+        omitted: 0,
     });
 
     let buf_cg = render_to_buffer(&state, 120, 36);
@@ -2802,6 +2819,7 @@ fn overview_side_pane_toggles_watch_channels_and_clears_caches() {
             10,
             ct_proto::CgroupNet::Host,
         )],
+        omitted: 0,
     });
 
     // `p` while Containers side pane is active enables proc watch, stops cgroup watch, and blocks `v`.
@@ -2830,4 +2848,23 @@ fn overview_side_pane_toggles_watch_channels_and_clears_caches() {
     assert!(!*proc_rx.borrow());
     assert!(!*cg_rx.borrow());
     assert_eq!(state.nodes[&NodeId::new("node-a")].cgroups, []);
+}
+
+#[test]
+fn panel_titles_say_how_many_entries_a_scan_omitted() {
+    let mut state = sample_processes_state();
+    state.handle_key(KeyEvent::from(KeyCode::Char('p')));
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-b"),
+        processes: Vec::new(),
+        omitted: 45,
+    });
+    assert!(render_to_string(&state, 120, 40).contains("45 omitted) ["));
+
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-b"),
+        processes: Vec::new(),
+        omitted: 0,
+    });
+    assert!(!render_to_string(&state, 120, 40).contains("omitted"));
 }

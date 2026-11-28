@@ -363,6 +363,10 @@ pub struct NodeView {
     pub processes: Vec<ProcessSample>,
     /// Latest on-demand cgroup/container snapshot for this node (empty when Containers tab is hidden).
     pub cgroups: Vec<CgroupSample>,
+    /// Processes the latest scan left out of `processes`.
+    pub processes_omitted: usize,
+    /// Cgroups the latest scan left out of `cgroups`.
+    pub cgroups_omitted: usize,
     /// Reason an agent tier fell back to Tier 0 (e.g. protocol version mismatch).
     pub tier_fallback: Option<FallbackReason>,
 }
@@ -377,6 +381,8 @@ impl NodeView {
             history: VecDeque::with_capacity(cap),
             processes: Vec::new(),
             cgroups: Vec::new(),
+            processes_omitted: 0,
+            cgroups_omitted: 0,
             tier_fallback: None,
         }
     }
@@ -783,6 +789,7 @@ impl TuiState {
             self.proc_filter_active = false;
             for view in self.nodes.values_mut() {
                 view.processes.clear();
+                view.processes_omitted = 0;
             }
         }
         if let Some(tx) = &self.proc_visible_tx {
@@ -803,6 +810,7 @@ impl TuiState {
             self.cgroup_filter_active = false;
             for view in self.nodes.values_mut() {
                 view.cgroups.clear();
+                view.cgroups_omitted = 0;
             }
             self.cgroup_history.clear();
         }
@@ -1147,11 +1155,16 @@ impl TuiState {
                     EventImpact::default()
                 }
             }
-            NodeEvent::Processes { node, processes } => {
+            NodeEvent::Processes {
+                node,
+                processes,
+                omitted,
+            } => {
                 let visible = self.is_processes_visible(&node);
                 if let Some(view) = self.nodes.get_mut(&node) {
                     let initial_fill = view.processes.is_empty() && !processes.is_empty();
                     view.processes = processes;
+                    view.processes_omitted = omitted;
                     EventImpact {
                         dirty: visible,
                         urgent: visible && initial_fill,
@@ -1160,7 +1173,16 @@ impl TuiState {
                     EventImpact::default()
                 }
             }
-            NodeEvent::Cgroups { node, cgroups } => self.apply_cgroups_event(&node, cgroups),
+            NodeEvent::Cgroups {
+                node,
+                cgroups,
+                omitted,
+            } => {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    view.cgroups_omitted = omitted;
+                }
+                self.apply_cgroups_event(&node, cgroups)
+            }
             NodeEvent::TierFallback { node, reason } => {
                 let is_sample_vis = self.is_sample_visible(&node);
                 let active_tab = self.active_tab;
@@ -2263,6 +2285,7 @@ mod tests {
         assert!(!state.apply_event_dirty(NodeEvent::Processes {
             node: node_a.clone(),
             processes: Vec::new(),
+            omitted: 0,
         }));
         assert!(!state.apply_event_dirty(NodeEvent::Cgroups {
             node: node_a.clone(),
@@ -2281,6 +2304,7 @@ mod tests {
                 net: CgroupNet::Host,
                 pids: 1,
             }],
+            omitted: 0,
         }));
         assert!(!state.cgroup_history.is_empty());
 
@@ -2310,6 +2334,7 @@ mod tests {
         assert!(state.apply_event_dirty(NodeEvent::Cgroups {
             node: node_a.clone(),
             cgroups: Vec::new(),
+            omitted: 0,
         }));
 
         // Back to Overview with side pane: dirty tracks active side pane and node tab.
@@ -2318,20 +2343,24 @@ mod tests {
         assert!(state.apply_event_dirty(NodeEvent::Processes {
             node: node_a.clone(),
             processes: Vec::new(),
+            omitted: 0,
         }));
         assert!(!state.apply_event_dirty(NodeEvent::Cgroups {
             node: node_a.clone(),
             cgroups: Vec::new(),
+            omitted: 0,
         }));
 
         state.select_tab(1); // node-a tab: node-b processes are not dirty
         assert!(state.apply_event_dirty(NodeEvent::Processes {
             node: node_a.clone(),
             processes: Vec::new(),
+            omitted: 0,
         }));
         assert!(!state.apply_event_dirty(NodeEvent::Processes {
             node: NodeId::new("node-b"),
             processes: Vec::new(),
+            omitted: 0,
         }));
 
         state.select_tab(0);
@@ -2339,6 +2368,7 @@ mod tests {
         assert!(state.apply_event_dirty(NodeEvent::Cgroups {
             node: node_a,
             cgroups: Vec::new(),
+            omitted: 0,
         }));
     }
 

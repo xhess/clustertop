@@ -617,6 +617,9 @@ pub enum NodeEvent {
         node: NodeId,
         /// Active processes on the node.
         processes: Vec<ProcessSample>,
+        /// Processes left out because the list was too big (Tier 0 only).
+        #[serde(default)]
+        omitted: usize,
     },
     /// A new cgroup/container snapshot was computed from the on-demand cgroup scan.
     Cgroups {
@@ -624,6 +627,9 @@ pub enum NodeEvent {
         node: NodeId,
         /// Classified cgroups on the node.
         cgroups: Vec<CgroupSample>,
+        /// Cgroup directories left out because the list was too big (Tier 0 only).
+        #[serde(default)]
+        omitted: usize,
     },
     /// Agent tier fallback occurred (e.g. protocol version mismatch); cleared on recovery.
     TierFallback {
@@ -746,6 +752,7 @@ mod tests {
                 command: "/usr/bin/python3 -m http.server".to_owned(),
                 cgroup: None,
             }],
+            omitted: 0,
         };
         let json = serde_json::to_string(&ev).expect("serialize NodeEvent::Processes");
         let back: NodeEvent =
@@ -839,6 +846,7 @@ mod tests {
                     net: CgroupNet::Host,
                 },
             ],
+            omitted: 0,
         };
         let json = serde_json::to_string(&ev).expect("serialize NodeEvent::Cgroups");
         let back: NodeEvent = serde_json::from_str(&json).expect("deserialize NodeEvent::Cgroups");
