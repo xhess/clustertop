@@ -1,5 +1,6 @@
 //! Pure Tier 0 cgroup v2 probe parser and delta computation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use ct_proto::{CgroupId, CgroupNet, CgroupSample, NetIfaceRaw, CGROUP_PROBE_SCRIPT_VERSION};
@@ -176,7 +177,8 @@ pub fn parse_cgroup_tick(input: &str) -> Result<RawCgroupTick, ParseError> {
             .strip_prefix("==> ")
             .and_then(|s| s.strip_suffix(" <=="))
         {
-            target = resolve_file_target(path.trim(), &mut cgroups, &mut cgroup_idx);
+            let path = unquote_header_path(path.trim());
+            target = resolve_file_target(&path, &mut cgroups, &mut cgroup_idx);
             continue;
         }
 
@@ -237,6 +239,77 @@ fn parse_netns_line(
     } else {
         pid_netns.insert(pid, ns.to_owned());
     }
+}
+
+/// Undoes the shell quoting GNU `head` applies to unusual header paths.
+///
+/// Unquoted paths (busybox `head`, the agent) are absolute, so a leading quote is unambiguous.
+/// A malformed quoted word is returned unchanged.
+fn unquote_header_path(path: &str) -> Cow<'_, str> {
+    if !path.starts_with(['\'', '"']) {
+        return Cow::Borrowed(path);
+    }
+    unquote_shell_word(path.as_bytes()).map_or(Cow::Borrowed(path), |bytes| {
+        Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+    })
+}
+
+/// Decodes a word made of `'...'`, `"..."`, `$'...'` and `\x` parts; `None` if unterminated.
+fn unquote_shell_word(word: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(word.len());
+    let mut bytes = word.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\'' => loop {
+                match bytes.next()? {
+                    b'\'' => break,
+                    c => out.push(c),
+                }
+            },
+            b'"' => loop {
+                match bytes.next()? {
+                    b'"' => break,
+                    b'\\' => {
+                        let c = bytes.next()?;
+                        if !matches!(c, b'$' | b'`' | b'"' | b'\\') {
+                            out.push(b'\\');
+                        }
+                        out.push(c);
+                    }
+                    c => out.push(c),
+                }
+            },
+            b'$' if bytes.next_if_eq(&b'\'').is_some() => loop {
+                match bytes.next()? {
+                    b'\'' => break,
+                    b'\\' => out.push(match bytes.next()? {
+                        b'a' => 0x07,
+                        b'b' => 0x08,
+                        b'f' => 0x0c,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'v' => 0x0b,
+                        first @ b'0'..=b'7' => {
+                            let mut value = first - b'0';
+                            for _ in 0..2 {
+                                let Some(d) = bytes.next_if(|d| (b'0'..=b'7').contains(d)) else {
+                                    break;
+                                };
+                                value = value.wrapping_mul(8).wrapping_add(d - b'0');
+                            }
+                            value
+                        }
+                        c => c,
+                    }),
+                    c => out.push(c),
+                }
+            },
+            b'\\' => out.push(bytes.next()?),
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 fn resolve_file_target(
