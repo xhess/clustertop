@@ -31,7 +31,8 @@ const MAX_TICK_BYTES: usize = 512 * 1024;
 const MAX_PROC_TICK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Minimum silence before an agent with subscribed scans is dropped: it scans and
-/// samples in one thread, so a slow scan delays everything behind it.
+/// samples in one thread, so a slow scan delays everything behind it. After the scans
+/// are unsubscribed one may still be running, so this holds until the next sample.
 const SCAN_STALL_GRACE: Duration = Duration::from_secs(10);
 
 fn now_unix_ms() -> u64 {
@@ -522,6 +523,8 @@ async fn stream_agent(
     let mut is_stale = false;
     // The handshake subscribes without scans.
     let mut subscribed = Scans::default();
+    // The agent may be busy scanning.
+    let mut scan_grace = false;
 
     loop {
         let wanted = link
@@ -530,8 +533,9 @@ async fn stream_agent(
         if let Err(err) = resubscribe(&mut agent, config, &mut subscribed, wanted).await {
             return Some(DownReason::Other(err.to_string()));
         }
+        scan_grace |= subscribed != Scans::default();
         let mut dead_after = stale_window * 2;
-        if subscribed != Scans::default() {
+        if scan_grace {
             dead_after = dead_after.max(SCAN_STALL_GRACE);
         }
         let next = tokio::select! {
@@ -559,6 +563,8 @@ async fn stream_agent(
         };
         match msg {
             Msg::Sample(sample) => {
+                // Set again above while scans stay subscribed.
+                scan_grace = false;
                 *attempt = 0;
                 last_sample_at = Instant::now();
                 last_data_at = last_sample_at;

@@ -611,3 +611,38 @@ async fn a_slow_scan_makes_the_node_stale_but_does_not_drop_it() {
     );
     assert_eq!(h.transport.spawns.agents(), 1);
 }
+
+#[tokio::test]
+async fn hiding_a_view_during_a_slow_scan_keeps_the_grace_until_the_next_sample() {
+    let welcome_file = frames_file("hide_welcome.bin", &[welcome(true, true)]);
+    let sample = frames_file("hide_sample.bin", &[sample_msg()]);
+    // Silent for a slow scan, then one sample and silence for good.
+    let agent = Agent::Fake(format!(
+        "printf 'CTAGENT 1 1\\n'; cat '{}' '{}'; sleep 1.5; cat '{}'; exec sleep 30",
+        welcome_file.display(),
+        sample.display(),
+        sample.display()
+    ));
+    let mut h = Harness::new(agent, NodeTier::Auto, (true, false), 0.1);
+    h.wait_for("sample", |e| matches!(e, NodeEvent::Sample { .. }))
+        .await;
+    h.processes.send(false).expect("hide");
+    let down = |e: &NodeEvent| {
+        matches!(
+            e,
+            NodeEvent::StateChanged {
+                state: NodeState::Down { .. },
+                ..
+            }
+        )
+    };
+    let events = h.collect(Duration::from_millis(1100)).await;
+    assert!(!events.iter().any(down), "{events:?}");
+    // Without a scan in flight the usual window applies again.
+    h.wait_for("sample after the scan", |e| {
+        matches!(e, NodeEvent::Sample { .. })
+    })
+    .await;
+    let events = h.collect(Duration::from_millis(1500)).await;
+    assert!(events.iter().any(down), "{events:?}");
+}

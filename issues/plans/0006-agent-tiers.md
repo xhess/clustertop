@@ -69,7 +69,7 @@ Deviations from the design above, all recorded here because the ADRs do not cove
 - While a node that may get an agent is not connected, neither side scans. Before, Tier 0 scan sessions started at once and retried independently of the sample session; nodes configured as Tier 0 still behave like that.
 - Cadence: one interval per node as before, and processes still run a second time after 1 s if the interval is at least 2 s. The agent then follows the wall-clock grid instead of sleeping one interval after each scan.
 - Scan frames for a hidden view are dropped by the client. Runtime names are resolved beside the read loop (only the latest cgroup list is kept while `docker ps` runs).
-- Staleness still follows `Sample` only. While scans are subscribed, any frame counts as life sign and the agent is dropped only after at least 10 s of silence, because a slow scan delays the samples.
+- Staleness still follows `Sample` only. While scans are subscribed, any frame counts as life sign and the agent is dropped only after at least 10 s of silence, because a slow scan delays the samples. This lasts until the first sample after the scans are unsubscribed.
 - `--once` is unchanged (no scans).
 
 ## Manual remote checklist (not done)
