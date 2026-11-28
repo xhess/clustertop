@@ -1,5 +1,15 @@
 # Releases
 
+## v2026.11.0.13 (2026-11-28)
+
+### Features
+- feat(session): run process and cgroup scans over the agent connection
+- feat(agent): collect processes and cgroups in the agent
+
+### Fixes
+- fix(session): keep the scan stall grace until the next sample
+- fix(agent): bound scan memory and never wait for another scan
+
 ## v2026.11.0.12 (2026-11-24)
 
 ### Features
