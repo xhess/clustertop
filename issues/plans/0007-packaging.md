@@ -1,5 +1,5 @@
 # Plan 0007: Packaging
-Issue: [0007](../0007-packaging.md) · ADRs: 0007, 0008, 0011, 0012
+Issue: [0007](../closed/0007-packaging.md) · ADRs: 0007, 0008, 0011, 0012
 
 ## Goal
 One command builds every artifact of ADR 0008 from a release tag, and a generic Ansible role deploys the result.
