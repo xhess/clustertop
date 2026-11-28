@@ -28,10 +28,16 @@ Usage: [packaging/README.md](../packaging/README.md), [ansible/README.md](../ans
 - Aborts tried with an altered copy of the toolchain: missing library sources, dependency or component license text, libunwind license, notice license text, musl copyright file, and a source version differing from the toolchain.
 - `./scripts/check.sh` passes.
 
+### Pre-merge review fixes (2026-11-28, tag `v2026.11.0.16`)
+- `check()` also skips `crates/ct-agent/tests/socket.rs`; `scripts/package.sh --arch x86_64 --makepkg` succeeds from the default temporary build directory.
+- `scripts/package.sh` fills the output directory only at the end: an aborted run (missing musl copyright file) left the existing files and `SHA256SUMS` untouched.
+- Ansible role, run from a controller against throwaway Debian 13 and Arch containers: refusal with the distribution package installed (also in check mode, nothing changed); refusal of an altered tarball, a missing entry and a missing `SHA256SUMS`; install, second run without changes, check mode, tarball override without `clustertop_dist_dir`. The `.deb` installed and removed with `dpkg`.
+
 ### Not verified / open
-- No install on Debian 13; the `.deb` files were only inspected, not read by `dpkg`.
+- Follow-up: `/run/clustertop/agent.sock` survives package removal, because `clustertop-agent.socket` lacks `RemoveOnStop=yes`.
+- On Debian 13 only the main `.deb` was installed and removed; the alias `.deb` was not read by `dpkg`.
 - aarch64 was not built (target not installed).
-- The Ansible role was not run over SSH, on Debian or on several nodes.
+- The Ansible role was not run over SSH.
 - No project URL is defined.
 - The standard library license collection is untested with rustup and Debian toolchains; they now abort if a text is not found where expected.
 - The musl copyright file comes from the installed `musl` package, which need not be the version in the Rust target's `libc.a`.
