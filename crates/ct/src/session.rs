@@ -10,9 +10,10 @@ use ct_collect::{
 };
 pub use ct_proto::NodeEvent;
 use ct_proto::{
-    check_handshake_reply, decide_dispatch, parse_dispatch_line, AgentCaps, Dispatch, DownReason,
-    FallbackReason, Hello, Msg, NodeId, NodeState, RawTick, Scans, Subscribe, Tier,
-    MAX_INTERVAL_MS, MIN_INTERVAL_MS, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION,
+    check_handshake_reply, decide_dispatch, parse_dispatch_line, AgentCaps, CgroupSample, Dispatch,
+    DownReason, FallbackReason, Hello, Msg, NodeId, NodeSample, NodeState, ProcessSample, RawTick,
+    Scans, Subscribe, Tier, MAX_INTERVAL_MS, MIN_INTERVAL_MS, PROTOCOL_MIN_VERSION,
+    PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -20,6 +21,7 @@ use tokio::time::Instant;
 
 use crate::config::NodeTier;
 use crate::runtime_names::RuntimeNameCache;
+use crate::scan_route::{needs_probe, Routes, ScanHub, ScanLink};
 use crate::transport::{agent_prelude, ProbeExit, SpawnedAgent, SpawnedProbe, Transport};
 
 /// Maximum size of a single accumulated probe tick buffer (512 KiB, above 6 x 64 KiB `head` output).
@@ -27,6 +29,10 @@ const MAX_TICK_BYTES: usize = 512 * 1024;
 
 /// Maximum size of a single accumulated on-demand process/cgroup tick buffer (2 MiB).
 const MAX_PROC_TICK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Minimum silence before an agent with subscribed scans is dropped: it scans and
+/// samples in one thread, so a slow scan delays everything behind it.
+const SCAN_STALL_GRACE: Duration = Duration::from_secs(10);
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -74,13 +80,27 @@ impl SessionConfig {
 }
 
 /// Runs the reconnect and framing loop for a single node until `tx` is closed.
+///
+/// Delivers samples only; scans need a [`SessionManager`] with a [`ScanHub`].
 pub async fn run_node_session<T: Transport>(
     node: NodeId,
     transport: T,
     config: SessionConfig,
     tx: mpsc::Sender<NodeEvent>,
 ) {
+    run_linked_session(node, transport, config, tx, None).await;
+}
+
+/// [`run_node_session`] that also serves the visible scans over an agent connection.
+async fn run_linked_session<T: Transport>(
+    node: NodeId,
+    transport: T,
+    config: SessionConfig,
+    tx: mpsc::Sender<NodeEvent>,
+    mut link: Option<ScanLink>,
+) {
     let mut attempt: u32 = 0;
+    let mut name_cache = RuntimeNameCache::new();
 
     while !tx.is_closed() {
         if !send_state(&tx, &node, NodeState::Connecting).await {
@@ -99,9 +119,9 @@ pub async fn run_node_session<T: Transport>(
                 {
                     break;
                 }
-                run_connected_probe(&node, probe, config, &tx, &mut attempt).await
+                run_connected_probe(&node, probe, config, &tx, &mut attempt, link.as_ref()).await
             }
-            Ok(Connection::Agent { agent, tier, .. }) => {
+            Ok(Connection::Agent { agent, tier, caps }) => {
                 if tx
                     .send(NodeEvent::TierFallback {
                         node: node.clone(),
@@ -112,10 +132,28 @@ pub async fn run_node_session<T: Transport>(
                 {
                     break;
                 }
-                run_connected_agent(&node, agent, tier, config, &tx, &mut attempt).await
+                let session = AgentSession {
+                    node: &node,
+                    tier,
+                    caps,
+                    config,
+                    tx: &tx,
+                };
+                run_connected_agent(
+                    session,
+                    &transport,
+                    agent,
+                    &mut attempt,
+                    link.as_mut(),
+                    &mut name_cache,
+                )
+                .await
             }
             Err(reason) => Some(reason),
         };
+        if let Some(link) = &link {
+            link.disconnected();
+        }
 
         let Some(reason) = reason else {
             // Receiver was closed; exit cleanly without reconnecting.
@@ -345,38 +383,169 @@ fn classify_agent_exit(exit: std::io::Result<ProbeExit>) -> DownReason {
     classify_probe_exit(exit)
 }
 
-/// Streams samples from a handshaken agent until the connection ends.
+/// What stays fixed while one agent connection is served.
+#[derive(Clone, Copy)]
+struct AgentSession<'a> {
+    node: &'a NodeId,
+    tier: Tier,
+    caps: AgentCaps,
+    config: SessionConfig,
+    tx: &'a mpsc::Sender<NodeEvent>,
+}
+
+/// Serves a handshaken agent until the connection ends.
+///
+/// Container names are resolved beside the read loop, so a slow `docker ps` never
+/// holds up samples.
 ///
 /// Returns `None` if `tx` was closed, otherwise the [`DownReason`].
-async fn run_connected_agent(
-    node: &NodeId,
-    mut agent: SpawnedAgent,
-    tier: Tier,
-    config: SessionConfig,
-    tx: &mpsc::Sender<NodeEvent>,
+async fn run_connected_agent<T: Transport>(
+    session: AgentSession<'_>,
+    transport: &T,
+    agent: SpawnedAgent,
     attempt: &mut u32,
+    link: Option<&mut ScanLink>,
+    name_cache: &mut RuntimeNameCache,
 ) -> Option<DownReason> {
+    let (cgroups_tx, cgroups_rx) = watch::channel(Vec::new());
+    let visible_rx = link.as_ref().map(|l| l.cgroups_visible());
+    tokio::select! {
+        reason = stream_agent(session, agent, attempt, link, &cgroups_tx) => reason,
+        () = forward_agent_cgroups(session, transport, cgroups_rx, visible_rx, name_cache) => None,
+    }
+}
+
+/// Enriches the latest agent cgroup list with runtime names and emits it, unless the
+/// view was hidden meanwhile. Never returns.
+async fn forward_agent_cgroups<T: Transport>(
+    session: AgentSession<'_>,
+    transport: &T,
+    mut cgroups_rx: watch::Receiver<Vec<CgroupSample>>,
+    visible_rx: Option<watch::Receiver<bool>>,
+    name_cache: &mut RuntimeNameCache,
+) {
+    while cgroups_rx.changed().await.is_ok() {
+        let mut cgroups = cgroups_rx.borrow_and_update().clone();
+        name_cache
+            .maybe_refresh_and_enrich(session.node, transport, &mut cgroups)
+            .await;
+        if !visible_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            continue;
+        }
+        let event = NodeEvent::Cgroups {
+            node: session.node.clone(),
+            cgroups,
+        };
+        if session.tx.send(event).await.is_err() {
+            break;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn visibility_changed(link: Option<&mut ScanLink>) {
+    match link {
+        Some(link) => link.visibility_changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends a new `Subscribe` (same interval) if the wanted scans differ from the
+/// subscribed ones.
+async fn resubscribe(
+    agent: &mut SpawnedAgent,
+    config: SessionConfig,
+    subscribed: &mut Scans,
+    wanted: Scans,
+) -> std::io::Result<()> {
+    if wanted == *subscribed {
+        return Ok(());
+    }
+    let subscribe = Msg::Subscribe(Subscribe {
+        interval_ms: interval_ms(config.interval_secs),
+        scans: wanted,
+    });
+    agent.write_msg(&subscribe).await?;
+    *subscribed = wanted;
+    Ok(())
+}
+
+/// Stamps an agent sample with the local clock and emits it.
+async fn send_sample(tx: &mpsc::Sender<NodeEvent>, node: &NodeId, mut sample: NodeSample) -> bool {
+    sample.timestamp_ms = now_unix_ms();
+    tx.send(NodeEvent::Sample {
+        node: node.clone(),
+        sample,
+    })
+    .await
+    .is_ok()
+}
+
+async fn send_processes(
+    tx: &mpsc::Sender<NodeEvent>,
+    node: &NodeId,
+    processes: Vec<ProcessSample>,
+) -> bool {
+    tx.send(NodeEvent::Processes {
+        node: node.clone(),
+        processes,
+    })
+    .await
+    .is_ok()
+}
+
+/// The read loop of [`run_connected_agent`]; re-subscribes when views are toggled.
+async fn stream_agent(
+    session: AgentSession<'_>,
+    mut agent: SpawnedAgent,
+    attempt: &mut u32,
+    mut link: Option<&mut ScanLink>,
+    cgroups_tx: &watch::Sender<Vec<CgroupSample>>,
+) -> Option<DownReason> {
+    let AgentSession {
+        node,
+        tier,
+        caps,
+        config,
+        tx,
+    } = session;
     if !send_state(tx, node, NodeState::Up { tier }).await {
         return None;
     }
+    if let Some(link) = link.as_deref() {
+        link.connected(caps);
+    }
     let stale_window = config.stale_window();
-    let mut last_msg_at = Instant::now();
+    // Staleness follows the samples; any data proves that the agent is still alive.
+    let mut last_sample_at = Instant::now();
+    let mut last_data_at = last_sample_at;
     let mut is_stale = false;
+    // The handshake subscribes without scans.
+    let mut subscribed = Scans::default();
 
     loop {
-        let stale_deadline = last_msg_at + stale_window;
-        let dead_deadline = last_msg_at + stale_window * 2;
+        let wanted = link
+            .as_deref_mut()
+            .map_or_else(Scans::default, |l| l.wanted(caps));
+        if let Err(err) = resubscribe(&mut agent, config, &mut subscribed, wanted).await {
+            return Some(DownReason::Other(err.to_string()));
+        }
+        let mut dead_after = stale_window * 2;
+        if subscribed != Scans::default() {
+            dead_after = dead_after.max(SCAN_STALL_GRACE);
+        }
         let next = tokio::select! {
             res = agent.read_msg() => res,
             () = tx.closed() => return None,
-            () = tokio::time::sleep_until(stale_deadline), if !is_stale => {
+            () = visibility_changed(link.as_deref_mut()) => continue,
+            () = tokio::time::sleep_until(last_sample_at + stale_window), if !is_stale => {
                 is_stale = true;
                 if !send_state(tx, node, NodeState::Stale).await {
                     return None;
                 }
                 continue;
             }
-            () = tokio::time::sleep_until(dead_deadline), if is_stale => {
+            () = tokio::time::sleep_until(last_data_at + dead_after), if is_stale => {
                 let _ = agent.kill_and_finish().await;
                 return Some(DownReason::Other(
                     "agent stalled (timed out waiting for sample)".to_owned(),
@@ -389,25 +558,32 @@ async fn run_connected_agent(
             Err(err) => return Some(DownReason::Other(err.to_string())),
         };
         match msg {
-            Msg::Sample(mut sample) => {
+            Msg::Sample(sample) => {
                 *attempt = 0;
-                last_msg_at = Instant::now();
+                last_sample_at = Instant::now();
+                last_data_at = last_sample_at;
                 if is_stale {
                     is_stale = false;
                     if !send_state(tx, node, NodeState::Up { tier }).await {
                         return None;
                     }
                 }
-                sample.timestamp_ms = now_unix_ms();
-                if tx
-                    .send(NodeEvent::Sample {
-                        node: node.clone(),
-                        sample,
-                    })
-                    .await
-                    .is_err()
-                {
+                if !send_sample(tx, node, sample).await {
                     return None;
+                }
+            }
+            // A scan frame can still be in flight after its view was hidden.
+            Msg::Processes(processes) => {
+                last_data_at = Instant::now();
+                let visible = link.as_deref().is_some_and(ScanLink::processes_visible);
+                if caps.processes && visible && !send_processes(tx, node, processes).await {
+                    return None;
+                }
+            }
+            Msg::Cgroups(cgroups) => {
+                last_data_at = Instant::now();
+                if caps.cgroups && subscribed.cgroups {
+                    cgroups_tx.send_replace(cgroups);
                 }
             }
             Msg::Reject(reject) => {
@@ -417,13 +593,8 @@ async fn run_connected_agent(
                     reject.reason
                 )));
             }
-            // Scans are not subscribed yet (they stay on the Tier 0 probes) and
-            // handshake messages are not valid mid-stream: ignore both.
-            Msg::Processes(_)
-            | Msg::Cgroups(_)
-            | Msg::Hello(_)
-            | Msg::Welcome(_)
-            | Msg::Subscribe(_) => {}
+            // Handshake messages are not valid mid-stream: ignore them.
+            Msg::Hello(_) | Msg::Welcome(_) | Msg::Subscribe(_) => {}
         }
     }
 }
@@ -438,6 +609,7 @@ async fn run_connected_probe(
     config: SessionConfig,
     tx: &mpsc::Sender<NodeEvent>,
     attempt: &mut u32,
+    link: Option<&ScanLink>,
 ) -> Option<DownReason> {
     let mut line_buf = String::new();
     match read_probe_header(&mut probe, tx, &mut line_buf).await {
@@ -449,6 +621,9 @@ async fn run_connected_probe(
 
     if !send_state(tx, node, NodeState::Up { tier: Tier::Tier0 }).await {
         return None;
+    }
+    if let Some(link) = link {
+        link.connected(AgentCaps::default());
     }
 
     let stale_window = config.stale_window();
@@ -695,6 +870,7 @@ struct ActiveNodeSession {
 #[derive(Default)]
 pub struct SessionManager {
     active: HashMap<NodeId, ActiveNodeSession>,
+    scans: Option<ScanHub>,
 }
 
 impl SessionManager {
@@ -702,6 +878,16 @@ impl SessionManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a manager whose agent sessions also deliver the scans visible in `hub`.
+    /// Pair it with the `*_scan_manager_routed` functions on the same hub.
+    #[must_use]
+    pub fn with_scan_hub(hub: ScanHub) -> Self {
+        Self {
+            active: HashMap::new(),
+            scans: Some(hub),
+        }
     }
 
     /// Reconciles running node sessions against `specs`.
@@ -736,6 +922,9 @@ impl SessionManager {
         for id in to_remove {
             if let Some(removed) = self.active.remove(&id) {
                 removed.handle.abort();
+                if let Some(hub) = &self.scans {
+                    hub.retire(&id);
+                }
             }
         }
 
@@ -748,8 +937,12 @@ impl SessionManager {
             let transport = transport_factory(&spec);
             let session_config = SessionConfig::new(spec.interval_secs).with_tier(spec.tier);
             let tx_clone = tx.clone();
+            let link = self
+                .scans
+                .as_ref()
+                .map(|hub| hub.register(&spec.id, spec.tier));
             let handle = tokio::spawn(async move {
-                run_node_session(node_id, transport, session_config, tx_clone).await;
+                run_linked_session(node_id, transport, session_config, tx_clone, link).await;
             });
             self.active
                 .insert(spec.id.clone(), ActiveNodeSession { spec, handle });
@@ -776,8 +969,11 @@ impl SessionManager {
 
     /// Aborts all active node session tasks.
     pub fn abort_all(&mut self) {
-        for (_, session) in self.active.drain() {
+        for (id, session) in self.active.drain() {
             session.handle.abort();
+            if let Some(hub) = &self.scans {
+                hub.retire(&id);
+            }
         }
     }
 }
@@ -824,6 +1020,7 @@ async fn run_visibility_manager_dynamic<T, F, S, Fut>(
     transport_factory: F,
     tx: mpsc::Sender<NodeEvent>,
     mut visible_rx: watch::Receiver<bool>,
+    mut routes: Option<RouteFilter>,
     spawn_session: S,
 ) where
     T: Transport + 'static,
@@ -835,7 +1032,11 @@ async fn run_visibility_manager_dynamic<T, F, S, Fut>(
 
     loop {
         let visible = *visible_rx.borrow_and_update();
-        let targets = dedup_scan_targets(targets_rx.borrow_and_update().clone());
+        let mut targets = dedup_scan_targets(targets_rx.borrow_and_update().clone());
+        if let Some((routes_rx, agent_has)) = &mut routes {
+            let routes = routes_rx.borrow_and_update();
+            targets.retain(|t| needs_probe(&routes, &t.id, *agent_has));
+        }
 
         if !visible || tx.is_closed() {
             if !active_tasks.0.is_empty() {
@@ -887,8 +1088,65 @@ async fn run_visibility_manager_dynamic<T, F, S, Fut>(
                 active_tasks.abort_all();
                 break;
             }
+            () = routes_changed(routes.as_mut()) => {}
         }
     }
+}
+
+/// The routes of a [`ScanHub`] and the capability that replaces this manager's scan.
+type RouteFilter = (watch::Receiver<Routes>, fn(AgentCaps) -> bool);
+
+async fn routes_changed(routes: Option<&mut RouteFilter>) {
+    if let Some((routes_rx, _)) = routes {
+        if routes_rx.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Like [`run_proc_scan_manager_dynamic`], but only for nodes whose connection cannot
+/// deliver processes itself, with visibility taken from `hub`.
+pub async fn run_proc_scan_manager_routed<T, F>(
+    hub: ScanHub,
+    targets_rx: watch::Receiver<Vec<ScanTarget>>,
+    transport_factory: F,
+    tx: mpsc::Sender<NodeEvent>,
+) where
+    T: Transport + 'static,
+    F: Fn(&ScanTarget) -> T + Send + Sync,
+{
+    run_visibility_manager_dynamic(
+        targets_rx,
+        transport_factory,
+        tx,
+        hub.processes_visible(),
+        Some((hub.routes(), |caps| caps.processes)),
+        run_node_proc_session,
+    )
+    .await;
+}
+
+/// Like [`run_cgroup_scan_manager_dynamic`], but only for nodes whose connection cannot
+/// deliver cgroups itself, with visibility taken from `hub`.
+pub async fn run_cgroup_scan_manager_routed<T, F>(
+    hub: ScanHub,
+    targets_rx: watch::Receiver<Vec<ScanTarget>>,
+    transport_factory: F,
+    tx: mpsc::Sender<NodeEvent>,
+) where
+    T: Transport + 'static,
+    F: Fn(&ScanTarget) -> T + Send + Sync,
+{
+    run_visibility_manager_dynamic(
+        targets_rx,
+        transport_factory,
+        tx,
+        hub.cgroups_visible(),
+        Some((hub.routes(), |caps| caps.cgroups)),
+        run_node_cgroup_session,
+    )
+    .await;
 }
 
 /// Manages on-demand `PROC_PROBE_SCRIPT` sessions across a dynamically updated target list.
@@ -906,6 +1164,7 @@ pub async fn run_proc_scan_manager_dynamic<T, F>(
         transport_factory,
         tx,
         visible_rx,
+        None,
         run_node_proc_session,
     )
     .await;
@@ -926,6 +1185,7 @@ pub async fn run_cgroup_scan_manager_dynamic<T, F>(
         transport_factory,
         tx,
         visible_rx,
+        None,
         run_node_cgroup_session,
     )
     .await;

@@ -13,8 +13,9 @@ use clustertop::config::{
     NodeTier, MAX_INTERVAL_SECS,
 };
 use clustertop::headless::{all_succeeded, collect_once_with_intervals, OnceTarget};
+use clustertop::scan_route::ScanHub;
 use clustertop::session::{
-    run_cgroup_scan_manager_dynamic, run_proc_scan_manager_dynamic, ManagedNodeSpec, ScanTarget,
+    run_cgroup_scan_manager_routed, run_proc_scan_manager_routed, ManagedNodeSpec, ScanTarget,
     SessionManager,
 };
 use clustertop::ssh_discovery::{default_ssh_dir, discover_ssh_suggestions};
@@ -590,44 +591,29 @@ async fn run_config_manager(
 }
 
 struct ScanManagers {
-    proc_visible_tx: watch::Sender<bool>,
-    cgroup_visible_tx: watch::Sender<bool>,
     proc_task: tokio::task::JoinHandle<()>,
     cgroup_task: tokio::task::JoinHandle<()>,
 }
 
+/// Starts the Tier 0 scan managers for the nodes whose connection cannot scan.
 fn spawn_scan_managers(
+    hub: ScanHub,
     scan_targets_rx: watch::Receiver<Vec<ScanTarget>>,
     tx: &mpsc::Sender<NodeEvent>,
 ) -> ScanManagers {
-    let (proc_visible_tx, proc_visible_rx) = watch::channel(false);
-    let proc_tx = tx.clone();
-    let proc_targets_rx = scan_targets_rx.clone();
-    let proc_task = tokio::spawn(async move {
-        run_proc_scan_manager_dynamic(
-            proc_targets_rx,
-            |target| NodeTransport::for_host(&target.host),
-            proc_tx,
-            proc_visible_rx,
-        )
-        .await;
-    });
-
-    let (cgroup_visible_tx, cgroup_visible_rx) = watch::channel(false);
-    let cgroup_tx = tx.clone();
-    let cgroup_task = tokio::spawn(async move {
-        run_cgroup_scan_manager_dynamic(
-            scan_targets_rx,
-            |target| NodeTransport::for_host(&target.host),
-            cgroup_tx,
-            cgroup_visible_rx,
-        )
-        .await;
-    });
-
+    let proc_task = tokio::spawn(run_proc_scan_manager_routed(
+        hub.clone(),
+        scan_targets_rx.clone(),
+        |target: &ScanTarget| NodeTransport::for_host(&target.host),
+        tx.clone(),
+    ));
+    let cgroup_task = tokio::spawn(run_cgroup_scan_manager_routed(
+        hub,
+        scan_targets_rx,
+        |target: &ScanTarget| NodeTransport::for_host(&target.host),
+        tx.clone(),
+    ));
     ScanManagers {
-        proc_visible_tx,
-        cgroup_visible_tx,
         proc_task,
         cgroup_task,
     }
@@ -689,7 +675,10 @@ async fn run_tui_mode(
             tier: n.tier,
         })
         .collect();
-    let mut session_manager = SessionManager::new();
+    let (proc_visible_tx, proc_visible_rx) = watch::channel(false);
+    let (cgroup_visible_tx, cgroup_visible_rx) = watch::channel(false);
+    let scan_hub = ScanHub::new(proc_visible_rx, cgroup_visible_rx);
+    let mut session_manager = SessionManager::with_scan_hub(scan_hub.clone());
     session_manager.reconcile(
         &initial_specs,
         |spec| NodeTransport::for_host(&spec.host),
@@ -705,7 +694,7 @@ async fn run_tui_mode(
         })
         .collect();
     let (scan_targets_tx, scan_targets_rx) = watch::channel(initial_scan_targets);
-    let scans = spawn_scan_managers(scan_targets_rx, &tx);
+    let scans = spawn_scan_managers(scan_hub, scan_targets_rx, &tx);
 
     let (config_action_tx, config_action_rx) = mpsc::unbounded_channel::<ConfigAction>();
     let (config_feedback_tx, config_feedback_rx) = watch::channel::<Option<ConfigFeedback>>(None);
@@ -738,8 +727,8 @@ async fn run_tui_mode(
         .with_config_ui(config_ui)
         .with_view_snapshot(initial_view)
         .with_cli_interval(cli_interval);
-    tui_state.set_proc_visible_tx(scans.proc_visible_tx);
-    tui_state.set_cgroup_visible_tx(scans.cgroup_visible_tx);
+    tui_state.set_proc_visible_tx(proc_visible_tx);
+    tui_state.set_cgroup_visible_tx(cgroup_visible_tx);
     tui_state.sync_scan_visibility();
     tui_state.set_config_action_tx(config_action_tx);
     tui_state.set_config_feedback_rx(config_feedback_rx);

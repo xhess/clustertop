@@ -31,9 +31,9 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 - [x] `agent --connect` / `--auto` bridge.
 - [x] systemd units + sysusers in `packaging/systemd/`, documented in README.
 - [x] Tier badge in UI: `UP (TierN)` and "agent too old/new" on fallback.
-- [ ] Scans over the agent:
+- [x] Scans over the agent:
   - [x] Slice 1, agent side: the agent collects processes and cgroups itself, follows `Subscribe.scans` (also on re-subscribe) and announces `Welcome.caps.processes/cgroups`.
-  - [ ] Slice 2, client side: share one agent connection between the sample and scan managers; keep the Tier 0 scan sessions for nodes without the capability.
+  - [x] Slice 2, client side: share one agent connection between the sample and scan managers; keep the Tier 0 scan sessions for nodes without the capability.
 
 ## Testing
 Protocol round-trip and version-skew tests. Agent tests against the local `/proc`. A systemd unit test in a throwaway VM/container (manual checklist): non-member denied, member allowed, `systemd-analyze security clustertop-agent.service` score recorded.
@@ -62,7 +62,15 @@ Deviations from the design above, all recorded here because the ADRs do not cove
 - Runtime container names (`docker ps` / `podman ps`) are not resolved by the agent; that stays client-side.
 - Checked locally with 32 clients, both scans at 500 ms, in a user unit with the service's syscall filter and `MemoryMax=64M`: all samples delivered, no `SIGSYS`, peak about 12 MiB (about 480 processes, 80 cgroups). Not checked with the real system unit and its capabilities.
 
+## Implementation notes (2026-11-28, scans slice 2)
+- `crates/ct/src/scan_route.rs`: each node session publishes what its connection can deliver (`ScanHub`); the Tier 0 scan managers run only for the rest, decided per capability. The node session re-sends `Subscribe` (same interval) when a view is toggled.
+- While a node that may get an agent is not connected, neither side scans. Before, Tier 0 scan sessions started at once and retried independently of the sample session; nodes configured as Tier 0 still behave like that.
+- Cadence: one interval per node as before, and processes still run a second time after 1 s if the interval is at least 2 s. The agent then follows the wall-clock grid instead of sleeping one interval after each scan.
+- Scan frames for a hidden view are dropped by the client. Runtime names are resolved beside the read loop (only the latest cgroup list is kept while `docker ps` runs).
+- Staleness still follows `Sample` only. While scans are subscribed, any frame counts as life sign and the agent is dropped only after at least 10 s of silence, because a slow scan delays the samples.
+- `--once` is unchanged (no scans).
+
 ## Manual remote checklist (not done)
-- Real ssh node with `clustertop` installed: `UP (Tier1)`; node without it: `UP (Tier0)`; node with a fish login shell.
+- Real ssh node with `clustertop` installed: `UP (Tier1)`, processes and containers views fill without a second ssh session (except the `docker ps`/`podman ps` name lookup); node without it: `UP (Tier0)`; node with a fish login shell.
 - Throwaway VM/container with systemd: install units + sysusers, `systemctl enable --now clustertop-agent.socket`; non-member of `clustertop` is denied and falls back to Tier 1; member gets `UP (Tier2)`; check no `SIGSYS` under `SystemCallFilter` (journal), `/proc/net/dev` shows real NICs, and `/proc/<pid>/io` of other users is readable (decides whether `CAP_SYS_PTRACE` can be dropped, see Risks).
 - Record the on-host `systemd-analyze security clustertop-agent.service` score.
