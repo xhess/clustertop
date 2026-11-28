@@ -4,10 +4,27 @@
 - Opened: 2026-11-22
 - Plan: [plans/0007-packaging.md](plans/0007-packaging.md)
 ## Description
-Implement ADR 0008: static musl tarballs (x86_64, aarch64) with binary `clustertop`, systemd units, sysusers file, man page/README and licenses; `.deb`; Arch `PKGBUILD`; generic inventory-driven Ansible role in `ansible/` (binary + optional Tier 2 units). `ct` symlink only in an optional alias package.
+Implement ADR 0008: static musl tarballs (x86_64, aarch64) with binary `clustertop`, systemd units, sysusers file, man page/README and licenses; `.deb`; Arch `PKGBUILD`; generic inventory-driven Ansible role in `ansible/` (binary + optional Tier 2 units). `ct` symlink only in an optional alias package. Packages with the binary also carry the third-party license texts, and dependency licenses are checked with cargo-deny.
 ## Acceptance criteria
 - `scripts/package.sh` (or a Makefile target) builds all artifacts from a tag.
 - Packages install cleanly on Debian 13 and Arch; `clustertop --version` matches the tag.
 - No site-specific values in role defaults or package files.
+- Packages with the binary contain `THIRD-PARTY-LICENSES`; `scripts/check.sh` checks dependency licenses.
 ## Notes
 Depends on 0006 for units. Maintainer repo upload automation may live in packaging dirs only.
+Usage: [packaging/README.md](../packaging/README.md), [ansible/README.md](../ansible/README.md).
+
+### Verification (2026-11-28, tag `v2026.11.0.14`)
+- `scripts/package.sh --allow-missing`: x86_64 tarball, `.deb`, `all` alias `.deb` and Arch recipe built. Binary is static, reports `clustertop 2026.11.14` and contains no build-host home path. Control data and contents listed; no empty `Depends:`. Paths with spaces and shell/sed metacharacters work.
+- sysusers file applied to a scratch root; man page renders without groff warnings.
+- Verified with a clean Arch chroot build: `check()` passes, both packages install and remove cleanly, `clustertop --version` matches. In a booted throwaway system the socket is not enabled by default and, once enabled, serves Tier 2 to a member of group `clustertop`.
+- namcap, remaining findings: no `url`; no maintainer line when none is given; the alias symlink and dependency messages follow from the split package.
+- Ansible role: `yamllint`, `ansible-lint` (production profile) and `--syntax-check` pass. Run locally in the throwaway system: defaults, opt-in agent, user and alias, second run without changes, check mode, restart of a running agent on upgrade, refusal of unknown users, a foreign `/usr/bin/ct` and a missing tarball.
+- `cargo deny check licenses` passes offline.
+
+### Not verified / open
+- No install on Debian 13; the `.deb` files were only inspected, not read by `dpkg`.
+- aarch64 was not built (target not installed).
+- The Ansible role was not run over SSH, on Debian or on several nodes.
+- No project URL is defined.
+- Review the toolchain sections of `THIRD-PARTY-LICENSES` before distributing: the tested distribution toolchain ships a standard library notice without the license list of its own dependencies.
