@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.18 (2026-11-28)
+
+### Fixes
+- fix(probe): keep probe commands within the argument limit
+
 ## v2026.11.0.17 (2026-11-28)
 
 ### Fixes
