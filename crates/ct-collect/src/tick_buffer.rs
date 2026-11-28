@@ -6,8 +6,10 @@
 //! the node sends (#0020).
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::Hash;
 
 use crate::cgroup_parser::unquote_header_path;
+use crate::parser::parse_net_dev;
 
 /// Bytes kept for process (`P`) and process cgroup (`G`) lines.
 const MAX_PROC_BYTES: usize = 4 * 1024 * 1024;
@@ -22,36 +24,39 @@ const MAX_NETNS_BYTES: usize = 256 * 1024;
 /// Charged per stored line on top of its length, for the bookkeeping around it.
 const LINE_COST: usize = 64;
 
-/// The bytes one class of lines holds, shared max-min fairly between users: while over
-/// the limit, the user holding the most loses their latest process.
+/// The bytes one class of lines holds, shared max-min fairly between owners (users, or
+/// cgroup subtrees): while over the limit, the owner holding the most loses its latest
+/// entry (a process, or a cgroup).
 #[derive(Debug)]
-struct Pool {
+struct Pool<K> {
     limit: usize,
     total: usize,
-    users: HashMap<u32, (usize, Vec<(u32, usize)>)>,
-    by_size: BTreeSet<(usize, u32)>,
+    owners: HashMap<K, (usize, Vec<(u32, usize)>)>,
+    by_size: BTreeSet<(usize, K)>,
 }
 
-impl Pool {
+impl<K: Clone + Ord + Hash> Pool<K> {
     fn new(limit: usize) -> Self {
         Self {
             limit,
             total: 0,
-            users: HashMap::new(),
+            owners: HashMap::new(),
             by_size: BTreeSet::new(),
         }
     }
 
-    /// Charges `cost` for `pid` of `uid`; returns the processes to drop from this pool.
-    fn add(&mut self, uid: u32, pid: u32, cost: usize) -> Vec<u32> {
-        let (bytes, pids) = self.users.entry(uid).or_default();
-        self.by_size.remove(&(*bytes, uid));
-        match pids.last_mut() {
-            Some((last, charged)) if *last == pid => *charged += cost,
-            _ => pids.push((pid, cost)),
+    /// Charges `cost` for entry `id` of `owner`; returns the entries to drop from this pool.
+    fn add(&mut self, owner: K, id: u32, cost: usize) -> Vec<u32> {
+        let (bytes, ids) = self.owners.entry(owner.clone()).or_default();
+        let mut key = (*bytes, owner);
+        self.by_size.remove(&key);
+        match ids.last_mut() {
+            Some((last, charged)) if *last == id => *charged += cost,
+            _ => ids.push((id, cost)),
         }
         *bytes += cost;
-        self.by_size.insert((*bytes, uid));
+        key.0 = *bytes;
+        self.by_size.insert(key);
         self.total += cost;
 
         let mut dropped = Vec::new();
@@ -59,17 +64,17 @@ impl Pool {
             let Some((_, largest)) = self.by_size.pop_last() else {
                 break;
             };
-            let Some((bytes, pids)) = self.users.get_mut(&largest) else {
+            let Some((bytes, ids)) = self.owners.get_mut(&largest) else {
                 continue;
             };
-            let Some((pid, cost)) = pids.pop() else {
+            let Some((id, cost)) = ids.pop() else {
                 continue;
             };
             *bytes -= cost;
             self.total -= cost;
-            dropped.push(pid);
-            if pids.is_empty() {
-                self.users.remove(&largest);
+            dropped.push(id);
+            if ids.is_empty() {
+                self.owners.remove(&largest);
             } else {
                 self.by_size.insert((*bytes, largest));
             }
@@ -98,8 +103,8 @@ pub struct ProcTickBuffer {
     start: String,
     users: String,
     entries: HashMap<u32, ProcLines>,
-    procs: Pool,
-    cmds: Pool,
+    procs: Pool<u32>,
+    cmds: Pool<u32>,
     seq: usize,
     omitted: usize,
 }
@@ -230,10 +235,26 @@ enum Content {
     Skip,
     /// Every line.
     All,
+    /// The first line holding an interface.
+    FirstIface,
     /// The first line.
     First,
     /// Lines starting with one of these keys.
     Keys(&'static [&'static str]),
+}
+
+/// Who a cgroup's budget share belongs to: its path up to the first cgroup that is not a
+/// slice, so a container or unit counts together with everything below it.
+fn cgroup_owner(rel: &str) -> &str {
+    let mut end = 0;
+    for segment in rel.split('/') {
+        end += segment.len();
+        if segment.strip_suffix(".slice").is_none() {
+            break;
+        }
+        end += 1;
+    }
+    rel.get(..end).unwrap_or(rel)
 }
 
 /// The lines of one cgroup, preceded by the `net/dev` of its first process if present.
@@ -242,22 +263,32 @@ struct Block {
     dir: Option<String>,
     text: String,
     too_big: bool,
+    /// Holds the host's `net/dev`, which belongs to no cgroup.
+    host_net: bool,
 }
 
 /// One `CTCGPROBE` tick with bounded size.
 ///
-/// Only the lines the parser reads are kept. When the tick is still too big, the cgroups
-/// from there on are left out as a whole; the probe lists shallow levels first, so deeply
-/// nested (delegated) cgroups go before system services and containers.
+/// Only the lines the parser reads are kept, and of the `net/dev` of a process in the host
+/// network namespace (whose counters are discarded) a single interface. When the tick is
+/// still too big, cgroups are left out as a whole. The budget is shared max-min fairly
+/// between owners (see [`cgroup_owner`]), so a subtree with very many cgroups loses its
+/// own latest ones, which are the deepest, as the probe lists shallow levels first.
 #[derive(Debug)]
 pub struct CgroupTickBuffer {
     limit: usize,
+    /// What precedes the cgroups: `@T`, the namespaces and the host counters.
     text: String,
     netns_bytes: usize,
+    host_netns: Option<String>,
+    pid_netns: HashMap<u32, String>,
     block: Block,
+    /// The kept cgroups, by arrival order.
+    blocks: HashMap<u32, String>,
+    pool: Pool<String>,
+    seq: u32,
     content: Content,
     in_files: bool,
-    full: bool,
     omitted: usize,
 }
 
@@ -273,10 +304,14 @@ impl CgroupTickBuffer {
             limit,
             text: String::new(),
             netns_bytes: 0,
+            host_netns: None,
+            pid_netns: HashMap::new(),
             block: Block::default(),
+            blocks: HashMap::new(),
+            pool: Pool::new(limit),
+            seq: 0,
             content: Content::Skip,
             in_files: false,
-            full: false,
             omitted: 0,
         }
     }
@@ -298,6 +333,7 @@ impl CgroupTickBuffer {
             {
                 self.netns_bytes += line.len() + 1;
                 push_line(&mut self.text, line);
+                self.netns(line);
             }
             return;
         }
@@ -315,6 +351,12 @@ impl CgroupTickBuffer {
             Content::Skip => return,
             Content::All => {}
             Content::First => self.content = Content::Skip,
+            Content::FirstIface => {
+                if parse_net_dev(&[line]).is_empty() {
+                    return;
+                }
+                self.content = Content::Skip;
+            }
             Content::Keys(keys) => {
                 if !keys.iter().any(|k| line.starts_with(k)) {
                     return;
@@ -324,10 +366,36 @@ impl CgroupTickBuffer {
         self.append(line);
     }
 
+    /// Notes an `N <pid> <netns>` line the way the parser reads it.
+    fn netns(&mut self, line: &str) {
+        let mut parts = line.split_whitespace().skip(1);
+        let (Some(Ok(pid)), Some(ns)) = (parts.next().map(str::parse), parts.next()) else {
+            return;
+        };
+        if pid == 1 {
+            self.host_netns = Some(ns.to_owned());
+        } else {
+            self.pid_netns.insert(pid, ns.to_owned());
+        }
+    }
+
+    /// Whether `dir` is `/proc/<pid>/net` of a process known to share the host's network
+    /// namespace. PID 1 stands for the host itself, so the parser does not know its own.
+    fn in_host_netns(&self, dir: &str) -> bool {
+        let pid = dir
+            .strip_prefix("/proc/")
+            .and_then(|s| s.strip_suffix("/net"))
+            .and_then(|s| s.parse::<u32>().ok());
+        let ns = pid.and_then(|pid| self.pid_netns.get(&pid));
+        ns.is_some() && ns == self.host_netns.as_ref()
+    }
+
     fn header(&mut self, line: &str, path: &str) {
         let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
         let net = file == "dev" && dir.ends_with("/net");
-        self.content = if net {
+        self.content = if net && self.in_host_netns(dir) {
+            Content::FirstIface
+        } else if net {
             Content::All
         } else {
             match file {
@@ -341,8 +409,9 @@ impl CgroupTickBuffer {
         if net {
             // A process's `net/dev` comes just before the files of its cgroup.
             self.flush();
+            self.block.host_net = path == "/proc/net/dev";
         } else if self.block.dir.as_deref() != Some(dir) {
-            if self.block.dir.is_some() {
+            if self.block.dir.is_some() || self.block.host_net {
                 self.flush();
             }
             self.block.dir = Some(dir.to_owned());
@@ -364,11 +433,31 @@ impl CgroupTickBuffer {
         if block.text.is_empty() && !block.too_big {
             return;
         }
-        self.full |= block.too_big || self.text.len().saturating_add(block.text.len()) > self.limit;
-        if !self.full {
-            self.text.push_str(&block.text);
-        } else if block.dir.is_some() {
+        let rel = block
+            .dir
+            .as_deref()
+            .and_then(|dir| dir.strip_prefix("/sys/fs/cgroup/"));
+        let Some(rel) = rel else {
+            // Not a cgroup: never displaced by one.
+            if self.text.len().saturating_add(block.text.len()) <= self.limit {
+                self.text.push_str(&block.text);
+            }
+            return;
+        };
+        if block.too_big {
             self.omitted += 1;
+            return;
+        }
+        let owner = cgroup_owner(rel).to_owned();
+        let cost = block.text.len().saturating_add(LINE_COST);
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        self.blocks.insert(seq, block.text);
+        self.pool.limit = self.limit.saturating_sub(self.text.len());
+        for seq in self.pool.add(owner, seq, cost) {
+            if self.blocks.remove(&seq).is_some() {
+                self.omitted += 1;
+            }
         }
     }
 
@@ -376,6 +465,11 @@ impl CgroupTickBuffer {
     pub fn finish(&mut self) -> (String, usize) {
         self.flush();
         let mut text = std::mem::take(&mut self.text);
+        let mut blocks: Vec<_> = std::mem::take(&mut self.blocks).into_iter().collect();
+        blocks.sort_unstable_by_key(|&(seq, _)| seq);
+        for (_, block) in blocks {
+            text.push_str(&block);
+        }
         text.push_str("@E\n");
         let omitted = self.omitted;
         *self = Self::with_limit(self.limit);
@@ -388,7 +482,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
-    use crate::{parse_cgroup_tick, parse_proc_tick};
+    use crate::{diff_cgroups, parse_cgroup_tick, parse_proc_tick};
 
     fn stat(pid: u32) -> String {
         format!("{pid} (app) S 1 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 100 1000 10 0")
@@ -446,7 +540,8 @@ mod tests {
                 assert!(other.cgroup.is_some());
             }
             assert_eq!(tick.processes.iter().filter(|p| p.uid != 1000).count(), 10);
-            // The flooding user keeps what fits, lowest PIDs first.
+            // The flooding user keeps what fits, in listing order (the probe's glob order
+            // is lexicographic, so not by numeric PID).
             assert_eq!(tick.processes[0].pid, 1);
         }
     }
@@ -468,7 +563,7 @@ mod tests {
         for pid in 0..10_000 {
             pool.add(pid % 700, pid, 100);
             assert!(pool.total <= 1000);
-            assert!(pool.users.len() <= 10);
+            assert!(pool.owners.len() <= 10);
         }
     }
 
@@ -544,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn over_cap_cgroup_tick_keeps_whole_leading_cgroups() {
+    fn over_cap_cgroup_tick_keeps_whole_cgroups() {
         let limit = 8 * 1024;
         let mut buffer = CgroupTickBuffer::with_limit(limit);
         for _ in 0..2 {
@@ -558,5 +653,112 @@ mod tests {
             let complete = |c: &crate::RawCgroupEntry| c.pids == 2 && c.init_pid.is_some();
             assert!(tick.cgroups.iter().all(complete));
         }
+    }
+
+    #[test]
+    fn a_flooding_subtree_does_not_displace_others() {
+        // Probe order: by depth, then glob order, so the flood precedes `system.slice`.
+        let mut rels = vec!["lxc.payload.app".to_owned(), "system.slice".to_owned()];
+        rels.extend((0..6000).map(|i| format!("lxc.payload.app/c{i:04}")));
+        rels.extend((0..50).map(|i| format!("system.slice/docker-{i:064}.scope")));
+        rels.extend((0..20).map(|i| format!("system.slice/s{i:02}.service")));
+
+        let mut buffer = CgroupTickBuffer::default();
+        buffer.start("@T 10.0 1.0");
+        buffer.push("@F");
+        // As `head` starts: `/dev/null`, then the host counters, then a cgroup without
+        // processes, so no `net/dev` header separates the two.
+        buffer.push("==> /dev/null <==");
+        buffer.push("==> /proc/net/dev <==");
+        buffer.push(" eth0: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0");
+        buffer.push("==> /sys/fs/cgroup/init.scope/cpu.stat <==");
+        buffer.push("usage_usec 1");
+        for (i, rel) in (0..).zip(&rels) {
+            cgroup(&mut buffer, rel, 100 + i * 2);
+        }
+        let (text, omitted) = buffer.finish();
+        assert!(text.len() <= MAX_CGROUP_BYTES + 8, "{}", text.len());
+        let tick = parse_cgroup_tick(&text).expect("framing intact");
+        assert_ne!(tick.host_net, Vec::new());
+        assert!(omitted > 0);
+        assert_eq!(tick.cgroups.len() + omitted, rels.len() + 1);
+
+        let kept: Vec<&str> = tick.cgroups.iter().map(|c| c.id.as_str()).collect();
+        for rel in rels.iter().filter(|r| !r.starts_with("lxc.payload.app/")) {
+            assert!(kept.contains(&format!("/{rel}").as_str()), "lost {rel}");
+        }
+        // The flooding subtree gets the rest of the budget, in listing order.
+        assert!(kept.contains(&"/lxc.payload.app/c0000"));
+        assert!(!kept.contains(&"/lxc.payload.app/c5999"));
+        assert!(kept.len() > 1000, "{}", kept.len());
+    }
+
+    #[test]
+    fn owners_are_the_first_cgroup_below_the_slices() {
+        for (rel, owner) in [
+            ("system.slice", "system.slice"),
+            ("system.slice/a.service/x", "system.slice/a.service"),
+            ("lxc.payload.app/system.slice/a.service", "lxc.payload.app"),
+            (
+                "user.slice/user-1.slice/user@1.service/app.slice/a.scope",
+                "user.slice/user-1.slice/user@1.service",
+            ),
+        ] {
+            assert_eq!(cgroup_owner(rel), owner);
+        }
+    }
+
+    /// A tick with a host namespace cgroup (PID 10), an isolated one (20), one of unknown
+    /// namespace (30) and the one of PID 1, each with several interfaces.
+    fn netns_tick(uptime: u32) -> String {
+        let mut net = String::from(
+            "Inter-|   Receive                                                |  Transmit\n \
+             face |bytes    packets errs drop fifo frame compressed multicast|bytes\n",
+        );
+        for i in 0..20 {
+            let bytes = u64::from(uptime) * 100 + i;
+            let _ = writeln!(net, "veth{i}: {bytes} 1 0 0 0 0 0 0 {bytes} 1 0 0 0 0 0 0");
+        }
+        let mut raw = format!(
+            "@T {uptime}.0 1.0\nN 1 net:[1]\nN 10 net:[1]\nN 20 net:[2]\nN 1 net:[1]\n@F\n\
+             ==> /proc/net/dev <==\n{net}"
+        );
+        for pid in [10, 20, 30, 1] {
+            let _ = write!(
+                raw,
+                "==> /proc/{pid}/net/dev <==\n{net}\
+                 ==> /sys/fs/cgroup/system.slice/s{pid}.service/cgroup.procs <==\n{pid}\n"
+            );
+        }
+        raw.push_str("@E\n");
+        raw
+    }
+
+    fn filtered(raw: &str) -> String {
+        let mut buffer = CgroupTickBuffer::default();
+        for line in raw.lines() {
+            if line.starts_with("@T ") {
+                buffer.start(line);
+            } else if line != "@E" {
+                buffer.push(line);
+            }
+        }
+        buffer.finish().0
+    }
+
+    #[test]
+    fn host_namespace_net_dev_copies_are_cut_to_one_interface() {
+        let parse = |text: &str| parse_cgroup_tick(text).expect("tick");
+        let (raw_prev, raw_cur) = (netns_tick(10), netns_tick(12));
+        let (prev, cur) = (parse(&filtered(&raw_prev)), parse(&filtered(&raw_cur)));
+
+        assert_eq!(cur.pid_net[&10].len(), 1);
+        assert_eq!(cur.pid_net[&20].len(), 20);
+        assert_eq!(cur.pid_net[&30].len(), 20);
+        assert_eq!(cur.pid_net[&1].len(), 20);
+        assert_eq!(cur.host_net.len(), 20);
+        let samples = diff_cgroups(&prev, &cur);
+        assert_eq!(samples, diff_cgroups(&parse(&raw_prev), &parse(&raw_cur)));
+        assert_eq!(samples.len(), 4);
     }
 }
