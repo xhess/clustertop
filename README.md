@@ -51,7 +51,7 @@ Rust, static musl binary. Cargo workspace in [`crates/`](crates): `ct-proto`, `c
 - Issues are plain markdown: `issues/` (open), `issues/closed/`, `issues/plans/`. See [`issues/README.md`](issues/README.md).
 - Commits use prefixes `feat|fix|doc|chore|refactor|test|ci|perf|style`, enforced by `.githooks/commit-msg` (run `scripts/install-hooks.sh` once).
 - Versions: `vYYYY.MM.major.minor` git tags, see [`docs/versioning.md`](docs/versioning.md). Releases tracked in [`RELEASES.md`](RELEASES.md), cut with `scripts/release.sh`.
-- Packaging (musl tarball, .deb, Arch PKGBUILD) and Ansible deployment live outside the program core (ADR 0008); see [`ansible/`](ansible).
+- Packaging (musl tarball, .deb, Arch PKGBUILD, [`packaging/`](packaging/README.md)) and Ansible deployment ([`ansible/`](ansible)) live outside the program core (ADR 0008).
 
 ## Keys
 | Key | Action |
@@ -70,4 +70,4 @@ Rust, static musl binary. Cargo workspace in [`crates/`](crates): `ct-proto`, `c
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Keep the [NOTICE](NOTICE) file when redistributing.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Keep the [NOTICE](NOTICE) file when redistributing. Packages include the licenses of linked third-party code in `THIRD-PARTY-LICENSES`.

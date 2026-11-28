@@ -1,0 +1,21 @@
+# shellcheck shell=bash
+# pacman hooks create the agent user (sysusers) and reload systemd.
+
+post_install() {
+  echo 'Optional Tier 2 agent: systemctl enable --now clustertop-agent.socket'
+  echo 'Group "clustertop" may read the process metadata of all users.'
+}
+
+post_upgrade() {
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    systemctl try-restart clustertop-agent.service || true
+  fi
+}
+
+pre_remove() {
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now clustertop-agent.socket || true
+    systemctl stop clustertop-agent.service || true
+  fi
+}

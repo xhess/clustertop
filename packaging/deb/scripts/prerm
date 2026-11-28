@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stop and disable the agent before its units are removed.
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now clustertop-agent.socket || true
+    systemctl stop clustertop-agent.service || true
+fi
