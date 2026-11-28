@@ -2983,7 +2983,9 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
     let (items, selectable) = build_cgroup_display_items(state);
-    let title = containers_panel_title(state, &visible_nodes(state), selectable.len());
+    // The nodes the rows come from: `visible_nodes` is empty on this tab.
+    let all_nodes = all_nodes_ordered(state);
+    let title = containers_panel_title(state, &all_nodes, selectable.len());
 
     let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
@@ -3022,7 +3024,6 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let max_rows = usize::from(inner.height.saturating_sub(1));
     if items.is_empty() && max_rows > 0 {
-        let all_nodes = all_nodes_ordered(state);
         let msg = empty_cgroups_message(state, &all_nodes);
         lines.push(Line::from(Span::styled(msg, muted_style)));
         ui::render_lines(frame, inner, lines);

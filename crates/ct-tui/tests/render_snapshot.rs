@@ -2868,3 +2868,20 @@ fn panel_titles_say_how_many_entries_a_scan_omitted() {
     });
     assert!(!render_to_string(&state, 120, 40).contains("omitted"));
 }
+
+#[test]
+fn containers_tab_title_says_how_many_cgroups_a_scan_omitted() {
+    let mut state = sample_cgroups_state();
+    assert!(state.is_containers_tab());
+    assert!(!render_to_string(&state, 140, 30).contains("omitted"));
+
+    for (node, omitted) in [("node-a", 40), ("node-b", 5)] {
+        state.apply_event(NodeEvent::Cgroups {
+            node: NodeId::new(node),
+            cgroups: side_pane_sample_cgroups(),
+            omitted,
+        });
+    }
+    let screen = render_to_string(&state, 140, 30);
+    assert!(screen.contains("45 omitted) [grp:"), "{screen}");
+}
