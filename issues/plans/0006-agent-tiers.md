@@ -30,7 +30,7 @@ Better data and lower overhead when `clustertop` is installed remotely: Tier 1 `
 - [x] `agent --serve` with socket activation, multi-client.
 - [x] `agent --connect` / `--auto` bridge.
 - [x] systemd units + sysusers in `packaging/systemd/`, documented in README.
-- [ ] Tier badge in UI. `UP (TierN)` already shows the active tier; still open: the "agent too old/new" badge on fallback (`connect_node` returns the `FallbackReason`, nothing surfaces it in the UI yet).
+- [x] Tier badge in UI: `UP (TierN)` and "agent too old/new" on fallback.
 - [ ] Scans over the agent: `Subscribe.scans` and `Msg::Processes`/`Msg::Cgroups` exist in the protocol, but `Welcome.caps` announces `processes=false, cgroups=false` and the client keeps the separate Tier 0 scan sessions. Needs the agent-side process/cgroup collectors and sharing one agent connection between the sample and scan managers.
 
 ## Testing
@@ -42,7 +42,7 @@ Protocol round-trip and version-skew tests. Agent tests against the local `/proc
 
 ## Implementation notes (2026-11-23)
 Deviations from the design above, all recorded here because the ADRs do not cover them:
-- **`PrivateNetwork=` is not set** in `clustertop-agent.service`. `/proc/net/dev` is per network namespace, so a private namespace would make Tier 2 report only `lo`. The same guarantee ("no network port, no outgoing connections") comes from `RestrictAddressFamilies=AF_UNIX` + `IPAddressDeny=any`. Needs maintainer confirmation (ADR 0007 lists `PrivateNetwork`).
+- **`PrivateNetwork=` is not set** in `clustertop-agent.service`. `/proc/net/dev` is per network namespace, so a private namespace would make Tier 2 report only `lo`. The same guarantee ("no network port, no outgoing connections") comes from `RestrictAddressFamilies=AF_UNIX` + `IPAddressDeny=any`. Accepted in ADR 0011 (amends ADR 0007).
 - **`TasksMax=48`** instead of 16: the daemon uses one thread per client, up to 32 clients, plus the acceptor.
 - **Socket activation uses the `listenfd` crate.** `unsafe_code = forbid` rules out adopting fd 3 ourselves; `listenfd` parses `LISTEN_PID`/`LISTEN_FDS` and does not link libsystemd.
 - `agent --serve --socket PATH` binds its own socket (temp name, chmod 0660, atomic rename) for use without systemd and in tests; `--connect`/`--auto` take `--socket PATH` too (default `/run/clustertop/agent.sock`).
