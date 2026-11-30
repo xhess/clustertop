@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.20 (2026-11-30)
+
+### Features
+- feat(tui): show the version of a node's agent
+
 ## v2026.11.0.19 (2026-11-28)
 
 ### Fixes

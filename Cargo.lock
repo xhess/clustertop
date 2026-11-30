@@ -139,7 +139,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "clustertop"
-version = "2026.11.19"
+version = "2026.11.20"
 dependencies = [
  "clap",
  "ct-agent",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "ct-agent"
-version = "2026.11.19"
+version = "2026.11.20"
 dependencies = [
  "ct-collect",
  "ct-proto",
@@ -229,14 +229,14 @@ dependencies = [
 
 [[package]]
 name = "ct-collect"
-version = "2026.11.19"
+version = "2026.11.20"
 dependencies = [
  "ct-proto",
 ]
 
 [[package]]
 name = "ct-proto"
-version = "2026.11.19"
+version = "2026.11.20"
 dependencies = [
  "postcard",
  "serde",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "ct-tui"
-version = "2026.11.19"
+version = "2026.11.20"
 dependencies = [
  "crossterm",
  "ct-proto",
