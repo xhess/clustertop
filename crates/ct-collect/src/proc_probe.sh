@@ -128,7 +128,9 @@
             while ((getline cl < cfile) > 0) {
                 if (cl ~ /^0::/) {
                     sub(/^0::/, "", cl)
-                    printf "G %s\t%s\n", pid, cl
+                    # The slash, which the client drops, keeps a final CR of the name
+                    # from being taken for a line ending (#0015).
+                    printf "G %s\t%s/\n", pid, cl
                     break
                 }
             }

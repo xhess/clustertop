@@ -300,7 +300,8 @@ fn read_proc_tick(roots: &Roots) -> Option<RawProcTick> {
                     uid,
                     &stat_text,
                     &String::from_utf8_lossy(&cmdline),
-                    cgroup_text.lines().find_map(|l| l.strip_prefix("0::")),
+                    // Not `lines`, which would take a final CR off the name.
+                    cgroup_text.split('\n').find_map(|l| l.strip_prefix("0::")),
                 );
             }
         }
@@ -816,6 +817,52 @@ mod tests {
         let ids: Vec<&str> = tick.cgroups.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, names.map(|n| format!("/system.slice/{n}")));
         assert!(tick.cgroups.iter().all(|c| c.cpu_usage_usec == 7));
+    }
+
+    /// Sibling names differing only in whitespace are different cgroups (#0015).
+    #[test]
+    fn whitespace_in_cgroup_names_is_preserved() {
+        let t = Tree::new("space");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.write("proc/self/auxv", &auxv(&[(AT_PAGESZ, 4096)]));
+        let names = ["x.service", "x.service ", "x.service\r", "x.service\t"];
+        for (name, pids) in names.iter().zip(1..) {
+            let dir = format!("system.slice/{name}");
+            t.cgroup(&dir, None, pids);
+        }
+        t.process(10, 100, b"app");
+        t.write("proc/10/cgroup", b"0::/system.slice/x.service\r\n");
+        let source = Arc::new(ScanSource::new(t.roots()));
+
+        let mut scan = CgroupScanner::new(Arc::clone(&source));
+        let Poll::Ready(Some(tick)) = scan.snapshot(Duration::ZERO) else {
+            panic!("no snapshot");
+        };
+        let found: Vec<(&str, u64)> = tick
+            .cgroups
+            .iter()
+            .map(|c| (c.id.as_str(), c.cpu_usage_usec))
+            .collect();
+        let mut expected: Vec<(String, u64)> = names
+            .iter()
+            .zip(1..)
+            .map(|(name, usec)| (format!("/system.slice/{name}"), usec))
+            .collect();
+        expected.sort();
+        assert_eq!(
+            found,
+            expected
+                .iter()
+                .map(|(id, usec)| (id.as_str(), *usec))
+                .collect::<Vec<_>>()
+        );
+
+        let mut procs = ProcessScanner::new(source);
+        let samples = processes(&mut procs).expect("processes");
+        assert_eq!(
+            samples[0].cgroup.as_ref().map(ct_proto::CgroupId::as_str),
+            Some("/system.slice/x.service\r")
+        );
     }
 
     #[test]

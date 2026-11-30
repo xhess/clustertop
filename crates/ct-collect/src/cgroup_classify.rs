@@ -109,6 +109,8 @@ pub fn classify_cgroup(path: &str) -> Option<CgroupClassification> {
 }
 
 /// Normalizes a cgroup v2 path into its canonical `CgroupId` (`"/..."`).
+///
+/// Every byte of a segment is part of the name, whitespace included.
 #[must_use]
 pub fn canonical_cgroup_id(path: &str) -> CgroupId {
     let segs = normalize_segments(path);
@@ -120,8 +122,7 @@ pub fn canonical_cgroup_id(path: &str) -> CgroupId {
 }
 
 fn normalize_segments(path: &str) -> Vec<&str> {
-    let trimmed = path.trim();
-    let rel = trimmed.strip_prefix("/sys/fs/cgroup").unwrap_or(trimmed);
+    let rel = path.strip_prefix("/sys/fs/cgroup").unwrap_or(path);
     rel.split('/').filter(|s| !s.is_empty()).collect()
 }
 
@@ -340,6 +341,32 @@ mod tests {
             },
         ];
         check_cases(&cases);
+    }
+
+    #[test]
+    fn whitespace_is_part_of_the_name() {
+        let cases = [
+            // Not a unit: the name does not end in `.service`.
+            Case {
+                path: "/system.slice/sshd.service ",
+                expected: None,
+            },
+            Case {
+                path: "/lxc.payload.web-01 ",
+                expected: Some((CgroupKind::IncusLxc, "web-01 ", None, None)),
+            },
+            Case {
+                path: "/lxc.payload.app-01 /system.slice/ nginx.service",
+                expected: Some((
+                    CgroupKind::SystemdUnit,
+                    " nginx.service",
+                    None,
+                    Some("/lxc.payload.app-01 "),
+                )),
+            },
+        ];
+        check_cases(&cases);
+        assert_eq!(canonical_cgroup_id("/a /b\t").as_str(), "/a /b\t");
     }
 
     #[test]

@@ -198,8 +198,7 @@ fn parse_cgroup_line(rest: &str, cgroup_map: &mut HashMap<u32, CgroupId>) {
 }
 
 fn process_cgroup_id(path: &str) -> Option<CgroupId> {
-    let trimmed = path.trim();
-    (!trimmed.is_empty()).then(|| canonical_cgroup_id(trimmed))
+    (!path.is_empty()).then(|| canonical_cgroup_id(path))
 }
 
 fn parse_t_marker(
