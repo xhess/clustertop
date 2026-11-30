@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.22 (2026-11-30)
+
+### Fixes
+- fix(packaging): remove the agent socket file when the socket stops
+
 ## v2026.11.0.21 (2026-11-30)
 
 ### Fixes
