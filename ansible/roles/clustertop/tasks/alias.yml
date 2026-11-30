@@ -15,8 +15,11 @@
         clustertop_ct.stat.lnk_target == 'clustertop')
     fail_msg: /usr/bin/ct exists and is not a link to clustertop.
 
+# Check mode installs nothing, so on a fresh node the link target is missing;
+# force accepts that there. A real run still requires the target.
 - name: Create the ct alias
   ansible.builtin.file:
     src: clustertop
     dest: /usr/bin/ct
     state: link
+    force: "{{ ansible_check_mode }}"
