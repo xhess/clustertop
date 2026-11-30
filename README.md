@@ -39,6 +39,8 @@ systemctl enable --now clustertop-agent.socket
 usermod -aG clustertop <ssh-user>      # group membership = may read all process metadata (ADR 0007)
 ```
 
+After copying newer units, run `systemctl daemon-reload`. Before removing them, run `systemctl disable --now clustertop-agent.socket`, which also stops the daemon and removes the socket file.
+
 The daemon runs as user `clustertop` with only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`, serves a closed read-only protocol on `/run/clustertop/agent.sock` (mode 0660, group `clustertop`), has no network listener and exits after 60 s without clients.
 
 The binary is installed as `clustertop`; `ct` is an optional symlink (ADR 0008).

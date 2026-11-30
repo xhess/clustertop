@@ -14,6 +14,8 @@ SocketMode=0660
 # Parent directory /run/clustertop: traversable by everyone; the socket mode above
 # is the access control.
 DirectoryMode=0755
+# Do not leave the socket file behind when the unit stops (package removal).
+RemoveOnStop=yes
 
 [Install]
 WantedBy=sockets.target

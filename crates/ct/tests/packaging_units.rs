@@ -40,6 +40,8 @@ fn socket_is_unix_only_with_a_defined_group_and_mode() {
     assert_eq!(values(&s, "SocketUser"), ["root"]);
     assert_eq!(values(&s, "SocketGroup"), ["clustertop"]);
     assert_eq!(values(&s, "SocketMode"), ["0660"]);
+    // No socket file may outlive the unit (issue 0021).
+    assert_eq!(values(&s, "RemoveOnStop"), ["yes"]);
 }
 
 #[test]
