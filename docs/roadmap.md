@@ -11,8 +11,9 @@ flowchart LR
 ```
 
 ## Order of open issues (proposal, 2026-11-30)
-1. 0033 together with the first protocol version bump (0024).
-2. Before publishing: 0034. Low priority: 0027, 0035.
+1. 0036 (agent memory, independent).
+2. 0033 together with the first protocol version bump (0024).
+3. Before publishing: 0034. Low priority: 0027, 0035.
 
 Manual tests by the maintainer: 0002, 0006.
 

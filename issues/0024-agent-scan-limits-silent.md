@@ -2,6 +2,7 @@
 - Status: open
 - Type: bug
 - Opened: 2026-11-28
+- Plan: [plans/0024-scan-limits-and-protocol-2.md](plans/0024-scan-limits-and-protocol-2.md)
 ## Description
 From reading `crates/ct-agent/src/scan.rs`, not run:
 - `encode_capped` halves a process or cgroup list until the frame fits 1 MiB, keeping the busiest. The client is not told (Tier 0 shows an "omitted" count since #0020), and one user's busy processes can push out all others.
@@ -11,3 +12,7 @@ From reading `crates/ct-agent/src/scan.rs`, not run:
 - The client can tell that an agent list is incomplete (needs a protocol version change).
 - One user cannot push all other users out of the list.
 - Memory of a process scan is bounded.
+## Notes
+- Decided by the maintainer (2026-11-30): the limits are shared per owner (systemd user slice, else container, else UID); 512 KiB scan frames and a 1 MiB process budget, keeping `MemoryMax=64M` and 32 clients, to be measured; protocol 1 is kept as ADR 0009 says.
+- Limits of the owner rule (accepted, to be documented): see the plan, "Who shares the limits".
+- The cgroup baseline memory overrun is a separate bug, [0036](0036-agent-cgroup-baselines-exceed-memory.md), fixed first.
