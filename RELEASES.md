@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.25 (2026-11-30)
+
+### Fixes
+- fix(tui): show a tab as a space
+
 ## v2026.11.0.24 (2026-11-30)
 
 ### Fixes
