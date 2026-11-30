@@ -1,6 +1,6 @@
 # shellcheck shell=sh
 {
-    for ct_tool in awk grep tr; do
+    for ct_tool in awk head tr; do
         command -v "$ct_tool" >/dev/null 2>&1 || exit 1
     done
     : "${CT_INTERVAL:=2}"
@@ -24,37 +24,47 @@
         0* | 1 | 1.*) ;;
         *) ct_gap=1 ;;
     esac
-    # The first 256 lines of each command line file, behind its path.
-    ct_grep() {
-        LC_ALL=C grep -a -H -m 256 '' "$@" 2>/dev/null
+    # 256 slashes. In a path they make the header `head` prints for it longer than 256
+    # bytes, so it cannot occur in the first 256 bytes of a command line.
+    ct_long=////////////////
+    ct_long=$ct_long$ct_long$ct_long$ct_long
+    ct_long=$ct_long$ct_long$ct_long$ct_long
+    # The first 256 bytes of each file behind its header, however long the command line
+    # is (#0019). The final /dev/null closes the last one.
+    ct_head() {
+        LC_ALL=C head -c 256 "$@" "/dev${ct_long}null" 2>/dev/null
     }
-    # One `grep` for all files. On a node with so many processes that it cannot be
-    # executed (status 126: the kernel's argument limit), batches of 500 (#0023). Not
-    # always batches: growing "$@" file by file is slow in some shells.
+    # One `head` for all command line files. On a node with so many processes that it
+    # cannot be executed (status 126: the kernel's argument limit), one per last digit of
+    # the PID, or per last two. The shell splits by glob; "$@" grown file by file would
+    # be slow (#0023).
     ct_cmdlines() {
-        ct_grep /dev/null /proc/[0-9]*/cmdline
+        ct_head /proc$ct_long[0-9]*/cmdline
         [ "$?" -ge 126 ] || return 0
-        set -- /dev/null
-        for ct_p in /proc/[0-9]*; do
-            set -- "$@" "$ct_p/cmdline"
-            [ "$#" -gt 500 ] || continue
-            ct_grep "$@"
-            set -- /dev/null
+        for ct_d in 0 1 2 3 4 5 6 7 8 9; do
+            ct_head /proc$ct_long$ct_d/cmdline /proc$ct_long[0-9]*$ct_d/cmdline
+            [ "$?" -ge 126 ] || continue
+            ct_head /proc$ct_long$ct_d/cmdline
+            for ct_e in 0 1 2 3 4 5 6 7 8 9; do
+                ct_head /proc$ct_long$ct_e$ct_d/cmdline \
+                    /proc$ct_long[0-9]*$ct_e$ct_d/cmdline
+            done
         done
-        ct_grep "$@"
     }
     printf 'CTPROCPROBE 2\n'
     while :; do
         # Any local user chooses the bytes of cmdline and comm, newlines included, so no
-        # line may start with them. grep prefixes every line of every cmdline with its
-        # path; awk joins the lines of a file again (first 256 bytes). Those span at most
-        # 256 lines, so -m stops a flood of newlines before each one gets a prefix.
+        # line may start with them. A header is a "==> " line longer than 256 bytes; awk
+        # takes every other line after that of a cmdline file as its content, whatever it
+        # looks like, and joins them.
         {
             printf '%s\n' /proc/[0-9]*
             ct_cmdlines | tr '\0' ' '
         } | LC_ALL=C awk -v hz="$ct_hz" -v pg="$ct_pg" '
         function flush_cmd() {
-            if (cmd_pid != "") printf "C %s\t%s\n", cmd_pid, cmd
+            if (cmd != "") printf "C %s\t%s\n", cmd_pid, cmd
+            cmd = ""
+            in_cmd = 0
         }
         BEGIN {
             if ((getline up < "/proc/uptime") > 0) {
@@ -70,23 +80,22 @@
             }
             close("/etc/passwd")
         }
-        /^\/proc\/[0-9]+\/cmdline:/ {
-            match($0, /^\/proc\/[0-9]+/)
-            pid = substr($0, 7, RLENGTH - 6)
-            if (pid != cmd_pid) {
-                flush_cmd()
-                cmd_pid = pid
-                cmd = ""
-                sep = ""
-                used = 0
+        length($0) > 256 && /^==> / {
+            flush_cmd()
+            # Only head writes such lines: its path is a cmdline file or /dev/null.
+            if (match($2, /[0-9]+/)) {
+                cmd_pid = substr($2, RSTART, RLENGTH)
+                gap = ""
+                in_cmd = 1
             }
-            seg = substr($0, index($0, ":") + 1)
-            if (used < 256) cmd = cmd sep substr(seg, 1, 256 - used)
-            used += length(seg) + 1
-            sep = " "
             next
         }
-        {
+        in_cmd {
+            cmd = cmd gap $0
+            gap = " "
+            next
+        }
+        /^\/proc\/[0-9]+$/ {
             dir = $0
             sfile = dir "/stat"
             if ((getline stat_line < sfile) <= 0) {

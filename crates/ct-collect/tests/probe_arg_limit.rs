@@ -31,7 +31,7 @@ impl Drop for TempDir {
     }
 }
 
-/// `sh`, and busybox `sh` with busybox `head` and `grep` where there is one.
+/// `sh`, and busybox `sh` with busybox `head` and `awk` where there is one.
 fn shells(dir: &Path) -> Vec<(Vec<String>, String)> {
     let path = std::env::var("PATH").unwrap_or_default();
     let mut shells = vec![(vec!["sh".to_owned()], path.clone())];
@@ -43,7 +43,7 @@ fn shells(dir: &Path) -> Vec<(Vec<String>, String)> {
     if let Some(busybox) = candidates.iter().find(|p| Path::new(p).exists()) {
         let applets = dir.join("applets");
         fs::create_dir_all(&applets).expect("applets");
-        for applet in ["head", "grep"] {
+        for applet in ["head", "awk"] {
             std::os::unix::fs::symlink(busybox, applets.join(applet)).expect("symlink");
         }
         shells.push((
@@ -218,30 +218,83 @@ fn failing_cgroup_batches_keep_the_host_counters() {
     }
 }
 
-/// The command line files are listed 8000 times over: about 190 KiB of arguments, as
-/// tens of thousands of processes would need.
+/// How often the probe reports the command line of `pid`, run once under `wrapper`.
+fn command_lines_of(pid: u32, wrapper: &str, shell: &[String], path: &str, script: &str) -> usize {
+    let script = script.replace("sleep \"$ct_gap\" || exit 0", "exit 0");
+    let output = run(wrapper, shell, path, &script);
+    let prefix = format!("C {pid}\t");
+    String::from_utf8_lossy(&output)
+        .lines()
+        .filter(|l| l.starts_with(&prefix))
+        .count()
+}
+
+/// A large environment leaves less than 28 KiB of the 128 KiB for arguments, too little
+/// for the command line files of about a hundred processes in one `exec`.
 #[test]
 fn proc_probe_reads_command_lines_beyond_one_exec() {
+    const PADDED: &str = "ulimit -s 512 && CT_PAD=$(printf '%0100000d' 0) exec env \"$@\"";
     let dir = TempDir::new("proc");
     let pid = std::process::id();
-    let (all, each) = ("/proc/[0-9]*/cmdline", "for ct_p in /proc/[0-9]*");
-    assert!(PROC_PROBE_SCRIPT.contains(all) && PROC_PROBE_SCRIPT.contains(each));
-    let script = PROC_PROBE_SCRIPT
-        .replace(all, &format!("/proc/{pid}/cmdline ").repeat(8000))
-        .replace(
-            each,
-            &format!("for ct_p in{}", format!(" /proc/{pid}").repeat(8000)),
-        )
-        .replace("sleep \"$ct_gap\" || exit 0", "exit 0");
+    // Enough processes to exceed the limit, whatever else runs here.
+    let sleepers: Vec<_> = (0..100)
+        .map(|_| Command::new("sleep").arg("30").spawn().expect("sleep"))
+        .collect();
 
     for (shell, path) in shells(&dir.0) {
-        let output = run(SMALL_ARG_MAX, &shell, &path, &script);
-        let text = String::from_utf8_lossy(&output);
-        let prefix = format!("C {pid}\t");
-        assert_eq!(
-            text.lines().filter(|l| l.starts_with(&prefix)).count(),
-            1,
-            "{shell:?}"
+        // `env` passes the padding on: a shell need not export what it was given.
+        let found = command_lines_of(pid, PADDED, &shell, &path, PROC_PROBE_SCRIPT);
+        assert_eq!(found, 1, "{shell:?}");
+    }
+    for mut sleeper in sleepers {
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+}
+
+/// Both levels of splitting by PID: every command line once. The probe reads a made-up
+/// tree, so the calls do not depend on the processes of this host.
+#[test]
+fn proc_probe_splits_command_lines_by_pid() {
+    let dir = TempDir::new("split");
+    // 1..=19 and 100..=199: at most 12 files share a last digit, 2 the last two.
+    let pids: Vec<u32> = (1..20).chain(100..200).collect();
+    for pid in &pids {
+        let process = dir.0.join(format!("proc/{pid}"));
+        fs::create_dir_all(&process).expect("process dir");
+        fs::write(process.join("cmdline"), format!("app\0{pid}\0")).expect("cmdline");
+    }
+    let expected: Vec<String> = pids.iter().map(|p| format!("C {p}\tapp {p} ")).collect();
+    // Relative to `dir`, whose own digits would otherwise be read as the PID.
+    let probe = PROC_PROBE_SCRIPT
+        .replace("/proc$ct_long", "proc$ct_long")
+        .replace("sleep \"$ct_gap\" || exit 0", "exit 0");
+    let calls = dir.0.join("calls");
+    let wrapper = format!("cd '{}' && exec \"$@\"", dir.0.display());
+    let shells = shells(&dir.0);
+
+    // The largest `$#` that `head` accepts (options and closing file included), and the
+    // calls that then succeed: one; one per last digit; per last digit one for the
+    // single-digit PID and one per last two digits.
+    for (limit, succeeding) in [(1000, 1), (20, 10), (8, 110)] {
+        // `head` as it behaves when it cannot be executed with more arguments.
+        let script = format!(
+            "head() {{ [ $# -le {limit} ] || return 126; echo >>calls; command head \"$@\"; }}\n{probe}"
         );
+        for (shell, path) in &shells {
+            let _ = fs::remove_file(&calls);
+            let output = run(&wrapper, shell, path, &script);
+            let text = String::from_utf8_lossy(&output);
+            let mut seen: Vec<&str> = text.lines().filter(|l| l.starts_with("C ")).collect();
+            seen.sort_by_key(|l| {
+                l[2..]
+                    .split('\t')
+                    .next()
+                    .and_then(|p| p.parse::<u32>().ok())
+            });
+            assert_eq!(seen, expected, "{shell:?} {limit}");
+            let made = fs::read_to_string(&calls).expect("calls").lines().count();
+            assert_eq!(made, succeeding, "{shell:?} {limit}");
+        }
     }
 }

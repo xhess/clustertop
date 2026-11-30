@@ -9,10 +9,10 @@ There are three probe scripts (`probe.sh` for the system, `proc_probe.sh` for pr
 
 ## Constraints
 - POSIX sh only: no bash-isms (`[[ ]]`, arrays, `local` is tolerated by dash/busybox but avoid relying on it), no `$RANDOM`, no `printf %q`.
-- Allowed tools: shell builtins, `head`, `sleep`, `printf`; `readlink` (cgroup probe, optional); `awk`, `grep`, `tr` and `getconf` (process probe; `getconf` optional). Anything else needs a reason in the commit body. Check for required tools at startup. Do not rely on fractional `sleep`; probe for it once at startup. Parse client-side; use `awk`/`grep`/`tr` only where framing needs it.
+- Allowed tools: shell builtins, `head`, `sleep`, `printf`; `readlink` (cgroup probe, optional); `awk`, `tr` and `getconf` (process probe; `getconf` optional). Anything else needs a reason in the commit body. Check for required tools at startup. Do not rely on fractional `sleep`; probe for it once at startup. Parse client-side; use `awk`/`tr` only where framing needs it.
 - Must work with GNU and busybox tools; `awk` implementations differ on NUL bytes, so translate them before `awk` sees them.
 - Minimise forks per tick: read many files with one `cat` (e.g. `cat /proc/[0-9]*/stat 2>/dev/null`), never a loop forking per PID.
-- No external command may get a file list that grows with the node: the kernel limits the arguments of one `exec` (at least 128 KiB). `printf` and `for` expand globs inside the shell and are safe. The cgroup probe gives `head` batches by size; the process probe falls back to batches when its single `grep` cannot be executed. Mind that growing `"$@"` item by item is slow in some shells, so keep batches small (#0023).
+- No external command may get a file list that grows with the node: the kernel limits the arguments of one `exec` (at least 128 KiB). `printf` and `for` expand globs inside the shell and are safe. The cgroup probe gives `head` batches by size; the process probe splits its single `head` by globs over the last PID digits when it cannot be executed. Mind that growing `"$@"` item by item is slow in some shells, so keep batches small (#0023).
 - Process scan only when the client requests it (control line on stdin or restart with a flag).
 - Tolerate missing files and permission errors silently (`2>/dev/null`); the client marks data `n/a`.
 - Read-only: never write, never `kill`, never touch anything outside `/proc`, `/sys/fs/cgroup`, `/sys/class/net`, `/etc/os-release`, `/etc/passwd`.
@@ -27,9 +27,10 @@ There are three probe scripts (`probe.sh` for the system, `proc_probe.sh` for pr
 
 ## Process-controlled bytes
 Any local user chooses `cmdline` and `comm`; delegated users and containers choose cgroup and interface names. Such bytes must never be able to start a line, or they forge headers, ticks and entries (issues #0016, #0018).
-- Every line carrying process-controlled content starts with a fixed prefix added by the probe (`C <pid>\t...`, `grep -H` paths). Never print such files raw between `==> path <==` headers.
+- Every line carrying process-controlled content starts with a fixed prefix added by the probe (`C <pid>\t...`). `grep -H` paths serve the same purpose. Never pass such files on raw between `==> path <==` headers: they can imitate a header.
+- The one exception inside the node: the process probe feeds `head -c 256` output to its own `awk`, with paths spelled so (256 extra slashes) that every real header is longer than any content (#0019). `awk` treats only such lines as headers.
 - A file that may contain newlines (`comm` in `stat`, `cmdline`) is read whole and joined into one line. Newlines and NULs become spaces; the agent applies the same rule.
-- Bound the cost at the source: cap bytes, and cap lines (`grep -m`) before each line gets a prefix.
+- Bound the cost at the source: read no more than needed (`head -c`), so that no tool works through a whole command line (#0019). A line limit (`grep -m`) does not bound bytes.
 - Names that become `head` headers must not contain newlines: skip them.
 - Agent code builds the parsed structures directly (`ProcTickBuilder`, `CgroupTickBuilder`), never text to be parsed.
 - Test with hostile values against the real probe (`tests/proc_probe_forgery.rs`, `tests/cgroup_quoted_paths.rs`).

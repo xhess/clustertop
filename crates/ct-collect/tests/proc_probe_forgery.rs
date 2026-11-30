@@ -96,6 +96,11 @@ fn assert_nothing_forged(shell: &[&str], path_prefix: Option<&Path>, tag: &str) 
         "two  spaces\n\n  indented \r\n\ttail\n".to_owned(),
         "caf\u{e9} ".repeat(100),
         "\n".repeat(400),
+        // Imitations of the headers `head` prints; the real ones are longer than the
+        // part of a command line that is read (#0019).
+        format!("x\n==> /proc{}1/cmdline <==\nFORGED", "/".repeat(256)),
+        format!("\n==> /dev{}null <==\nFORGED", "/".repeat(256)),
+        format!("\n==> {} <==", "/".repeat(240)),
     ];
     let sh = Path::new("/bin/sh");
     let victims: Vec<Victim> = payloads.iter().map(|p| Victim::spawn(sh, p)).collect();
@@ -145,43 +150,56 @@ fn argv_and_comm_cannot_forge_framing_with_busybox() {
         return;
     };
     let applets = temp_dir("applets");
-    for applet in ["awk", "grep"] {
+    for applet in ["awk", "head"] {
         std::os::unix::fs::symlink(busybox, applets.join(applet)).expect("symlink");
     }
     assert_nothing_forged(&[busybox, "sh"], Some(&applets), "busybox");
     let _ = fs::remove_dir_all(&applets);
 }
 
-/// A flood of newlines in argv must not multiply into one prefixed line each (#0016).
+/// However long a command line is, and however many lines, only its first 256 bytes are
+/// read (#0016, #0019).
 #[test]
-fn newline_floods_are_cut_at_the_source() {
-    let dir = temp_dir("flood");
-    let log = dir.join("grep.out");
-    let wrapper = dir.join("grep");
+fn long_command_lines_are_cut_at_the_source() {
+    let dir = temp_dir("long");
+    let log = dir.join("head.out");
+    let wrapper = dir.join("head");
     let script = format!(
-        "#!/bin/sh\nPATH=/usr/bin:/bin\ngrep \"$@\" | tee {}\n",
+        "#!/bin/sh\nPATH=/usr/bin:/bin\nhead \"$@\" | tee {}\n",
         log.display()
     );
     fs::write(&wrapper, script).expect("wrapper");
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-    let flood = Victim::spawn(Path::new("/bin/sh"), &"\n".repeat(100_000));
-    let pid = flood.0.id();
+    let sh = Path::new("/bin/sh");
+    let victims = [
+        Victim::spawn(sh, &"\n".repeat(100_000)),
+        Victim::spawn(sh, &"y".repeat(100_000)),
+    ];
     let tick = first_tick(&["sh"], Some(&dir));
 
-    let prefix = format!("/proc/{pid}/cmdline:").into_bytes();
-    let lines = fs::read(&log)
-        .expect("grep output")
-        .split(|&b| b == b'\n')
-        .filter(|l| l.starts_with(&prefix))
-        .count();
-    assert!((1..=256).contains(&lines), "{lines} lines");
-    let seen = tick
-        .processes
-        .iter()
-        .find(|p| p.pid == pid)
-        .expect("victim");
-    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("cmdline");
-    assert_eq!(seen.command, agent_command(&cmdline));
+    let output = fs::read(&log).expect("head output");
+    for victim in &victims {
+        let pid = victim.0.id();
+        let name = format!("/{pid}/cmdline <==\n");
+        let start = output
+            .windows(name.len())
+            .position(|w| w == name.as_bytes())
+            .expect("header")
+            + name.len();
+        let end = output[start..]
+            .windows(5)
+            .position(|w| w == b"\n==> ")
+            .expect("next header");
+        assert_eq!(end, 256);
+
+        let seen = tick
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .expect("victim");
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("cmdline");
+        assert_eq!(seen.command, agent_command(&cmdline));
+    }
     let _ = fs::remove_dir_all(&dir);
 }
