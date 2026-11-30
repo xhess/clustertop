@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.21 (2026-11-30)
+
+### Fixes
+- fix(ansible): pass check mode with the alias on a fresh host
+
 ## v2026.11.0.20 (2026-11-30)
 
 ### Features
