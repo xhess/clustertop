@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.23 (2026-11-30)
+
+### Fixes
+- fix(packaging): run the socket tests in long build directories
+
 ## v2026.11.0.22 (2026-11-30)
 
 ### Fixes
