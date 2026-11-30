@@ -76,3 +76,4 @@ Deviations from the design above, all recorded here because the ADRs do not cove
 - Real ssh node with `clustertop` installed: `UP (Tier1)`, processes and containers views fill without a second ssh session (except the `docker ps`/`podman ps` name lookup); node without it: `UP (Tier0)`; node with a fish login shell.
 - Throwaway VM/container with systemd: install units + sysusers, `systemctl enable --now clustertop-agent.socket`; non-member of `clustertop` is denied and falls back to Tier 1; member gets `UP (Tier2)`; check no `SIGSYS` under `SystemCallFilter` (journal), `/proc/net/dev` shows real NICs, and `/proc/<pid>/io` of other users is readable (decides whether `CAP_SYS_PTRACE` can be dropped, see Risks).
 - Record the on-host `systemd-analyze security clustertop-agent.service` score.
+- A real older agent (before `v2026.11.0.20` or another release) shows `≠client` in the TUI and the difference in `--once` (#0032 was only checked with tests).

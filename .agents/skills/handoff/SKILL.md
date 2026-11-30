@@ -7,6 +7,8 @@ description: Create or update HANDOFF.md with the current project state and suba
 
 Use this skill when wrapping up a session or preparing a clean restart so the next session starts with minimal context overhead and optimal model/token routing.
 
+`HANDOFF.md` is temporary and may be deleted at any time. Anything that must outlive it does not go only there: put open work and open points into `issues/`, ordering into `docs/roadmap.md`, decisions into `ADR/`.
+
 ## 1. Update `HANDOFF.md`
 
 Write or update `HANDOFF.md` (gitignored, local to this workspace) with four concise sections:

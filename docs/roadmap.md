@@ -10,6 +10,14 @@ flowchart LR
   M3 --> M4["M4 agent tiers + packaging<br/>0006 + 0007 + 0005/0009"]
 ```
 
+## Order of open issues (proposal, 2026-11-30)
+1. 0026, 0021, 0022.
+2. 0019, 0017, 0015.
+3. 0033 together with the first protocol version bump (0024).
+4. Before publishing: 0034. Low priority: 0027.
+
+Manual tests by the maintainer: 0002, 0006.
+
 ## M0: dev baseline (0008)
 MSRV/edition, lints, `scripts/check.sh`, musl target. No feature code. Small; can be one commit.
 
