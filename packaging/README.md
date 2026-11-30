@@ -74,10 +74,9 @@ tools expect an address, so set it for packages you distribute.
 ## Arch package
 
 Copy `arch/` to a build machine and build it with `makepkg`, preferably in a clean chroot.
-`check()` runs the workspace tests **except** two socket test files,
-`crates/ct/tests/agent_socket.rs` and `crates/ct-agent/tests/socket.rs`: below a package build
-directory their socket paths can exceed the unix socket path limit. Each file is skipped as a
-whole. Both still run with `cargo test` in a checkout.
+`check()` runs all workspace tests. The socket tests create their sockets in short temporary
+directories below `TMPDIR` (default `/tmp`), so a long build directory does not matter; a long
+`TMPDIR` would exceed the unix socket path limit.
 
 ## Third-party licenses
 

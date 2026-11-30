@@ -31,27 +31,10 @@ build() {
     --target "$(rustc -vV | sed -n 's/^host: //p')"
 }
 
-# Run all tests of package $1 (in crates/$2) except the test target $3.
-_test_without() {
-  local package=$1 dir=$2 skip=$3 file name tests=()
-  for file in "crates/$dir/tests/"*.rs; do
-    name=${file##*/}
-    name=${name%.rs}
-    [[ $name == "$skip" ]] || tests+=(--test "$name")
-  done
-  cargo test --frozen -p "$package" --lib --bins "${tests[@]}"
-  cargo test --frozen -p "$package" --doc
-}
-
 check() {
   cd "clustertop-$pkgver"
   export CARGO_TARGET_DIR=target
-  # All tests except two socket test targets, crates/ct/tests/agent_socket.rs and
-  # crates/ct-agent/tests/socket.rs: their socket paths below the build directory
-  # can exceed the unix socket path limit.
-  cargo test --frozen --workspace --exclude clustertop --exclude ct-agent
-  _test_without clustertop ct agent_socket
-  _test_without ct-agent ct-agent socket
+  cargo test --frozen --workspace
 }
 
 package_clustertop() {

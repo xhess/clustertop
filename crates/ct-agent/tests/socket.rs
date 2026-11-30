@@ -14,13 +14,17 @@ use ct_agent::{
 use ct_proto::{
     encode_frame, FrameDecoder, Hello, Msg, RejectReason, Scans, Subscribe, PROTOCOL_VERSION,
 };
+use tempfile::TempDir;
 
-fn sock_path(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("agent_socket");
-    std::fs::create_dir_all(&dir).expect("dir");
-    let p = dir.join(name);
-    let _ = std::fs::remove_file(&p);
-    p
+/// A socket path in a fresh temporary directory, removed when the guard drops. Not below
+/// `CARGO_TARGET_TMPDIR`: long build directories exceed the unix socket path limit.
+fn sock_path(name: &str) -> (TempDir, PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix("ct-")
+        .tempdir()
+        .expect("temp dir");
+    let p = dir.path().join(name);
+    (dir, p)
 }
 
 struct Client {
@@ -106,7 +110,7 @@ fn spawn_server(
 
 #[test]
 fn bound_socket_is_0660_and_leaves_no_temp_file() {
-    let path = sock_path("mode.sock");
+    let (_dir, path) = sock_path("mode.sock");
     let _l = bind_socket(&path).expect("bind");
     let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
     assert_eq!(mode & 0o7777, SOCKET_MODE, "mode {mode:o}");
@@ -124,12 +128,12 @@ fn bound_socket_is_0660_and_leaves_no_temp_file() {
 
 #[test]
 fn bind_replaces_a_stale_socket_but_never_a_regular_file() {
-    let path = sock_path("stale.sock");
+    let (_dir, path) = sock_path("stale.sock");
     drop(bind_socket(&path).expect("first bind"));
     // The previous listener is gone; the socket file is stale.
     let _l = bind_socket(&path).expect("rebind over stale socket");
 
-    let file = sock_path("regular.file");
+    let (_file_dir, file) = sock_path("regular.file");
     std::fs::write(&file, b"precious").expect("write");
     let err = bind_socket(&file).expect_err("must refuse");
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
@@ -143,7 +147,7 @@ fn no_activation_environment_means_no_listener() {
 
 #[test]
 fn clients_get_independent_streams() {
-    let path = sock_path("multi.sock");
+    let (_dir, path) = sock_path("multi.sock");
     let server = spawn_server(
         bind_socket(&path).expect("bind"),
         ServeConfig {
@@ -177,7 +181,7 @@ fn clients_get_independent_streams() {
 
 #[test]
 fn clients_beyond_the_limit_are_refused() {
-    let path = sock_path("limit.sock");
+    let (_dir, path) = sock_path("limit.sock");
     let server = spawn_server(
         bind_socket(&path).expect("bind"),
         ServeConfig {
@@ -220,7 +224,7 @@ fn clients_beyond_the_limit_are_refused() {
 
 #[test]
 fn daemon_exits_after_idle_with_no_clients() {
-    let path = sock_path("idle.sock");
+    let (_dir, path) = sock_path("idle.sock");
     let started = Instant::now();
     let server = spawn_server(
         bind_socket(&path).expect("bind"),
@@ -237,7 +241,7 @@ fn daemon_exits_after_idle_with_no_clients() {
 
 #[test]
 fn a_protocol_violation_only_drops_that_client() {
-    let path = sock_path("bad.sock");
+    let (_dir, path) = sock_path("bad.sock");
     let server = spawn_server(
         bind_socket(&path).expect("bind"),
         ServeConfig {
@@ -265,7 +269,7 @@ fn a_protocol_violation_only_drops_that_client() {
 
 #[test]
 fn bind_socket_refuses_live_daemon_socket() {
-    let path = sock_path("live.sock");
+    let (_dir, path) = sock_path("live.sock");
     let _listener = bind_socket(&path).expect("first bind");
     let err = bind_socket(&path).expect_err("must refuse live socket");
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);

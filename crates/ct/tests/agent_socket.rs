@@ -10,16 +10,20 @@ use clustertop::config::NodeTier;
 use clustertop::session::{connect_node, run_node_session, Connection, NodeEvent, SessionConfig};
 use clustertop::transport::{LocalShTransport, SpawnedAgent, SpawnedProbe, Transport};
 use ct_proto::{NodeId, NodeState, Tier};
+use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 const BIN: &str = env!("CARGO_BIN_EXE_clustertop");
 
-fn sock_path(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("agent_socket_e2e");
-    std::fs::create_dir_all(&dir).expect("dir");
-    let p = dir.join(name);
-    let _ = std::fs::remove_file(&p);
-    p
+/// A socket path in a fresh temporary directory, removed when the guard drops. Not below
+/// `CARGO_TARGET_TMPDIR`: long build directories exceed the unix socket path limit.
+fn sock_path(name: &str) -> (TempDir, PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix("ct-")
+        .tempdir()
+        .expect("temp dir");
+    let p = dir.path().join(name);
+    (dir, p)
 }
 
 struct Daemon(Child);
@@ -106,7 +110,7 @@ fn serve_requires_a_socket_or_activation() {
 
 #[test]
 fn daemon_socket_has_mode_0660() {
-    let path = sock_path("mode.sock");
+    let (_dir, path) = sock_path("mode.sock");
     let _d = Daemon::start(&path);
     let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
     assert_eq!(mode & 0o7777, 0o660, "{mode:o}");
@@ -114,7 +118,7 @@ fn daemon_socket_has_mode_0660() {
 
 #[tokio::test]
 async fn auto_prefers_the_daemon_socket() {
-    let path = sock_path("auto.sock");
+    let (_dir, path) = sock_path("auto.sock");
     let _d = Daemon::start(&path);
     assert_eq!(tier_of(&path, NodeTier::Auto).await, Ok(Tier::Tier2));
     assert_eq!(tier_of(&path, NodeTier::Tier2).await, Ok(Tier::Tier2));
@@ -124,14 +128,14 @@ async fn auto_prefers_the_daemon_socket() {
 
 #[tokio::test]
 async fn auto_without_a_daemon_serves_tier1_and_forced_tier2_fails() {
-    let path = sock_path("absent.sock");
+    let (_dir, path) = sock_path("absent.sock");
     assert_eq!(tier_of(&path, NodeTier::Auto).await, Ok(Tier::Tier1));
     assert!(tier_of(&path, NodeTier::Tier2).await.is_err());
 }
 
 #[tokio::test]
 async fn session_streams_tier2_samples_through_the_bridge() {
-    let path = sock_path("session.sock");
+    let (_dir, path) = sock_path("session.sock");
     let _d = Daemon::start(&path);
     let (tx, mut rx) = mpsc::channel(32);
     let handle = tokio::spawn(run_node_session(
@@ -163,7 +167,7 @@ async fn session_streams_tier2_samples_through_the_bridge() {
 
 #[test]
 fn connect_bridge_fails_cleanly_without_a_daemon() {
-    let path = sock_path("none.sock");
+    let (_dir, path) = sock_path("none.sock");
     let out = Command::new(BIN)
         .args(["agent", "--connect", "--socket"])
         .arg(&path)

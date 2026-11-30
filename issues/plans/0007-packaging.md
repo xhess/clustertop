@@ -41,3 +41,4 @@ Build from the latest tag; list package contents and control data; check the bin
 
 ## Changes
 - 2026-11-28: standard library license texts are read from the library sources; missing texts abort instead of warning; ADR 0012.
+- 2026-11-30: `check()` runs all workspace tests again, including the socket tests (#0022).

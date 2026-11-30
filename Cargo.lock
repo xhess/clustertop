@@ -148,6 +148,7 @@ dependencies = [
  "ct-tui",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml",
  "toml_edit",
@@ -225,6 +226,7 @@ dependencies = [
  "ct-collect",
  "ct-proto",
  "listenfd",
+ "tempfile",
 ]
 
 [[package]]

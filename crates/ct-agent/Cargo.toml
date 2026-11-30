@@ -13,5 +13,8 @@ ct-collect.workspace = true
 ct-proto.workspace = true
 listenfd.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
