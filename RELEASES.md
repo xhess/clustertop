@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.27 (2026-11-30)
+
+### Fixes
+- fix(agent): bound the cgroup scan baselines
+
 ## v2026.11.0.26 (2026-11-30)
 
 ### Fixes
