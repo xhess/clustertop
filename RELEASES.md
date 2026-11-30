@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.26 (2026-11-30)
+
+### Fixes
+- fix(probe): keep whitespace in cgroup names
+
 ## v2026.11.0.25 (2026-11-30)
 
 ### Fixes
