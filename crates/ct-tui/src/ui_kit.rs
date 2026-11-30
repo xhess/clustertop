@@ -8,9 +8,10 @@
 //! - percentages always have one decimal (`42.5%`, `100.0%`), see [`pct`];
 //! - rates always end in `/s`, byte sizes never do, see [`bytes`] and [`rate`];
 //! - truncated text always ends in `…`, see [`ellipsize`] and [`clip_line`];
-//! - node states have one label per state on every tab, see [`state_label`].
+//! - node states have one label per state on every tab, see [`state_label`];
+//! - a node's agent reads the same everywhere, see [`agent_label`].
 
-use ct_proto::{DownReason, FallbackReason, NodeState, Tier};
+use ct_proto::{AgentRelease, DownReason, FallbackReason, NodeState, Tier};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -354,6 +355,33 @@ pub fn state_label_with_fallback(state: &NodeState, fallback: Option<&FallbackRe
     }
 }
 
+/// Widest agent version shown before it is cut.
+const AGENT_VERSION_MAX: usize = 20;
+
+/// The agent text, `agent <version> p<proto>`, ending in `≠client` when the release or
+/// protocol is not the client's.
+#[must_use]
+pub fn agent_label(agent: &AgentRelease, client_version: &str) -> String {
+    let version = ellipsize(&agent.printable_version(), AGENT_VERSION_MAX);
+    let mut label = format!("agent {version} p{}", agent.proto);
+    if agent.differs_from(client_version) {
+        label.push_str(" ≠client");
+    }
+    label
+}
+
+/// Style matching [`agent_label`]: muted, or the warning colour when it differs.
+#[must_use]
+pub fn agent_style(skin: &Skin<'_>, agent: &AgentRelease, client_version: &str) -> Style {
+    if agent.differs_from(client_version) {
+        Style::default()
+            .fg(skin.color(skin.theme.status_stale))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        skin.muted()
+    }
+}
+
 /// Colour matching [`state_label`].
 #[must_use]
 pub fn state_color(skin: &Skin<'_>, state: &NodeState) -> Color {
@@ -389,6 +417,12 @@ fn str_width(s: &str) -> usize {
         return s.len();
     }
     s.chars().map(char_width).sum()
+}
+
+/// Columns `s` takes, measured as [`ellipsize`] and [`fit`] do.
+#[must_use]
+pub fn display_width(s: &str) -> usize {
+    str_width(s)
 }
 
 fn ellipsize_with_width(s: &str, width: usize) -> (String, usize) {

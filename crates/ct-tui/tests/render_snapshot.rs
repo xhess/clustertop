@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ct_proto::{
-    CoreSample, CpuModes, CpuSample, DiskSample, LoadAvg, MemSample, NetIfaceSample, NodeEvent,
-    NodeId, NodeSample, NodeState, Tier,
+    CoreSample, CpuModes, CpuSample, DiskSample, DownReason, LoadAvg, MemSample, NetIfaceSample,
+    NodeEvent, NodeId, NodeSample, NodeState, Tier,
 };
 use ct_tui::{
     aggregate_net_stats, is_whole_disk, okabe_ito_color, render, CpuViewMode, NetChartWidget,
@@ -2884,4 +2884,163 @@ fn containers_tab_title_says_how_many_cgroups_a_scan_omitted() {
     }
     let screen = render_to_string(&state, 140, 30);
     assert!(screen.contains("45 omitted) [grp:"), "{screen}");
+}
+
+fn connect_agent(state: &mut TuiState, node: &str, version: &str, proto: u32) {
+    let node = NodeId::new(node);
+    state.apply_event(NodeEvent::AgentConnected {
+        node: node.clone(),
+        agent: ct_proto::AgentRelease {
+            version: version.to_owned(),
+            proto,
+        },
+    });
+    state.apply_event(NodeEvent::StateChanged {
+        node,
+        state: NodeState::Up { tier: Tier::Tier1 },
+    });
+}
+
+#[test]
+fn agent_release_renders_on_overview_and_node_tab_and_marks_differences() {
+    let mut state = two_node_state(true);
+    "2.0.0".clone_into(&mut state.version);
+    connect_agent(&mut state, "node-a", "2.0.0", ct_proto::PROTOCOL_VERSION);
+    connect_agent(&mut state, "node-b", "1.9.0", ct_proto::PROTOCOL_VERSION);
+
+    let overview = render_to_string(&state, 140, 30);
+    let row = |id: &str| {
+        overview
+            .lines()
+            .find(|l| l.contains(id) && l.contains("agent "))
+            .unwrap_or_else(|| panic!("no agent row for {id}:\n{overview}"))
+    };
+    assert!(row("node-a").contains("agent 2.0.0 p1"), "{overview}");
+    assert!(!row("node-a").contains("≠client"), "{overview}");
+    assert!(
+        row("node-b").contains("agent 1.9.0 p1 ≠client"),
+        "{overview}"
+    );
+
+    state.select_tab(1);
+    let tab = render_to_string(&state, 140, 30);
+    assert!(tab.contains("agent 2.0.0 p1"), "{tab}");
+
+    // A difference stays visible on a narrow terminal.
+    state.select_tab(2);
+    let narrow = render_to_string(&state, 100, 30);
+    assert!(narrow.contains("agent 1.9.0 p1 ≠client"), "{narrow}");
+}
+
+#[test]
+fn agent_release_is_forgotten_when_its_connection_ends() {
+    let ends = [
+        NodeState::Connecting,
+        NodeState::Down {
+            reason: DownReason::HostUnreachable,
+            retry_at_ms: 0,
+        },
+        NodeState::Up { tier: Tier::Tier0 },
+    ];
+    for end in ends {
+        let mut state = two_node_state(true);
+        connect_agent(&mut state, "node-a", "1.9.0", 1);
+        // Stale is the same connection.
+        state.apply_event(NodeEvent::StateChanged {
+            node: NodeId::new("node-a"),
+            state: NodeState::Stale,
+        });
+        assert!(render_to_string(&state, 140, 30).contains("agent 1.9.0"));
+
+        state.apply_event(NodeEvent::StateChanged {
+            node: NodeId::new("node-a"),
+            state: end.clone(),
+        });
+        let screen = render_to_string(&state, 140, 30);
+        assert!(!screen.contains("agent 1.9.0"), "{end:?}:\n{screen}");
+    }
+}
+
+#[test]
+fn hostile_agent_version_is_cut_and_neutralised() {
+    let mut state = two_node_state(true);
+    let evil = format!("9\u{1b}[2J\n\u{202e}{}", "x".repeat(5000));
+    connect_agent(&mut state, "node-a", &evil, 1);
+    let screen = render_to_string(&state, 140, 30);
+    assert!(
+        !screen
+            .chars()
+            .any(|c| c != '\n' && ct_proto::is_terminal_unsafe(c)),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("agent 9\u{fffd}[2J\u{fffd}\u{fffd}xxxxxxxxxxxx… p1 ≠client"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn matching_agent_is_visible_and_leaves_the_header_alone() {
+    let single = || {
+        let mut state = TuiState::new(vec![NodeId::new("node-a")], Theme::btop_default());
+        "2026.11.19".clone_into(&mut state.version);
+        state.apply_event(NodeEvent::StateChanged {
+            node: NodeId::new("node-a"),
+            state: NodeState::Up { tier: Tier::Tier1 },
+        });
+        let mut sample = synthetic_sample();
+        sample.kernel = Some("6.12.0-fixture".to_owned());
+        state.apply_event(NodeEvent::Sample {
+            node: NodeId::new("node-a"),
+            sample,
+        });
+        state
+    };
+    let load = synthetic_sample().loadavg.expect("load");
+    let load = format!(
+        "load {:.2} / {:.2} / {:.2}",
+        load.one, load.five, load.fifteen
+    );
+    let header = |screen: &str| screen.lines().next().unwrap_or_default().to_owned();
+
+    // The single-node dashboard, with and without the process table, and its node tab.
+    for (tab, processes) in [(0, false), (0, true), (1, false)] {
+        let mut without = single();
+        without.select_tab(tab);
+        let mut with = single();
+        connect_agent(
+            &mut with,
+            "node-a",
+            "2026.11.19",
+            ct_proto::PROTOCOL_VERSION,
+        );
+        with.select_tab(tab);
+        if processes {
+            without.toggle_processes();
+            with.toggle_processes();
+        }
+        for width in 100..=190 {
+            let screen = render_to_string(&with, width, 30);
+            assert!(
+                screen.contains("agent 2026.11.19 p1"),
+                "tab {tab} width {width}:\n{screen}"
+            );
+            assert!(header(&screen).contains(&load), "{width}:\n{screen}");
+            assert_eq!(
+                header(&screen),
+                header(&render_to_string(&without, width, 30)),
+                "tab {tab} width {width}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_characters_in_an_agent_version_keep_the_difference_marker() {
+    let mut state = two_node_state(true);
+    connect_agent(&mut state, "node-a", &"版".repeat(8), 1);
+    connect_agent(&mut state, "node-b", &"版".repeat(40), 1);
+    let screen = render_to_string(&state, 140, 30);
+    let marked = screen.lines().filter(|l| l.contains("p1 ≠client")).count();
+    assert_eq!(marked, 2, "{screen}");
 }

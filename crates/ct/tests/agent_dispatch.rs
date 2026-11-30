@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clustertop::config::NodeTier;
+use clustertop::headless::{
+    collect_once_with_intervals, text_line, to_terminal_json, OnceNodeResult, OnceTarget,
+};
 use clustertop::session::{
     connect_node, connect_node_with_timeout, run_node_session, Connection, NodeEvent, SessionConfig,
 };
@@ -13,8 +16,8 @@ use clustertop::transport::{
     agent_prelude, spawn_agent_command, LocalShTransport, SpawnedAgent, SpawnedProbe, Transport,
 };
 use ct_proto::{
-    encode_frame, AgentCaps, DownReason, FallbackReason, Msg, NodeId, NodeState, Reject,
-    RejectReason, Tier, Welcome,
+    encode_frame, AgentCaps, AgentRelease, DownReason, FallbackReason, Msg, NodeId, NodeState,
+    Reject, RejectReason, Tier, Welcome, PROTOCOL_VERSION,
 };
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -471,4 +474,99 @@ async fn stalled_agent_triggers_reconnect() {
         "expected stalled agent to go Down and reconnect; states: {states:?}"
     );
     assert!(states.contains(&NodeState::Stale), "{states:?}");
+}
+
+async fn once(tier: NodeTier, t: impl Transport + Clone + 'static) -> OnceNodeResult {
+    let targets = [OnceTarget {
+        node: node(),
+        interval_secs: 0.2,
+        tier,
+    }];
+    collect_once_with_intervals(&targets, Duration::from_secs(15), |_| t.clone())
+        .await
+        .remove(0)
+}
+
+#[tokio::test]
+async fn once_reports_the_agent_release_and_protocol() {
+    let t = PreludeTransport {
+        bin: BIN.to_owned(),
+    };
+    let result = once(NodeTier::Auto, t).await;
+    let agent = result.agent.clone().expect("agent");
+    assert_eq!(agent.release.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(agent.release.proto, PROTOCOL_VERSION);
+    assert!(!agent.differs_from_client);
+    assert!(text_line(&result).contains(&format!("agent={}", env!("CARGO_PKG_VERSION"))));
+}
+
+#[tokio::test]
+async fn once_reports_no_agent_on_tier0() {
+    let t = PreludeTransport {
+        bin: "ct-absent-binary".to_owned(),
+    };
+    let result = once(NodeTier::Auto, t).await;
+    assert!(result.sample.is_some(), "{result:?}");
+    assert_eq!(result.agent, None);
+    let json = to_terminal_json(&[result]).expect("json");
+    assert!(json.contains("\"agent\": null"), "{json}");
+}
+
+#[tokio::test]
+async fn once_forgets_the_agent_of_a_node_that_went_down() {
+    let welcome_ok = frames_file("once_down_welcome.bin", &[welcome(1)]);
+    let t = fake(&format!(
+        "printf 'CTAGENT 1 1\\n'; cat '{}'; sleep 1",
+        welcome_ok.display()
+    ));
+    let result = once(NodeTier::Auto, t).await;
+    assert!(matches!(result.state, NodeState::Down { .. }), "{result:?}");
+    assert_eq!(result.agent, None);
+}
+
+#[tokio::test]
+async fn session_announces_the_agent_before_up_and_only_for_agent_connections() {
+    let welcome_ok = frames_file("announce_welcome.bin", &[welcome(1)]);
+    let agent = format!(
+        "printf 'CTAGENT 1 1\\n'; cat '{}'; exec sleep 30",
+        welcome_ok.display()
+    );
+    // (script, expected announcement)
+    let cases = [
+        (
+            agent,
+            Some(AgentRelease {
+                version: "fake".to_owned(),
+                proto: 1,
+            }),
+        ),
+        // A refused agent falls back to the probe and announces nothing.
+        ("printf 'CTAGENT 1 0\\n'; exec sleep 30".to_owned(), None),
+    ];
+    for (script, want) in cases {
+        let (tx, mut rx) = mpsc::channel(32);
+        let handle = tokio::spawn(run_node_session(
+            node(),
+            fake(&script),
+            cfg(NodeTier::Auto),
+            tx,
+        ));
+        let mut announced = None;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    NodeEvent::AgentConnected { agent, .. } => announced = Some(agent),
+                    NodeEvent::StateChanged {
+                        state: NodeState::Up { .. },
+                        ..
+                    } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("up in time");
+        handle.abort();
+        assert_eq!(announced, want, "{script}");
+    }
 }

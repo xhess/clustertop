@@ -5,9 +5,9 @@
 #![allow(clippy::similar_names, clippy::too_many_arguments)]
 
 use ct_proto::{
-    CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, CpuModes, CpuSample, DiskSample,
-    DownReason, LoadAvg, MemSample, NetIfaceSample, NodeEvent, NodeId, NodeSample, NodeState,
-    ProcessSample, Tier,
+    AgentRelease, CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, CpuModes, CpuSample,
+    DiskSample, DownReason, LoadAvg, MemSample, NetIfaceSample, NodeEvent, NodeId, NodeSample,
+    NodeState, ProcessSample, Tier, PROTOCOL_VERSION,
 };
 use ct_tui::{render, Theme, TuiState};
 use ratatui::backend::TestBackend;
@@ -483,4 +483,34 @@ fn rates_always_carry_per_second_and_percentages_one_decimal() {
     let text = render_text(&st, 190, 43);
     assert!(!text.contains(" 20%"), "no zero-decimal percentages");
     assert!(text.contains("20.0%"));
+}
+
+#[test]
+fn snapshots_agents() {
+    for (w, h) in SIZES {
+        // node-a runs the client's release, node-b an older one.
+        let mut st = state(2, Theme::btop_default());
+        // Not SNAPSHOT_VERSION: replacing it in the text would shift the columns.
+        "2.0.0".clone_into(&mut st.version);
+        for (id, version) in [("node-a", "2.0.0"), ("node-b", "1.9.0")] {
+            let node = NodeId::new(id);
+            st.apply_event(NodeEvent::AgentConnected {
+                node: node.clone(),
+                agent: AgentRelease {
+                    version: version.to_owned(),
+                    proto: PROTOCOL_VERSION,
+                },
+            });
+            st.apply_event(NodeEvent::StateChanged {
+                node,
+                state: NodeState::Up { tier: Tier::Tier1 },
+            });
+        }
+        st.select_tab(0);
+        snap("agents_overview", &st, w, h);
+        st.select_tab(1);
+        snap("agents_node_a_tab", &st, w, h);
+        st.select_tab(2);
+        snap("agents_node_b_tab", &st, w, h);
+    }
 }

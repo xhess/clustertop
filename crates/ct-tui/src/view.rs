@@ -141,10 +141,10 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(tc(theme.muted, truecolor)),
         ));
     } else if let Some((_, view)) = state.active_node() {
-        append_node_status_spans(&mut spans, view, theme, truecolor);
+        append_node_status_spans(&mut spans, view, &state.version, theme, truecolor);
     } else if state.node_order.len() == 1 {
         if let Some((_, view)) = state.primary_node() {
-            append_node_status_spans(&mut spans, view, theme, truecolor);
+            append_node_status_spans(&mut spans, view, &state.version, theme, truecolor);
         }
     } else {
         let up_count = state
@@ -254,6 +254,7 @@ fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState) {
 fn append_node_status_spans(
     spans: &mut Vec<Span<'_>>,
     view: &NodeView,
+    client_version: &str,
     theme: &Theme,
     truecolor: bool,
 ) {
@@ -264,6 +265,22 @@ fn append_node_status_spans(
             .fg(ui::state_color(&skin, &view.state))
             .add_modifier(Modifier::BOLD),
     ));
+
+    // Only a differing agent may push the other segments; a matching one is on the CPU panel.
+    if let Some(agent) = view
+        .agent
+        .as_ref()
+        .filter(|a| a.differs_from(client_version))
+    {
+        spans.push(Span::styled(
+            " │ ",
+            Style::default().fg(tc(theme.border, truecolor)),
+        ));
+        spans.push(Span::styled(
+            ui::agent_label(agent, client_version),
+            ui::agent_style(&skin, agent, client_version),
+        ));
+    }
 
     if let Some(sample) = &view.latest {
         spans.push(Span::styled(
@@ -430,6 +447,14 @@ fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .unwrap_or(0)
         .clamp(5, 28);
 
+    // The agent column only exists when some node has an agent.
+    let agent_w = state
+        .node_order
+        .iter()
+        .filter_map(|id| state.nodes.get(id)?.agent.as_ref())
+        .map(|agent| ui::display_width(&ui::agent_label(agent, &state.version)))
+        .max();
+
     let max_rows = usize::from(inner.height);
     let mut lines = Vec::with_capacity(max_rows);
     let fg_style = skin.fg();
@@ -460,6 +485,19 @@ fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
                     .add_modifier(Modifier::BOLD),
             ),
         ];
+
+        if let Some(width) = agent_w {
+            let (label, style) = view.agent.as_ref().map_or_else(
+                || (String::new(), muted_style),
+                |agent| {
+                    (
+                        ui::agent_label(agent, &state.version),
+                        ui::agent_style(&skin, agent, &state.version),
+                    )
+                },
+            );
+            spans.push(Span::styled(format!("{} ", ui::fit(&label, width)), style));
+        }
 
         if let Some(sample) = &view.latest {
             let up_str = format!("up {:<11}", ui::uptime(sample.uptime_secs));
@@ -541,10 +579,19 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
     let visible = visible_nodes(state);
+    // A single node's matching agent goes on the border, where it displaces nothing; a
+    // differing one is in the header.
     let title = if visible.len() > 1 {
         format!("CPU [{}]", state.cpu_mode.label())
     } else {
-        "CPU".to_owned()
+        visible
+            .first()
+            .and_then(|(_, _, view)| view.agent.as_ref())
+            .filter(|agent| !agent.differs_from(&state.version))
+            .map_or_else(
+                || "CPU".to_owned(),
+                |agent| format!("CPU · {}", ui::agent_label(agent, &state.version)),
+            )
     };
     let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);

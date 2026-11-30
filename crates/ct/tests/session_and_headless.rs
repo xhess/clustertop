@@ -117,7 +117,8 @@ sleep 2
             NodeEvent::Sample { .. } => got_sample = true,
             NodeEvent::Processes { .. }
             | NodeEvent::Cgroups { .. }
-            | NodeEvent::TierFallback { .. } => {}
+            | NodeEvent::TierFallback { .. }
+            | NodeEvent::AgentConnected { .. } => {}
         }
     }
 

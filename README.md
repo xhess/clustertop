@@ -25,6 +25,8 @@ Combined CPU/memory/disk/network graphs, a merged process table and a per-contai
 
 The TUI auto-detects the best tier per node in one ssh round trip (`CTAGENT <tier> <proto>` or `CTNEEDPROBE`, falling back to Tier 0 on a missing, refusing or incompatible agent). Root SSH users get full visibility already with Tier 1. On Tier 1 and 2, process and container scans run over the same connection and only while their view is visible; Tier 0 nodes use a separate ssh session per scan.
 
+For a node served by an agent, the TUI and `--once` show the agent release and negotiated protocol (`agent 2026.11.9 p1`, in `--once --json` the `agent` object, `null` otherwise). `≠client` (`differs_from_client`) marks a release or protocol other than the client's. On a single node's view a matching agent is on the CPU panel border; a differing one follows the state in the header.
+
 ### Tier 2 setup (optional, per node)
 
 Units live in [`packaging/systemd/`](packaging/systemd). Install `clustertop` as `/usr/bin/clustertop`, then:

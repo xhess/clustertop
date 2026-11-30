@@ -14,7 +14,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ct_proto::{
-    CgroupId, CgroupSample, FallbackReason, NodeEvent, NodeId, NodeSample, NodeState,
+    AgentRelease, CgroupId, CgroupSample, FallbackReason, NodeEvent, NodeId, NodeSample, NodeState,
     ProcessSample, Tier,
 };
 use ratatui::backend::CrosstermBackend;
@@ -369,6 +369,8 @@ pub struct NodeView {
     pub cgroups_omitted: usize,
     /// Reason an agent tier fell back to Tier 0 (e.g. protocol version mismatch).
     pub tier_fallback: Option<FallbackReason>,
+    /// Agent of the current connection; `None` on Tier 0 and while not connected.
+    pub agent: Option<AgentRelease>,
 }
 
 impl NodeView {
@@ -384,6 +386,7 @@ impl NodeView {
             processes_omitted: 0,
             cgroups_omitted: 0,
             tier_fallback: None,
+            agent: None,
         }
     }
 
@@ -1130,7 +1133,17 @@ impl TuiState {
                 let is_up = matches!(state, NodeState::Up { .. });
                 let clear_fallback = matches!(state, NodeState::Up { tier } if tier != Tier::Tier0)
                     && view.tier_fallback.is_some();
-                let changed = view.state != state || clear_fallback;
+                // An agent only describes the connection that announced it.
+                let clear_agent = matches!(
+                    state,
+                    NodeState::Connecting
+                        | NodeState::Down { .. }
+                        | NodeState::Up { tier: Tier::Tier0 }
+                ) && view.agent.is_some();
+                let changed = view.state != state || clear_fallback || clear_agent;
+                if clear_agent {
+                    view.agent = None;
+                }
                 if clear_fallback {
                     view.tier_fallback = None;
                 }
@@ -1183,22 +1196,36 @@ impl TuiState {
                 }
                 self.apply_cgroups_event(&node, cgroups)
             }
-            NodeEvent::TierFallback { node, reason } => {
-                let is_sample_vis = self.is_sample_visible(&node);
-                let active_tab = self.active_tab;
-                let single_node = self.node_order.len() == 1;
-                if let Some(view) = self.nodes.get_mut(&node) {
-                    let changed = view.tier_fallback != reason;
-                    view.tier_fallback = reason;
-                    let dirty = changed && (active_tab == 0 || is_sample_vis || single_node);
-                    EventImpact {
-                        dirty,
-                        urgent: dirty,
-                    }
-                } else {
-                    EventImpact::default()
-                }
+            NodeEvent::AgentConnected { node, agent } => {
+                self.apply_connection_info(&node, |view| {
+                    let changed = view.agent.as_ref() != Some(&agent);
+                    view.agent = Some(agent);
+                    changed
+                })
             }
+            NodeEvent::TierFallback { node, reason } => self.apply_connection_info(&node, |view| {
+                let changed = view.tier_fallback != reason;
+                view.tier_fallback = reason;
+                changed
+            }),
+        }
+    }
+
+    /// Stores a fact about a node's connection; `update` returns whether it changed.
+    fn apply_connection_info(
+        &mut self,
+        node: &NodeId,
+        update: impl FnOnce(&mut NodeView) -> bool,
+    ) -> EventImpact {
+        let shown =
+            self.active_tab == 0 || self.is_sample_visible(node) || self.node_order.len() == 1;
+        let Some(view) = self.nodes.get_mut(node) else {
+            return EventImpact::default();
+        };
+        let dirty = update(view) && shown;
+        EventImpact {
+            dirty,
+            urgent: dirty,
         }
     }
 

@@ -10,10 +10,10 @@ use ct_collect::{
 };
 pub use ct_proto::NodeEvent;
 use ct_proto::{
-    check_handshake_reply, decide_dispatch, parse_dispatch_line, AgentCaps, CgroupSample, Dispatch,
-    DownReason, FallbackReason, Hello, Msg, NodeId, NodeSample, NodeState, ProcessSample, RawTick,
-    Scans, Subscribe, Tier, MAX_INTERVAL_MS, MIN_INTERVAL_MS, PROTOCOL_MIN_VERSION,
-    PROTOCOL_VERSION,
+    check_handshake_reply, decide_dispatch, parse_dispatch_line, AgentCaps, AgentRelease,
+    CgroupSample, Dispatch, DownReason, FallbackReason, Hello, Msg, NodeId, NodeSample, NodeState,
+    ProcessSample, RawTick, Scans, Subscribe, Tier, Welcome, MAX_INTERVAL_MS, MIN_INTERVAL_MS,
+    PROTOCOL_MIN_VERSION, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -130,7 +130,16 @@ async fn run_linked_session<T: Transport>(
                 }
                 run_connected_probe(&node, probe, config, &tx, &mut attempt, link.as_ref()).await
             }
-            Ok(Connection::Agent { agent, tier, caps }) => {
+            Ok(Connection::Agent {
+                agent,
+                tier,
+                caps,
+                release,
+            }) => {
+                let connected = NodeEvent::AgentConnected {
+                    node: node.clone(),
+                    agent: release,
+                };
                 if tx
                     .send(NodeEvent::TierFallback {
                         node: node.clone(),
@@ -138,6 +147,7 @@ async fn run_linked_session<T: Transport>(
                     })
                     .await
                     .is_err()
+                    || tx.send(connected).await.is_err()
                 {
                     break;
                 }
@@ -218,6 +228,8 @@ pub enum Connection {
         tier: Tier,
         /// Capabilities from `Welcome`.
         caps: AgentCaps,
+        /// Agent release and negotiated protocol from `Welcome`.
+        release: AgentRelease,
     },
 }
 
@@ -319,7 +331,17 @@ pub async fn connect_node_with_timeout<T: Transport>(
             });
         }
         Dispatch::Handshake { tier } => match handshake(&mut agent, config.interval_secs).await {
-            Ok(caps) => return Ok(Connection::Agent { agent, tier, caps }),
+            Ok(welcome) => {
+                return Ok(Connection::Agent {
+                    agent,
+                    tier,
+                    caps: welcome.caps,
+                    release: AgentRelease {
+                        version: welcome.agent_version,
+                        proto: welcome.proto,
+                    },
+                });
+            }
             Err(reason) => reason,
         },
         Dispatch::FallBack(reason) => reason,
@@ -361,7 +383,7 @@ fn interval_ms(interval_secs: f64) -> u32 {
 async fn handshake(
     agent: &mut SpawnedAgent,
     interval_secs: f64,
-) -> Result<AgentCaps, FallbackReason> {
+) -> Result<Welcome, FallbackReason> {
     let garbled = |what: String| FallbackReason::Garbled(what);
     agent
         .write_msg(&Msg::Hello(Hello {
@@ -385,7 +407,7 @@ async fn handshake(
         }))
         .await
         .map_err(|e| garbled(e.to_string()))?;
-    Ok(welcome.caps)
+    Ok(welcome)
 }
 
 fn classify_agent_exit(exit: std::io::Result<ProbeExit>) -> DownReason {

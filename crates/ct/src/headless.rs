@@ -3,7 +3,10 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use ct_proto::{is_terminal_unsafe, DownReason, NodeId, NodeSample, NodeState};
+use ct_proto::{
+    is_terminal_unsafe, AgentRelease, DownReason, NodeId, NodeSample, NodeState, Tier,
+    PROTOCOL_VERSION,
+};
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -11,6 +14,29 @@ use tokio::time::Instant;
 use crate::config::NodeTier;
 use crate::session::{run_node_session, NodeEvent, SessionConfig};
 use crate::transport::Transport;
+
+/// Release of this client, which agents are compared with.
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Agent of a node in `clustertop --once` output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OnceAgent {
+    /// Release and negotiated protocol.
+    #[serde(flatten)]
+    pub release: AgentRelease,
+    /// Whether [`AgentRelease::differs_from`] this client.
+    pub differs_from_client: bool,
+}
+
+impl From<AgentRelease> for OnceAgent {
+    fn from(release: AgentRelease) -> Self {
+        let differs_from_client = release.differs_from(CLIENT_VERSION);
+        Self {
+            release,
+            differs_from_client,
+        }
+    }
+}
 
 /// Per-node result emitted by `clustertop --once --json`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -21,6 +47,8 @@ pub struct OnceNodeResult {
     pub state: NodeState,
     /// First computed [`NodeSample`] (requires two probe ticks), if available.
     pub sample: Option<NodeSample>,
+    /// Agent that served the node; `None` on Tier 0 and for a node that is down.
+    pub agent: Option<OnceAgent>,
 }
 
 /// Target node and sampling interval for [`collect_once_with_intervals`].
@@ -74,6 +102,7 @@ where
             node: target.node.clone(),
             state: NodeState::Connecting,
             sample: None,
+            agent: None,
         })
         .collect();
 
@@ -126,6 +155,14 @@ where
         match event {
             NodeEvent::StateChanged { state, .. } => {
                 let is_down = matches!(state, NodeState::Down { .. });
+                if matches!(
+                    state,
+                    NodeState::Connecting
+                        | NodeState::Down { .. }
+                        | NodeState::Up { tier: Tier::Tier0 }
+                ) {
+                    results[idx].agent = None;
+                }
                 results[idx].state = state;
                 if is_down {
                     done[idx] = true;
@@ -141,6 +178,9 @@ where
                 handles[idx].0.abort();
                 handles[idx].1.abort();
             }
+            NodeEvent::AgentConnected { agent, .. } => {
+                results[idx].agent = Some(agent.into());
+            }
             NodeEvent::Processes { .. }
             | NodeEvent::Cgroups { .. }
             | NodeEvent::TierFallback { .. } => {}
@@ -155,6 +195,7 @@ where
 
     for (idx, is_done) in done.iter().enumerate() {
         if !is_done {
+            results[idx].agent = None;
             results[idx].state = NodeState::Down {
                 reason: DownReason::Other("timed out waiting for sample".to_owned()),
                 retry_at_ms: 0,
@@ -163,6 +204,37 @@ where
     }
 
     results
+}
+
+/// The `--once` text line of one node, safe to print on a terminal.
+#[must_use]
+pub fn text_line(result: &OnceNodeResult) -> String {
+    let node = &result.node;
+    let (NodeState::Up { .. }, Some(sample)) = (&result.state, &result.sample) else {
+        // `Debug` escapes the remote strings.
+        return format!("{node}: {:?}", result.state);
+    };
+    let cpu = sample
+        .cpu
+        .as_ref()
+        .map_or_else(|| "n/a".to_owned(), |c| format!("{:.1}%", c.total_pct));
+    let mut line = format!("{node}: up (uptime={:.1}s, cpu={cpu}", sample.uptime_secs);
+    if let Some(agent) = &result.agent {
+        let _ = write!(
+            line,
+            ", agent={}, proto={}",
+            agent.release.printable_version(),
+            agent.release.proto
+        );
+        if agent.differs_from_client {
+            let _ = write!(
+                line,
+                ", differs from client {CLIENT_VERSION} proto {PROTOCOL_VERSION}"
+            );
+        }
+    }
+    line.push(')');
+    line
 }
 
 /// Pretty JSON for `--once --json` that is safe to print on a terminal.
@@ -212,6 +284,13 @@ mod tests {
                 retry_at_ms: 0,
             },
             sample: None,
+            agent: Some(
+                AgentRelease {
+                    version: evil.to_owned(),
+                    proto: PROTOCOL_VERSION,
+                }
+                .into(),
+            ),
         }];
 
         let json = to_terminal_json(&results).expect("json");
@@ -219,8 +298,60 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&json).expect("parse");
         assert_eq!(value[0]["state"]["Down"]["reason"]["ProbeError"], evil);
 
-        // The text output prints states with `Debug`.
-        let text = format!("{:?}", results[0].state);
+        assert_eq!(value[0]["agent"]["version"], evil);
+        assert_eq!(value[0]["agent"]["proto"], PROTOCOL_VERSION);
+        assert_eq!(value[0]["agent"]["differs_from_client"], true);
+
+        let text = text_line(&results[0]);
         assert!(!text.chars().any(is_terminal_unsafe), "{text}");
+
+        let up = OnceNodeResult {
+            state: NodeState::Up { tier: Tier::Tier1 },
+            sample: Some(sample()),
+            ..results[0].clone()
+        };
+        let text = text_line(&up);
+        assert!(!text.chars().any(is_terminal_unsafe), "{text}");
+        assert!(text.contains("differs from client"), "{text}");
+    }
+
+    fn sample() -> NodeSample {
+        NodeSample {
+            timestamp_ms: 0,
+            uptime_secs: 12.0,
+            interval_secs: 1.0,
+            rebooted: false,
+            cpu: None,
+            mem: None,
+            loadavg: None,
+            net: Vec::new(),
+            disks: Vec::new(),
+            kernel: None,
+        }
+    }
+
+    #[test]
+    fn text_line_shows_the_agent_only_when_there_is_one() {
+        let mut result = OnceNodeResult {
+            node: NodeId::new("node-a"),
+            state: NodeState::Up { tier: Tier::Tier0 },
+            sample: Some(sample()),
+            agent: None,
+        };
+        assert_eq!(text_line(&result), "node-a: up (uptime=12.0s, cpu=n/a)");
+
+        result.agent = Some(
+            AgentRelease {
+                version: CLIENT_VERSION.to_owned(),
+                proto: PROTOCOL_VERSION,
+            }
+            .into(),
+        );
+        assert_eq!(
+            text_line(&result),
+            format!(
+                "node-a: up (uptime=12.0s, cpu=n/a, agent={CLIENT_VERSION}, proto={PROTOCOL_VERSION})"
+            )
+        );
     }
 }

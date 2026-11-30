@@ -13,7 +13,7 @@ use clustertop::config::{
     NodeTier, MAX_INTERVAL_SECS,
 };
 use clustertop::headless::{
-    all_succeeded, collect_once_with_intervals, to_terminal_json, OnceTarget,
+    all_succeeded, collect_once_with_intervals, text_line, to_terminal_json, OnceTarget,
 };
 use clustertop::scan_route::ScanHub;
 use clustertop::session::{
@@ -24,7 +24,7 @@ use clustertop::ssh_discovery::{default_ssh_dir, discover_ssh_suggestions};
 use clustertop::transport::{
     LocalShTransport, SpawnedAgent, SpawnedProbe, SshTransport, Transport,
 };
-use ct_proto::{NodeEvent, NodeId, NodeState};
+use ct_proto::{NodeEvent, NodeId};
 use ct_tui::{
     run_tui, ConfigAction, ConfigFeedback, ConfigNodeEntry, ConfigSnapshot, ConfigTier,
     ConfigUiState, SshSuggestionItem, Theme, ThemeColor, TuiState,
@@ -331,19 +331,7 @@ async fn async_main(cli: Cli) -> ExitCode {
         }
     } else {
         for r in &results {
-            match (&r.state, &r.sample) {
-                (NodeState::Up { .. }, Some(sample)) => {
-                    let cpu = sample
-                        .cpu
-                        .as_ref()
-                        .map_or_else(|| "n/a".to_owned(), |c| format!("{:.1}%", c.total_pct));
-                    println!(
-                        "{}: up (uptime={:.1}s, cpu={cpu})",
-                        r.node, sample.uptime_secs
-                    );
-                }
-                (state, _) => println!("{}: {state:?}", r.node),
-            }
+            println!("{}", text_line(r));
         }
     }
 

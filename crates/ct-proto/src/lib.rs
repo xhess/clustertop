@@ -589,6 +589,46 @@ pub struct CgroupSample {
     pub net: CgroupNet,
 }
 
+/// Longest agent version, in characters, that [`AgentRelease::printable_version`] keeps.
+const MAX_PRINTED_VERSION_CHARS: usize = 64;
+
+/// Release and protocol of the agent serving a connection, as announced in [`Welcome`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRelease {
+    /// Agent release exactly as the node sent it (untrusted text).
+    pub version: String,
+    /// Negotiated protocol version.
+    pub proto: u32,
+}
+
+impl AgentRelease {
+    /// Whether the agent is not what a client of release `client_version` would install:
+    /// another release, or a protocol other than the client's [`PROTOCOL_VERSION`].
+    #[must_use]
+    pub fn differs_from(&self, client_version: &str) -> bool {
+        self.version != client_version || self.proto != PROTOCOL_VERSION
+    }
+
+    /// The version for terminal output: [`is_terminal_unsafe`] characters become U+FFFD,
+    /// overlong text is cut with `…` and an empty one reads `?`.
+    #[must_use]
+    pub fn printable_version(&self) -> String {
+        if self.version.is_empty() {
+            return "?".to_owned();
+        }
+        let mut chars = self.version.chars();
+        let mut out: String = chars
+            .by_ref()
+            .take(MAX_PRINTED_VERSION_CHARS)
+            .map(|c| if is_terminal_unsafe(c) { '\u{fffd}' } else { c })
+            .collect();
+        if chars.next().is_some() {
+            out.push('…');
+        }
+        out
+    }
+}
+
 /// Events emitted by a per-node collection session task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[expect(
@@ -638,11 +678,43 @@ pub enum NodeEvent {
         /// Reason for falling back to Tier 0, or `None` when an agent tier is active.
         reason: Option<FallbackReason>,
     },
+    /// An agent connection was established. It holds until the node's state becomes
+    /// [`NodeState::Connecting`], [`NodeState::Down`] or Tier 0.
+    AgentConnected {
+        /// Target node identifier.
+        node: NodeId,
+        /// What the agent announced.
+        agent: AgentRelease,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_release_difference_and_printable_version() {
+        let mut agent = AgentRelease {
+            version: "2026.1.1".to_owned(),
+            proto: PROTOCOL_VERSION,
+        };
+        assert!(!agent.differs_from("2026.1.1"));
+        assert!(agent.differs_from("2026.1.2"));
+        agent.proto = PROTOCOL_VERSION + 1;
+        assert!(agent.differs_from("2026.1.1"));
+
+        agent.version = "1\u{1b}[2J\n\u{202e}2".to_owned();
+        let printed = agent.printable_version();
+        assert!(!printed.chars().any(is_terminal_unsafe), "{printed}");
+        assert_eq!(printed, "1\u{fffd}[2J\u{fffd}\u{fffd}2");
+        agent.version = "x".repeat(10_000);
+        assert_eq!(
+            agent.printable_version().chars().count(),
+            MAX_PRINTED_VERSION_CHARS + 1
+        );
+        agent.version.clear();
+        assert_eq!(agent.printable_version(), "?");
+    }
 
     #[test]
     fn node_id_serializes_transparently() {
