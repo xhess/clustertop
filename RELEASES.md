@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.11.0.24 (2026-11-30)
+
+### Fixes
+- fix(probe): read only the start of each command line
+
 ## v2026.11.0.23 (2026-11-30)
 
 ### Fixes
