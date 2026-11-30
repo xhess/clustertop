@@ -27,6 +27,17 @@ pub fn is_terminal_unsafe(c: char) -> bool {
         )
 }
 
+/// What a screen or text line shows for `c`: a tab becomes a space, any other
+/// [`is_terminal_unsafe`] character U+FFFD.
+#[must_use]
+pub fn terminal_replacement(c: char) -> char {
+    match c {
+        '\t' => ' ',
+        c if is_terminal_unsafe(c) => '\u{fffd}',
+        c => c,
+    }
+}
+
 /// Version of the Tier 0 POSIX `sh` probe script output format.
 pub const PROBE_SCRIPT_VERSION: u32 = 1;
 
@@ -609,7 +620,7 @@ impl AgentRelease {
         self.version != client_version || self.proto != PROTOCOL_VERSION
     }
 
-    /// The version for terminal output: [`is_terminal_unsafe`] characters become U+FFFD,
+    /// The version for terminal output: characters are mapped by [`terminal_replacement`],
     /// overlong text is cut with `…` and an empty one reads `?`.
     #[must_use]
     pub fn printable_version(&self) -> String {
@@ -620,7 +631,7 @@ impl AgentRelease {
         let mut out: String = chars
             .by_ref()
             .take(MAX_PRINTED_VERSION_CHARS)
-            .map(|c| if is_terminal_unsafe(c) { '\u{fffd}' } else { c })
+            .map(terminal_replacement)
             .collect();
         if chars.next().is_some() {
             out.push('…');
@@ -707,6 +718,8 @@ mod tests {
         let printed = agent.printable_version();
         assert!(!printed.chars().any(is_terminal_unsafe), "{printed}");
         assert_eq!(printed, "1\u{fffd}[2J\u{fffd}\u{fffd}2");
+        agent.version = "1\t2".to_owned();
+        assert_eq!(agent.printable_version(), "1 2");
         agent.version = "x".repeat(10_000);
         assert_eq!(
             agent.printable_version().chars().count(),
@@ -714,6 +727,15 @@ mod tests {
         );
         agent.version.clear();
         assert_eq!(agent.printable_version(), "?");
+    }
+
+    #[test]
+    fn only_the_tab_becomes_a_space() {
+        assert_eq!(terminal_replacement('\t'), ' ');
+        assert_eq!(terminal_replacement('a'), 'a');
+        for c in ('\0'..='\u{2100}').filter(|&c| c != '\t' && is_terminal_unsafe(c)) {
+            assert_eq!(terminal_replacement(c), '\u{fffd}', "{c:?}");
+        }
     }
 
     #[test]

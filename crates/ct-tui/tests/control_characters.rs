@@ -1,8 +1,8 @@
 //! No string from any source may put control or bidi characters into the screen buffer (#0014).
 
 use ct_proto::{
-    CgroupId, CgroupKind, CgroupNet, CgroupSample, CpuSample, DiskSample, DownReason, MemSample,
-    NetIfaceSample, NodeEvent, NodeId, NodeSample, NodeState, ProcessSample, Tier,
+    AgentRelease, CgroupId, CgroupKind, CgroupNet, CgroupSample, CpuSample, DiskSample, DownReason,
+    MemSample, NetIfaceSample, NodeEvent, NodeId, NodeSample, NodeState, ProcessSample, Tier,
 };
 use ct_tui::{
     render, ConfigNodeEntry, ConfigSnapshot, ConfigTier, ConfigUiState, SshSuggestionItem, Theme,
@@ -15,8 +15,9 @@ use ratatui::Terminal;
 /// ESC, C1 CSI, right-to-left override, isolate, BEL, CR LF, tab and DEL.
 const EVIL: &str = "q\u{1b}\u{9b}\u{202e}\u{2066}\u{7}\r\n\t\u{7f}";
 
-fn evil(tag: &str) -> String {
-    format!("{tag}{EVIL}")
+/// Every string of the fixture is a tag followed by `suffix`.
+fn tagged(tag: &str, suffix: &str) -> String {
+    format!("{tag}{suffix}")
 }
 
 fn forbidden(c: char) -> bool {
@@ -24,7 +25,8 @@ fn forbidden(c: char) -> bool {
         || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn sample() -> NodeSample {
+fn sample(suffix: &str) -> NodeSample {
+    let evil = |tag| tagged(tag, suffix);
     NodeSample {
         timestamp_ms: 1,
         uptime_secs: 100.0,
@@ -68,7 +70,8 @@ fn sample() -> NodeSample {
 }
 
 /// Delivers the scan results; applied again after switching to a view that scans.
-fn scans(st: &mut TuiState) {
+fn scans(st: &mut TuiState, suffix: &str) {
+    let evil = |tag| tagged(tag, suffix);
     let up = NodeId::new(evil("na"));
     st.apply_event(NodeEvent::Processes {
         node: up.clone(),
@@ -103,14 +106,15 @@ fn scans(st: &mut TuiState) {
             net: CgroupNet::Isolated {
                 rx_bytes_per_sec: 1.0,
                 tx_bytes_per_sec: 1.0,
-                ifaces: sample().net,
+                ifaces: sample(suffix).net,
             },
         }],
         omitted: 0,
     });
 }
 
-fn state() -> TuiState {
+fn state(suffix: &str) -> TuiState {
+    let evil = |tag| tagged(tag, suffix);
     let up = NodeId::new(evil("na"));
     let down = NodeId::new("node-b");
     let mut st = TuiState::new(vec![up.clone(), down.clone()], Theme::btop_default());
@@ -129,9 +133,16 @@ fn state() -> TuiState {
     });
     st.apply_event(NodeEvent::Sample {
         node: up.clone(),
-        sample: sample(),
+        sample: sample(suffix),
     });
-    scans(&mut st);
+    st.apply_event(NodeEvent::AgentConnected {
+        node: up.clone(),
+        agent: AgentRelease {
+            version: evil("av"),
+            proto: 1,
+        },
+    });
+    scans(&mut st, suffix);
     st.config_ui = ConfigUiState::new(
         ConfigSnapshot {
             nodes: vec![ConfigNodeEntry {
@@ -191,30 +202,65 @@ fn check(view: &str, st: &TuiState, tags: &[&str]) {
 
 #[test]
 fn no_view_puts_control_characters_into_the_buffer() {
-    let mut st = state();
-    check("overview", &st, &["na", "er"]);
+    visit_views(EVIL, check);
+}
+
+/// A tab is a space in every view, so columns and truncation are those of a space (#0017).
+#[test]
+fn a_tab_renders_exactly_like_a_space() {
+    // Short enough to be shown in full, and long enough to be cut.
+    for tail in ["end".to_owned(), "end\targ".repeat(40)] {
+        let screens = |separator: &str| {
+            let mut screens = Vec::new();
+            let suffix = format!("q\t{tail}").replace('\t', separator);
+            visit_views(&suffix, |view, st, tags| {
+                for (w, h) in [(220, 50), (100, 30), (40, 4)] {
+                    let text = screen(view, st, w, h);
+                    screens.push((view.to_owned(), w, tags.to_vec(), text));
+                }
+            });
+            screens
+        };
+        let spaced = screens(" ");
+        for (view, w, tags, text) in &spaced {
+            if *w == 220 && tail == "end" {
+                for tag in tags {
+                    assert!(text.contains(&format!("{tag}q ")), "{view}: {tag}\n{text}");
+                }
+            }
+        }
+        for (tabbed, spaced) in screens("\t").iter().zip(&spaced) {
+            assert_eq!(tabbed.3, spaced.3, "{} at width {}", spaced.0, spaced.1);
+        }
+    }
+}
+
+/// Hands every view of the fixture, with the tags it shows, to `visit`.
+fn visit_views(suffix: &str, mut visit: impl FnMut(&str, &TuiState, &[&'static str])) {
+    let mut st = state(suffix);
+    visit("overview", &st, &["na", "er"]);
 
     st.select_tab(1);
-    check("node", &st, &["kr", "sd"]);
+    visit("node", &st, &["kr", "sd"]);
 
     st.toggle_processes();
-    scans(&mut st);
-    check("processes", &st, &["us", "cm"]);
+    scans(&mut st, suffix);
+    visit("processes", &st, &["us", "cm"]);
     st.toggle_proc_tree();
-    check("tree", &st, &["cm"]);
+    visit("tree", &st, &["cm"]);
 
     st.select_tab(st.containers_tab_index());
-    scans(&mut st);
-    check("containers", &st, &["ct"]);
+    scans(&mut st, suffix);
+    visit("containers", &st, &["ct"]);
     st.handle_key(KeyEvent::from(KeyCode::Enter));
-    check("containers drill-down", &st, &["cm"]);
+    visit("containers drill-down", &st, &["cm"]);
 
     st.select_tab(st.config_tab_index());
-    check("config", &st, &["cn", "ho", "st"]);
+    visit("config", &st, &["cn", "ho", "st"]);
     st.handle_key(KeyEvent::from(KeyCode::Char('a')));
-    check("config add node", &st, &["sg"]);
+    visit("config add node", &st, &["sg"]);
 
     st.select_tab(0);
     st.toggle_help();
-    check("help", &st, &[]);
+    visit("help", &st, &[]);
 }

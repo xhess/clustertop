@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use ct_proto::{
-    is_terminal_unsafe, CgroupId, CgroupKind, CgroupNet, CgroupSample, CoreSample, CpuModes,
-    DiskSample, MemSample, NodeId, NodeSample, NodeState, ProcessSample,
+    is_terminal_unsafe, terminal_replacement, CgroupId, CgroupKind, CgroupNet, CgroupSample,
+    CoreSample, CpuModes, DiskSample, MemSample, NodeId, NodeSample, NodeState, ProcessSample,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -57,16 +57,17 @@ pub fn render(frame: &mut Frame, state: &TuiState) {
     sanitize_buffer(frame.buffer_mut());
 }
 
-/// Keeps [`is_terminal_unsafe`] characters away from the terminal. Controls take a column
-/// and become U+FFFD; the zero-width bidi characters are dropped.
+/// Keeps [`is_terminal_unsafe`] characters away from the terminal. Controls take a column:
+/// a tab becomes a space, the others U+FFFD. The zero-width bidi characters are dropped.
 fn sanitize_buffer(buf: &mut Buffer) {
     for cell in &mut buf.content {
         let symbol = cell.symbol();
         if !symbol.chars().any(is_terminal_unsafe) {
             continue;
         }
-        if symbol.chars().any(char::is_control) {
-            cell.set_char('\u{fffd}');
+        if let Some(control) = symbol.chars().find(|c| c.is_control()) {
+            // A control character is a grapheme of its own (only CR LF pairs up).
+            cell.set_char(terminal_replacement(control));
         } else {
             let mut kept: String = symbol.chars().filter(|&c| !is_terminal_unsafe(c)).collect();
             if kept.is_empty() {
