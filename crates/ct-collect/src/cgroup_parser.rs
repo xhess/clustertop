@@ -8,8 +8,14 @@ use ct_proto::{CgroupId, CgroupNet, CgroupSample, NetIfaceRaw, CGROUP_PROBE_SCRI
 use crate::cgroup_classify::{canonical_cgroup_id, classify_cgroup};
 use crate::delta::{compute_net_sample, rate};
 use crate::parser::{parse_net_dev, parse_uptime_str, ParseError};
+use crate::tick_buffer::{cgroup_owner, Pool};
 
 const CGROUP_FS_PREFIX: &str = "/sys/fs/cgroup";
+
+/// Estimated bytes a [`CgroupBaseline`] may hold.
+const MAX_BASELINE_BYTES: usize = 256 * 1024;
+/// Charged per cgroup and per interface on top of their sizes, for allocator overhead.
+const ALLOC_COST: usize = 16;
 
 /// Raw per-cgroup counters parsed from a single `CTCGPROBE` tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,6 +502,124 @@ fn parse_cgroup_file_line(entry: &mut RawCgroupEntry, kind: CgroupFileKind, line
     }
 }
 
+/// What a delta reads from the previous values of one cgroup.
+#[derive(Debug, Clone, Copy)]
+struct Previous<'a> {
+    cpu_usage_usec: u64,
+    io_rbytes: u64,
+    io_wbytes: u64,
+    /// `net/dev` of the first process; empty if unknown.
+    net: &'a [NetIfaceRaw],
+}
+
+impl<'a> Previous<'a> {
+    fn of(tick: &'a RawCgroupTick, entry: &RawCgroupEntry) -> Self {
+        Self {
+            cpu_usage_usec: entry.cpu_usage_usec,
+            io_rbytes: entry.io_rbytes,
+            io_wbytes: entry.io_wbytes,
+            net: entry
+                .init_pid
+                .and_then(|pid| tick.pid_net.get(&pid))
+                .map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaselineEntry {
+    id: CgroupId,
+    cpu_usage_usec: u64,
+    io_rbytes: u64,
+    io_wbytes: u64,
+    /// Empty in the host network namespace.
+    net: Box<[NetIfaceRaw]>,
+}
+
+/// The part of a [`RawCgroupTick`] that the next delta reads, bounded in size.
+///
+/// For collectors that keep many baselines (the agent daemon, one per client). Only
+/// classified cgroups are kept, and no `net/dev` of processes in the host network
+/// namespace. About 256 KiB (estimated, not measured per allocation) are shared max-min fairly between owners as
+/// in [`crate::CgroupTickBuffer`]; cgroups left out have no rates in the next delta,
+/// which reports them as zero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CgroupBaseline {
+    uptime_secs: f64,
+    entries: Box<[BaselineEntry]>,
+}
+
+impl CgroupBaseline {
+    /// The baseline of `tick`.
+    #[must_use]
+    pub fn new(tick: &RawCgroupTick) -> Self {
+        Self::with_limit(tick, MAX_BASELINE_BYTES)
+    }
+
+    fn with_limit(tick: &RawCgroupTick, limit: usize) -> Self {
+        let host_names = iface_names(&tick.host_net);
+        let net_of = |entry: &RawCgroupEntry| -> &[NetIfaceRaw] {
+            match entry.init_pid {
+                Some(pid) => match tick.pid_net.get(&pid) {
+                    Some(net) if !in_host_netns(tick, &host_names, pid, net) => net,
+                    _ => &[],
+                },
+                None => &[],
+            }
+        };
+
+        let mut pool = Pool::new(limit);
+        let mut keep = vec![false; tick.cgroups.len()];
+        for (idx, (entry, seq)) in tick.cgroups.iter().zip(0_u32..).enumerate() {
+            let id = entry.id.as_str();
+            if classify_cgroup(id).is_none() {
+                continue;
+            }
+            let cost = net_of(entry).iter().fold(
+                size_of::<BaselineEntry>() + id.len() + ALLOC_COST,
+                |sum, iface| sum + size_of::<NetIfaceRaw>() + iface.name.len() + ALLOC_COST,
+            );
+            keep[idx] = true;
+            let owner = cgroup_owner(id.strip_prefix('/').unwrap_or(id));
+            for dropped in pool.add(owner, seq, cost) {
+                keep[dropped as usize] = false;
+            }
+        }
+
+        Self {
+            uptime_secs: tick.uptime_secs,
+            entries: tick
+                .cgroups
+                .iter()
+                .zip(keep)
+                .filter(|&(_, keep)| keep)
+                .map(|(entry, _)| BaselineEntry {
+                    id: entry.id.clone(),
+                    cpu_usage_usec: entry.cpu_usage_usec,
+                    io_rbytes: entry.io_rbytes,
+                    io_wbytes: entry.io_wbytes,
+                    net: net_of(entry).into(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Like [`diff_cgroups`], with this baseline as the previous tick.
+    #[must_use]
+    pub fn diff(&self, cur: &RawCgroupTick) -> Vec<CgroupSample> {
+        let prev = self.entries.iter().map(|e| {
+            let previous = Previous {
+                cpu_usage_usec: e.cpu_usage_usec,
+                io_rbytes: e.io_rbytes,
+                io_wbytes: e.io_wbytes,
+                net: &e.net,
+            };
+            (e.id.as_str(), previous)
+        });
+        diff_against(self.uptime_secs, prev, cur)
+    }
+}
+
 /// Computes classified [`CgroupSample`]s from two consecutive [`RawCgroupTick`]s.
 ///
 /// Unclassified cgroups (root slices, internal `init.scope` / `container` sub-cgroups,
@@ -503,16 +627,28 @@ fn parse_cgroup_file_line(entry: &mut RawCgroupEntry, kind: CgroupFileKind, line
 /// and unreadable or host-shared network namespaces.
 #[must_use]
 pub fn diff_cgroups(prev: &RawCgroupTick, cur: &RawCgroupTick) -> Vec<CgroupSample> {
-    let dt = cur.uptime_secs - prev.uptime_secs;
-    let valid_dt = cur.uptime_secs >= prev.uptime_secs && dt.is_finite() && dt > 0.0;
+    let entries = prev
+        .cgroups
+        .iter()
+        .map(|e| (e.id.as_str(), Previous::of(prev, e)));
+    diff_against(prev.uptime_secs, entries, cur)
+}
 
-    let prev_by_id: HashMap<&str, &RawCgroupEntry> = if valid_dt {
-        prev.cgroups.iter().map(|c| (c.id.as_str(), c)).collect()
+fn diff_against<'a>(
+    prev_uptime_secs: f64,
+    prev: impl Iterator<Item = (&'a str, Previous<'a>)>,
+    cur: &RawCgroupTick,
+) -> Vec<CgroupSample> {
+    let dt = cur.uptime_secs - prev_uptime_secs;
+    let valid_dt = cur.uptime_secs >= prev_uptime_secs && dt.is_finite() && dt > 0.0;
+
+    let prev_by_id: HashMap<&str, Previous<'a>> = if valid_dt {
+        prev.collect()
     } else {
         HashMap::new()
     };
 
-    let host_iface_names: BTreeSet<&str> = cur.host_net.iter().map(|i| i.name.as_str()).collect();
+    let host_iface_names = iface_names(&cur.host_net);
 
     cur.cgroups
         .iter()
@@ -541,15 +677,8 @@ pub fn diff_cgroups(prev: &RawCgroupTick, cur: &RawCgroupTick) -> Vec<CgroupSamp
                 _ => (0.0, 0.0, 0.0),
             };
 
-            let net = compute_cgroup_net(
-                cur_entry,
-                prev_entry,
-                prev,
-                cur,
-                &host_iface_names,
-                valid_dt,
-                dt,
-            );
+            let net =
+                compute_cgroup_net(cur_entry, prev_entry, cur, &host_iface_names, valid_dt, dt);
 
             Some(CgroupSample {
                 id: cur_entry.id.clone(),
@@ -570,10 +699,28 @@ pub fn diff_cgroups(prev: &RawCgroupTick, cur: &RawCgroupTick) -> Vec<CgroupSamp
         .collect()
 }
 
+fn iface_names(ifaces: &[NetIfaceRaw]) -> BTreeSet<&str> {
+    ifaces.iter().map(|i| i.name.as_str()).collect()
+}
+
+/// Whether `pid` of `tick` shares the host network namespace: by namespace identifier,
+/// or, where one of the two is unknown, by having the same interfaces.
+fn in_host_netns(
+    tick: &RawCgroupTick,
+    host_iface_names: &BTreeSet<&str>,
+    pid: u32,
+    ifaces: &[NetIfaceRaw],
+) -> bool {
+    if let (Some(host_ns), Some(pid_ns)) = (&tick.host_netns, tick.pid_netns.get(&pid)) {
+        host_ns == pid_ns
+    } else {
+        !host_iface_names.is_empty() && iface_names(ifaces) == *host_iface_names
+    }
+}
+
 fn compute_cgroup_net(
     cur_entry: &RawCgroupEntry,
-    prev_entry: Option<&RawCgroupEntry>,
-    prev: &RawCgroupTick,
+    prev: Option<Previous<'_>>,
     cur: &RawCgroupTick,
     host_iface_names: &BTreeSet<&str>,
     valid_dt: bool,
@@ -586,30 +733,17 @@ fn compute_cgroup_net(
         return CgroupNet::Unreadable;
     };
 
-    if let (Some(host_ns), Some(pid_ns)) = (&cur.host_netns, cur.pid_netns.get(&pid)) {
-        if host_ns == pid_ns {
-            return CgroupNet::Host;
-        }
-    } else if !host_iface_names.is_empty() {
-        let cur_names: BTreeSet<&str> = cur_ifaces.iter().map(|i| i.name.as_str()).collect();
-        if cur_names == *host_iface_names {
-            return CgroupNet::Host;
-        }
+    if in_host_netns(cur, host_iface_names, pid, cur_ifaces) {
+        return CgroupNet::Host;
     }
 
-    let prev_ifaces = if valid_dt {
-        prev_entry
-            .and_then(|e| e.init_pid)
-            .and_then(|ppid| prev.pid_net.get(&ppid))
-    } else {
-        None
-    };
+    // Empty unless there are previous values for this cgroup.
+    let prev_ifaces = prev.map_or(&[][..], |p| p.net);
 
     let ifaces: Vec<_> = cur_ifaces
         .iter()
         .map(|cur_iface| {
-            let prev_iface =
-                prev_ifaces.and_then(|list| list.iter().find(|p| p.name == cur_iface.name));
+            let prev_iface = prev_ifaces.iter().find(|p| p.name == cur_iface.name);
             compute_net_sample(prev_iface, cur_iface, if valid_dt { dt } else { 0.0 })
         })
         .collect();
@@ -629,5 +763,207 @@ fn compute_cgroup_net(
         rx_bytes_per_sec,
         tx_bytes_per_sec,
         ifaces,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    const HOST: &str = "net:[1]";
+
+    /// Adds a cgroup with one process in the namespace `ns` (`None`: unknown) with `ifaces`.
+    fn add(
+        t: &mut CgroupTickBuilder,
+        dir: &str,
+        pid: u32,
+        ns: Option<&str>,
+        ifaces: &[&str],
+        n: u64,
+    ) {
+        if let Some(ns) = ns {
+            t.netns(pid, ns);
+        }
+        t.pid_net(pid, &net_dev(ifaces, n));
+        t.cgroup_file(dir, "cpu.stat", &format!("usage_usec {}\n", n * 1000));
+        t.cgroup_file(
+            dir,
+            "io.stat",
+            &format!("8:0 rbytes={n} wbytes={}\n", n * 2),
+        );
+        t.cgroup_file(dir, "cgroup.procs", &format!("{pid}\n"));
+    }
+
+    fn net_dev(ifaces: &[&str], n: u64) -> String {
+        let mut text = String::new();
+        for i in ifaces {
+            let _ = writeln!(text, "{i}: {n} 1 0 0 0 0 0 0 {n} 1 0 0 0 0 0 0");
+        }
+        text
+    }
+
+    fn builder(uptime: u32) -> CgroupTickBuilder {
+        let mut t = CgroupTickBuilder::new(&format!("{uptime}.0 0.0")).expect("uptime");
+        t.netns(1, HOST);
+        t.host_net(&net_dev(&["lo", "eth0"], 1));
+        t
+    }
+
+    /// Host namespace, isolated, unknown but like the host, unknown and different.
+    fn mixed(uptime: u32, n: u64) -> RawCgroupTick {
+        let mut t = builder(uptime);
+        add(
+            &mut t,
+            "system.slice/a.service",
+            10,
+            Some(HOST),
+            &["lo", "eth0"],
+            n,
+        );
+        add(
+            &mut t,
+            "lxc.payload.b",
+            20,
+            Some("net:[2]"),
+            &["lo", "eth0"],
+            n,
+        );
+        add(
+            &mut t,
+            "system.slice/c.service",
+            30,
+            None,
+            &["lo", "eth0"],
+            n,
+        );
+        add(&mut t, "lxc.payload.d", 40, None, &["lo", "veth0"], n);
+        t.cgroup_file("system.slice", "cpu.stat", "usage_usec 1\n");
+        t.finish()
+    }
+
+    #[test]
+    fn a_baseline_gives_the_rates_of_the_full_tick() {
+        let (prev, cur) = (mixed(100, 1000), mixed(102, 5000));
+        let baseline = CgroupBaseline::new(&prev);
+        assert_eq!(baseline.diff(&cur), diff_cgroups(&prev, &cur));
+        assert!(baseline.diff(&cur).iter().all(|s| s.cpu_pct > 0.0));
+        // A reboot resets the rates in both.
+        assert_eq!(
+            CgroupBaseline::new(&cur).diff(&prev),
+            diff_cgroups(&cur, &prev)
+        );
+    }
+
+    /// Its host counters are not kept, so the first delta cannot compare against them.
+    #[test]
+    fn a_process_leaving_the_host_namespace_has_no_network_rate_once() {
+        let tick = |uptime, ns, n| {
+            let mut t = builder(uptime);
+            add(
+                &mut t,
+                "system.slice/a.service",
+                10,
+                Some(ns),
+                &["lo", "eth0"],
+                n,
+            );
+            t.finish()
+        };
+        let (host, own) = (tick(100, HOST, 1000), tick(102, "net:[2]", 5000));
+        let rx = |samples: &[CgroupSample]| match samples[0].net {
+            CgroupNet::Isolated {
+                rx_bytes_per_sec, ..
+            } => rx_bytes_per_sec,
+            ref net => panic!("{net:?}"),
+        };
+        let first = CgroupBaseline::new(&host).diff(&own);
+        assert!(rx(&first).abs() < f64::EPSILON, "{first:?}");
+        assert!(first[0].cpu_pct > 0.0, "{first:?}");
+
+        let next = CgroupBaseline::new(&own).diff(&tick(104, "net:[2]", 9000));
+        assert!(rx(&next) > 0.0, "{next:?}");
+    }
+
+    #[test]
+    fn a_baseline_keeps_only_what_the_next_delta_reads() {
+        let baseline = CgroupBaseline::new(&mixed(100, 1000));
+        let kept: Vec<(&str, usize)> = baseline
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.net.len()))
+            .collect();
+        // No slice, and no `net/dev` of processes in the host namespace.
+        assert_eq!(
+            kept,
+            [
+                ("/system.slice/a.service", 0),
+                ("/lxc.payload.b", 2),
+                ("/system.slice/c.service", 0),
+                ("/lxc.payload.d", 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_oversized_baseline_is_bounded_and_shared_between_owners() {
+        let tick = |uptime, n| {
+            let mut t = builder(uptime);
+            for i in 0..4000_u32 {
+                let dir = format!("lxc.payload.big/system.slice/u{i:04}.service");
+                add(&mut t, &dir, 100 + i, Some("net:[2]"), &["lo", "eth0"], n);
+            }
+            add(
+                &mut t,
+                "system.slice/small.service",
+                50,
+                Some("net:[3]"),
+                &["eth0"],
+                n,
+            );
+            t.finish()
+        };
+        let (prev, cur) = (tick(100, 1000), tick(102, 5000));
+        let baseline = CgroupBaseline::new(&prev);
+        let bytes: usize = baseline
+            .entries
+            .iter()
+            .map(|e| {
+                size_of::<BaselineEntry>()
+                    + e.id.as_str().len()
+                    + ALLOC_COST
+                    + e.net
+                        .iter()
+                        .map(|i| size_of::<NetIfaceRaw>() + i.name.len() + ALLOC_COST)
+                        .sum::<usize>()
+            })
+            .sum();
+        assert!(bytes <= MAX_BASELINE_BYTES, "{bytes}");
+        assert!(bytes > MAX_BASELINE_BYTES / 2, "{bytes}");
+
+        let (bounded, full) = (baseline.diff(&cur), diff_cgroups(&prev, &cur));
+        assert_eq!(bounded.len(), full.len());
+        let same = bounded.iter().zip(&full).filter(|(b, f)| b == f).count();
+        assert_eq!(same, baseline.entries.len());
+        // The other owner is not displaced, although it comes last.
+        assert_eq!(bounded.last(), full.last());
+        // The rest shows zero rates.
+        for (b, _) in bounded.iter().zip(&full).filter(|(b, f)| b != f) {
+            assert!(b.cpu_pct == 0.0 && b.io_read_bytes_per_sec == 0.0, "{b:?}");
+            let CgroupNet::Isolated {
+                rx_bytes_per_sec, ..
+            } = b.net
+            else {
+                panic!("{b:?}");
+            };
+            assert!(rx_bytes_per_sec.abs() < f64::EPSILON, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn one_cgroup_beyond_the_limit_is_left_out() {
+        let baseline = CgroupBaseline::with_limit(&mixed(100, 1000), 0);
+        assert!(baseline.entries.is_empty());
     }
 }

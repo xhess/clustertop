@@ -9,7 +9,8 @@
 //! aligned to the same grid. So clients share one recent raw snapshot ([`ScanSource`]),
 //! only one scan per kind and one delta or encoding run at a time, encoded lists are
 //! small ([`MAX_SCAN_FRAME_BYTES`]) because a stalled client keeps its frame, and each
-//! client keeps its own delta baseline with just the data the next delta needs.
+//! client keeps its own delta baseline with just the data the next delta needs; a cgroup
+//! baseline is bounded ([`CgroupBaseline`]).
 //!
 //! A read below `/proc` can hang (a process stuck while its memory map is locked), so no
 //! client ever waits for another one's scan: it is told to come back
@@ -28,8 +29,8 @@ use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
 
 use ct_collect::{
-    diff_cgroups, diff_processes, CgroupTickBuilder, ProcTickBuilder, RawCgroupTick, RawProcEntry,
-    RawProcTick,
+    diff_cgroups, diff_processes, CgroupBaseline, CgroupTickBuilder, ProcTickBuilder,
+    RawCgroupTick, RawProcEntry, RawProcTick,
 };
 use ct_proto::{encode_frame, CgroupSample, Msg, ProcessSample, WireError};
 
@@ -173,7 +174,7 @@ impl<T> Shared<T> {
 pub(crate) struct ScanSource {
     roots: Roots,
     processes: Shared<RawProcTick>,
-    cgroups: Shared<RawCgroupTick>,
+    cgroups: Shared<CgroupSnapshot>,
     /// Held for delta and encoding (CPU only), to bound peak memory.
     work: Mutex<()>,
 }
@@ -541,11 +542,24 @@ impl Scanner for ProcessScanner {
     }
 }
 
+/// A cgroup tick with the baseline it leaves behind, built once for all clients.
+#[derive(Debug)]
+struct CgroupSnapshot {
+    tick: RawCgroupTick,
+    baseline: Arc<CgroupBaseline>,
+}
+
+fn take_cgroup_snapshot(roots: &Roots) -> Option<CgroupSnapshot> {
+    let tick = read_cgroup_tick(roots)?;
+    let baseline = Arc::new(CgroupBaseline::new(&tick));
+    Some(CgroupSnapshot { tick, baseline })
+}
+
 /// One client's cgroup scan.
 #[derive(Debug)]
 pub(crate) struct CgroupScanner {
     source: Arc<ScanSource>,
-    prev: Option<Arc<RawCgroupTick>>,
+    prev: Option<Arc<CgroupBaseline>>,
     waiting_since: Option<Instant>,
 }
 
@@ -559,20 +573,23 @@ impl CgroupScanner {
     }
 
     /// A snapshot at most `max_age` old, or newer than the start of this wait.
-    fn snapshot(&mut self, max_age: Duration) -> Poll<Option<Arc<RawCgroupTick>>> {
+    fn snapshot(&mut self, max_age: Duration) -> Poll<Option<Arc<CgroupSnapshot>>> {
         let since = *self.waiting_since.get_or_insert_with(Instant::now);
         let source = &self.source;
         let snapshot = ready!(source
             .cgroups
-            .poll(max_age, since, || { read_cgroup_tick(&source.roots) }));
+            .poll(max_age, since, || take_cgroup_snapshot(&source.roots)));
         self.waiting_since = None;
         Poll::Ready(snapshot)
     }
 
     /// Samples of `cur` against the previous run.
-    fn samples(&mut self, cur: Arc<RawCgroupTick>) -> Vec<CgroupSample> {
-        let samples = diff_cgroups(self.prev.as_deref().unwrap_or(&cur), &cur);
-        self.prev = Some(cur);
+    fn samples(&mut self, cur: &CgroupSnapshot) -> Vec<CgroupSample> {
+        let samples = match &self.prev {
+            Some(prev) => prev.diff(&cur.tick),
+            None => diff_cgroups(&cur.tick, &cur.tick),
+        };
+        self.prev = Some(Arc::clone(&cur.baseline));
         samples
     }
 }
@@ -584,7 +601,7 @@ impl Scanner for CgroupScanner {
         let snapshot = ready!(self.snapshot(shared_age(interval)));
         let source = Arc::clone(&self.source);
         let _one_at_a_time = lock(&source.work);
-        Poll::Ready(snapshot.and_then(|cur| cgroup_frame(self.samples(cur))))
+        Poll::Ready(snapshot.and_then(|cur| cgroup_frame(self.samples(&cur))))
     }
 }
 
@@ -690,7 +707,8 @@ mod tests {
         let Poll::Ready(snapshot) = scan.snapshot(Duration::ZERO) else {
             panic!("nobody else is scanning");
         };
-        Some(scan.samples(snapshot?))
+        let snapshot = snapshot?;
+        Some(scan.samples(&snapshot))
     }
 
     fn auxv(pairs: &[(usize, usize)]) -> Vec<u8> {
@@ -811,9 +829,10 @@ mod tests {
         }
 
         let mut scan = CgroupScanner::new(Arc::new(ScanSource::new(t.roots())));
-        let Poll::Ready(Some(tick)) = scan.snapshot(Duration::ZERO) else {
+        let Poll::Ready(Some(snapshot)) = scan.snapshot(Duration::ZERO) else {
             panic!("no snapshot");
         };
+        let tick = &snapshot.tick;
         let ids: Vec<&str> = tick.cgroups.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, names.map(|n| format!("/system.slice/{n}")));
         assert!(tick.cgroups.iter().all(|c| c.cpu_usage_usec == 7));
@@ -835,9 +854,10 @@ mod tests {
         let source = Arc::new(ScanSource::new(t.roots()));
 
         let mut scan = CgroupScanner::new(Arc::clone(&source));
-        let Poll::Ready(Some(tick)) = scan.snapshot(Duration::ZERO) else {
+        let Poll::Ready(Some(snapshot)) = scan.snapshot(Duration::ZERO) else {
             panic!("no snapshot");
         };
+        let tick = &snapshot.tick;
         let found: Vec<(&str, u64)> = tick
             .cgroups
             .iter()
@@ -888,6 +908,26 @@ mod tests {
 
         assert_eq!(shared_age(Duration::from_millis(100)).as_millis(), 25);
         assert_eq!(shared_age(Duration::from_secs(5)), MAX_SHARED_AGE);
+    }
+
+    #[test]
+    fn aligned_clients_share_one_cgroup_baseline() {
+        let t = Tree::new("baseline");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.cgroup("system.slice/app.service", None, 7);
+        let source = Arc::new(ScanSource::new(t.roots()));
+        let mut a = CgroupScanner::new(Arc::clone(&source));
+        let mut b = CgroupScanner::new(source);
+        for scan in [&mut a, &mut b] {
+            let Poll::Ready(Some(snapshot)) = scan.snapshot(Duration::from_secs(60)) else {
+                panic!("no snapshot");
+            };
+            scan.samples(&snapshot);
+        }
+        assert!(Arc::ptr_eq(
+            a.prev.as_ref().expect("a"),
+            b.prev.as_ref().expect("b")
+        ));
     }
 
     #[test]

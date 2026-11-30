@@ -28,7 +28,7 @@ const LINE_COST: usize = 64;
 /// cgroup subtrees): while over the limit, the owner holding the most loses its latest
 /// entry (a process, or a cgroup).
 #[derive(Debug)]
-struct Pool<K> {
+pub(crate) struct Pool<K> {
     limit: usize,
     total: usize,
     owners: HashMap<K, (usize, Vec<(u32, usize)>)>,
@@ -36,7 +36,7 @@ struct Pool<K> {
 }
 
 impl<K: Clone + Ord + Hash> Pool<K> {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
             total: 0,
@@ -46,7 +46,7 @@ impl<K: Clone + Ord + Hash> Pool<K> {
     }
 
     /// Charges `cost` for entry `id` of `owner`; returns the entries to drop from this pool.
-    fn add(&mut self, owner: K, id: u32, cost: usize) -> Vec<u32> {
+    pub(crate) fn add(&mut self, owner: K, id: u32, cost: usize) -> Vec<u32> {
         let (bytes, ids) = self.owners.entry(owner.clone()).or_default();
         let mut key = (*bytes, owner);
         self.by_size.remove(&key);
@@ -245,7 +245,7 @@ enum Content {
 
 /// Who a cgroup's budget share belongs to: its path up to the first cgroup that is not a
 /// slice, so a container or unit counts together with everything below it.
-fn cgroup_owner(rel: &str) -> &str {
+pub(crate) fn cgroup_owner(rel: &str) -> &str {
     let mut end = 0;
     for segment in rel.split('/') {
         end += segment.len();

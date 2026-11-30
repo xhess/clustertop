@@ -1,12 +1,12 @@
 # Plan 0024: Fair and visible agent scan limits, protocol 2
-Issues: [0036](../0036-agent-cgroup-baselines-exceed-memory.md) (first, independent), [0024](../0024-agent-scan-limits-silent.md), [0033](../0033-support-two-protocol-versions.md) · ADRs: 0003, 0007, 0009
+Issues: [0036](../closed/0036-agent-cgroup-baselines-exceed-memory.md) (first, independent), [0024](../0024-agent-scan-limits-silent.md), [0033](../0033-support-two-protocol-versions.md) · ADRs: 0003, 0007, 0009
 
 ## Goal
-Agent scans have bounded memory, share their limits fairly and tell the client how much they left out. This is the first protocol version bump, so both sides learn to speak versions 1 and 2.
+Agent scans have bounded memory, share their limits fairly and tell the client how much they left out and which rows have no rates. This is the first protocol version bump, so both sides learn to speak versions 1 and 2.
 
 ## Scope / non-goals
-- In: the limits in `ct-agent/src/scan.rs` (including the PID and directory lists collected before them), the owner rule shared with Tier 0, the daemon's scan baselines, protocol 2, version-dependent encoding and decoding, golden files for both versions.
-- Out: #0025 (activity-blind eviction in Tier 0, flapping, Tier 0 counting directories that are never shown), #0035, any probe script or probe version change, any UI layout change, removing protocol 1.
+- In: the limits in `ct-agent/src/scan.rs` (including the PID and directory lists collected before them), the owner rule shared with Tier 0, the daemon's scan baselines, protocol 2, version-dependent encoding and decoding, golden files for both versions, flagging and showing cgroup rows without rates.
+- Out: #0025 (activity-blind eviction in Tier 0, flapping, Tier 0 counting directories that are never shown), #0035, any probe script or probe version change, any UI layout change (a "no rate" placeholder in existing cells is not one), removing protocol 1.
 - Not changed: the 4 MiB bound on `/etc/passwd`; scan time, which stays unbounded; a hung `/proc` read (plan 0006).
 
 ## Design
@@ -28,15 +28,28 @@ Two appended variants; nothing existing changes:
 enum Msg {
     /* Hello .. Cgroups: indices 0..=6 unchanged */
     ProcessList { processes: Vec<ProcessSample>, omitted: u32 }, // 7, protocol 2
-    CgroupList { cgroups: Vec<CgroupSample>, omitted: u32 },     // 8, protocol 2
+    CgroupList {                                                 // 8, protocol 2
+        cgroups: Vec<CgroupSample>,
+        omitted: u32,
+        no_rates: Vec<u32>,
+    },
 }
 ```
 
 - `omitted` is one number: entries the agent left out at any stage (read or frame limit). It travels with the list, so the two cannot get out of step.
+- `no_rates`: ascending indices into `cgroups` of the rows without previous values, whose CPU, IO and network rates are unknown and sent as 0 (see "Rows without rates"). Indices instead of a field in `CgroupSample`: that struct is also part of version 1, so changing it would need a frozen copy.
 - `Msg::versions()` returns the protocol versions a message belongs to: `Processes`/`Cgroups` only 1, `ProcessList`/`CgroupList` from 2, everything else from 1. The `match` is exhaustive.
 - `PROTOCOL_VERSION = 2`, `PROTOCOL_MIN_VERSION = 1`.
 
 Because postcard identifies variants by declaration order, one `Msg` type decodes both versions. No mirrored v1 types or conversion code are needed.
+
+### Rows without rates
+The baseline bound (#0036) leaves cgroups without previous values, permanently the same ones while the node does not change. Their rates are not zero but unknown.
+- `CgroupBaseline::diff` also reports the ids it had no values for. A cgroup new since the last scan counts too, rightly: it has no rate yet. On a client's first scan, without a baseline, nothing is flagged, as now.
+- The scanner turns the ids into indices after the frame selection and its sort. The indices count against the frame limit.
+- An index outside `cgroups` is ignored by the client.
+- The client carries the flag with the list (`NodeEvent`, the `watch` channel) and the TUI shows a placeholder instead of 0 for CPU, IO and, for isolated namespaces, network rates; sorting treats such a row as 0. Any sum that includes such a row is a lower bound.
+- Version 1 lists and Tier 0 flag nothing: there such rows stay indistinguishable from idle ones.
 
 ### Version-dependent encoding and decoding
 - `Hello`, `Welcome` and `Reject` are exchanged before or while the version is agreed. They must never change. `Subscribe` is unchanged in version 2.
@@ -44,7 +57,7 @@ Because postcard identifies variants by declaration order, one `Msg` type decode
 - **Agent receives**: `serve_connection` knows the negotiated version and, after `Welcome`, answers a message whose `versions()` does not contain it with `Reject{UnexpectedMessage}`, before looking at its kind. This is the agent's half of "decoded by negotiated version" (#0033). Today the only valid messages, `Hello` and `Subscribe`, are identical in both versions, so `ChannelInput` and `SocketInput` (which decode before and beside the handshake) stay as they are. A later version that changes `Subscribe` adds its variant here.
 - **Client sends**: the same two messages. No change.
 - **Client receives**: `FrameDecoder::set_protocol(v)`, called after `check_handshake_reply`; from then on a message whose `versions()` does not contain `v` is a decode error. Decoding is lazy (one frame per `next_msg`), so frames already buffered are checked too. Before the call everything is accepted (handshake).
-- Client event mapping: v1 lists give `omitted: 0`, v2 lists their count. The cgroup `watch` channel in `session.rs` carries `(list, omitted)`; `forward_agent_cgroups` no longer hard-codes 0. `NodeEvent` and the TUI already show "N omitted"; only the "(Tier 0 only)" doc comments change.
+- Client event mapping: v1 lists give `omitted: 0`, v2 lists their count. The cgroup `watch` channel in `session.rs` carries `(list, omitted, no_rates)`; `forward_agent_cgroups` no longer hard-codes 0. `NodeEvent` and the TUI already show "N omitted"; only the "(Tier 0 only)" doc comments change.
 
 | Client | Agent | Negotiated | Result |
 |---|---|---|---|
@@ -86,7 +99,7 @@ Limits, accepted and to be documented (`README.md`):
 ### Fair frame limit (replaces the halving in `encode_capped`)
 - Make the max-min `Pool` of `ct-collect/src/tick_buffer.rs` public, so Tier 0 and the agent share one rule.
 - `MAX_SCAN_FRAME_BYTES` goes from 1 MiB to 512 KiB (decided); the compile-time assertion on all clients' frames becomes 16 MiB.
-- If the whole list does not fit it: sort busiest first (CPU, then memory), feed the entries into a `Pool` by owner with their encoded size as cost, keep the survivors. The owner holding the most bytes loses its least busy entry. Reserve a few bytes for the envelope and count; encode once.
+- If the whole list does not fit it: sort busiest first (CPU, then memory), feed the entries into a `Pool` by owner with their encoded size as cost, keep the survivors. The owner holding the most bytes loses its least busy entry. Reserve a few bytes for the envelope and count, and for flagged cgroups the size of their index; encode once.
 - Encoded size comes from a small `ct-proto` helper (`postcard::experimental::serialized_size`).
 
 ### Bounded process scan
@@ -108,7 +121,7 @@ Each `CgroupScanner` keeps the previous `Arc<RawCgroupTick>`. Clients that scan 
 
 - Keep only what `diff_cgroups` reads from the previous tick: uptime; per cgroup the id, CPU and IO counters and first PID; `net/dev` only of PIDs outside the host network namespace (for host namespace PIDs the previous counters are never used).
 - Build it once per snapshot, so aligned clients still share it. It lives in `ct-collect`, which owns the delta.
-- Bound it to 256 KiB. Cgroups beyond that have no previous values and show zero rates; choose them max-min fairly by `cgroup_owner` (`Pool`), so the later owner rule applies here without further change.
+- Bound it to about 256 KiB. Cgroups beyond that have no previous values and show zero rates until protocol 2 flags them ("Rows without rates"); choose them max-min fairly by `cgroup_owner` (`Pool`), so the later owner rule applies here without further change.
 
 ### Daemon memory
 **Decided by the maintainer (2026-11-30):** smaller limits (512 KiB frames, 1 MiB process budget), `MemoryMax=64M` and 32 clients stay, and the result is measured.
@@ -141,7 +154,7 @@ No probe change, no probe version change. With the container part of the owner r
 - `tests/golden/wire-v1.txt` stays byte for byte as committed.
 - The test loops over `PROTOCOL_MIN_VERSION..=PROTOCOL_VERSION`. For each `v` it renders the samples whose `versions()` contain `v` and compares them with `wire-v<v>.txt`.
 - The file header ("Wire format of protocol version N") takes the looped `v`, not `PROTOCOL_VERSION`. The comparison skips comment lines and would not notice a wrong one, and a recreated `wire-v1.txt` must stay byte for byte identical.
-- New samples (`process_list`, `process_list_empty`, `cgroup_list`, `cgroup_list_empty`, with non-zero `omitted` in the filled ones) are appended to `samples()`. `wire-v2.txt` is the v1 blocks without the four old list blocks, plus the four new ones.
+- New samples (`process_list`, `process_list_empty`, `cgroup_list`, `cgroup_list_empty`, with non-zero `omitted` in the filled ones and non-empty `no_rates` in `cgroup_list`) are appended to `samples()`. `wire-v2.txt` is the v1 blocks without the four old list blocks, plus the four new ones.
 - `CT_BLESS_WIRE=1` still only creates a missing file, and only for `PROTOCOL_VERSION`; a missing older file is always a failure.
 - `samples_decode_to_themselves` uses a decoder set to each version, and asserts that a message outside the version is refused.
 - Since both files are compared against the current types, any change to a handshake message or to a sample struct fails for version 1 too.
@@ -158,7 +171,8 @@ No new ADR. ADR 0009 already decides negotiation, the bump and keeping the previ
 ## Steps
 Each step is one commit, passes `scripts/check.sh` and leaves a working program. `feat`/`fix` commits are followed by a minor release (`scripts/release.sh`); nothing is pushed.
 
-- [ ] `fix(agent): bound the cgroup scan baselines` (#0036): compact, bounded baseline; measure cgroup scans with 32 clients and different intervals, note the result below, close #0036. Independent of everything after it.
+- [x] `fix(agent): bound the cgroup scan baselines` (#0036): compact, bounded baseline; measure cgroup scans with 32 clients and different intervals, note the result below, close #0036. Independent of everything after it.
+  Done 2026-11-30. Peak RSS with 32 clients and cgroup scans only, three fixtures: 135 to 138 MiB before, 17 to 36 MiB after with 32 distinct baselines; 62 to 124 MiB before, 20 to 41 MiB after with mixed intervals and stalled or slow readers (static musl, private namespace, no `MemoryMax`, socket buffers not counted; details in the issue).
 - [ ] `fix(collect): share Tier 0 scan limits per user slice and container` (#0024): owner function, used by both Tier 0 buffers including the command line pool; public `Pool`; the limits in `README.md`. This changes what Tier 0 omits, and the release note must say so: `scripts/release.sh` builds `RELEASES.md` from commit subjects, so keep "Tier 0" in the subject.
 - [ ] `fix(agent): share the scan frame limit between users` (#0024): new selection in `scan.rs`; 512 KiB frames. No wire change.
 - [ ] `fix(agent): bound the memory of a process scan` (#0024): 1 MiB builder budget, streamed PID names, compact baseline. No wire change.
@@ -166,11 +180,12 @@ Each step is one commit, passes `scripts/check.sh` and leaves a working program.
   After this step, run the full memory measurement ("Daemon memory") and note the result below.
 - [ ] `refactor(proto): handle messages by protocol version` (#0033): `Msg::versions()`, `FrameDecoder::set_protocol` (called by the client after the handshake), the check in `serve_connection`, golden loop. Still only version 1, no change for valid peers.
 - [ ] `feat(proto): report omitted scan entries with protocol 2` (#0024, #0033), in one commit because a partial bump would be a released half format:
-  - `ct-proto`: variants, version constants, new samples, `wire-v2.txt`.
-  - `ct-agent`: variant by negotiated version; counts from all three stages.
+  - `ct-proto`: variants (`CgroupList` with `no_rates`), version constants, new samples, `wire-v2.txt`.
+  - `ct-agent`: variant by negotiated version; counts from all three stages; `no_rates` from the baseline delta.
   - `clustertop`: handle the new variants.
+  - `ct-tui`: show rows without rates differently from idle ones (through `ui_kit`).
   - Tests and snapshots that expect `p1` for a current agent (`ct-tui` `view_snapshots` and `render_snapshot.rs`).
-  - Docs: `docs/versioning.md` (replace the "#0033" sentence, add "Later changes", the retention rule, one golden file per supported version), `README.md` (omitted count, `p2` example).
+  - Docs: `docs/versioning.md` (replace the "#0033" sentence, add "Later changes", the retention rule, one golden file per supported version), `README.md` (omitted count, rows without rates, `p2` example).
 - [ ] `doc(issues): close 0024 and 0033`: move both, fix plan links, update `docs/roadmap.md`.
 
 Until the release of the `feat(proto)` step, `wire-v2.txt` may still be deleted and recreated; afterwards it is frozen.
@@ -184,6 +199,7 @@ Until the release of the `feat(proto)` step, `wire-v2.txt` may still be deleted 
 - Old client, new agent (real `agent --stdio`): `Hello{1,1}` gives `Welcome{proto:1}`, and a decoder set to 1 reads process and cgroup lists. Unit test: the scanners build the v1 variant for proto 1 even when entries were omitted.
 - New client, old agent (scripted frames, as in `agent_dispatch.rs`): `Welcome{proto:1}` plus v1 lists give events with `omitted: 0`.
 - New and new: `omitted` arrives in `NodeEvent` for processes and cgroups.
+- Rows without rates: over a small baseline bound the indices name exactly the rows without previous values, also after the frame sort; none on the first scan; a TUI snapshot shows the placeholder.
 - A v2 variant on a v1 session, and the reverse, ends the session with a decode error.
 - Agent side by version: after `Welcome{proto:1}` a v2 variant from the client gets `Reject{UnexpectedMessage}`.
 - No common version: agent answers `Hello{3,3}` with `NoCommonVersion{1,2}`. Client: add a scripted `NoCommonVersion{3,3}` case ("agent too new") to `fallback_matrix` in `crates/ct/tests/agent_dispatch.rs`. "Agent too old" is already covered there by `reject_old` (`no_common(0, 0)`, case "agent max below client min after handshake"), which stays valid while the client minimum is 1. Both end on Tier 0.
@@ -210,3 +226,4 @@ Risks:
 ## Changes
 - 2026-11-30: after review. Owner rule for subordinate UIDs; daemon memory with cgroup baselines and send buffers; PID and directory lists bounded; agent-side version check; builder change; golden header; step and test corrections.
 - 2026-11-30: maintainer decisions recorded; cgroup baselines split off as #0036 and made the first step; owner rule limits; command line pool follows the owner rule.
+- 2026-11-30: after the review of #0036: protocol 2 flags cgroup rows without rates (`no_rates`).
