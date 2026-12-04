@@ -17,8 +17,8 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{
-    CgroupGroup, CgroupKey, CgroupKindFilter, CgroupSort, CpuViewMode, NetViewMode, NodeView,
-    ProcSort, SidePaneMode, TuiState,
+    CgroupGroup, CgroupKey, CgroupKindFilter, CgroupSort, CpuViewMode, HitMap, NetViewMode,
+    NodeView, ProcSort, SidePaneMode, TuiState,
 };
 use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditNodeField};
 use crate::cpu_chart::{CpuChartWidget, CpuModeChartWidget, CpuSeries};
@@ -80,7 +80,70 @@ fn sanitize_buffer(buf: &mut Buffer) {
     }
 }
 
+#[inline]
+fn advance_x(x: u16, delta: usize) -> u16 {
+    x.saturating_add(u16::try_from(delta).unwrap_or(u16::MAX))
+}
+
+fn clipped_row_rect(x: u16, y: u16, width: usize, max_x: u16) -> Option<Rect> {
+    if x >= max_x || width == 0 {
+        return None;
+    }
+    let avail = usize::from(max_x - x);
+    let clamped = width.min(avail);
+    u16::try_from(clamped)
+        .ok()
+        .filter(|&w| w > 0)
+        .map(|w| Rect::new(x, y, w, 1))
+}
+
+fn panel_title_rect(area: Rect, title: &str) -> Option<Rect> {
+    if area.width < 3 || area.height == 0 {
+        return None;
+    }
+    let max_x = area.x.saturating_add(area.width.saturating_sub(1));
+    clipped_row_rect(
+        area.x.saturating_add(1),
+        area.y,
+        ui::display_width(title) + 3,
+        max_x,
+    )
+}
+
+fn record_node_row(hm: &mut HitMap, inner: Rect, row_idx: usize, node_idx: usize) {
+    if let Ok(row_offset) = u16::try_from(row_idx) {
+        hm.node_rows.push((
+            Rect::new(inner.x, inner.y.saturating_add(row_offset), inner.width, 1),
+            1 + node_idx,
+        ));
+    }
+}
+
+fn record_node_stripes(hm: &mut HitMap, area: Rect, visible: &[(usize, &NodeId, &NodeView)]) {
+    let num_stripes = visible.len().min(usize::from(area.height));
+    if area.width == 0 || area.height == 0 || num_stripes == 0 {
+        return;
+    }
+    let total_h = usize::from(area.height);
+    let base_h = total_h / num_stripes;
+    let rem_h = total_h % num_stripes;
+    let mut y_cursor = area.y;
+    for (stripe_idx, &(node_idx, _, _)) in visible[..num_stripes].iter().enumerate() {
+        let stripe_h = u16::try_from(base_h + usize::from(stripe_idx < rem_h)).unwrap_or(0);
+        if stripe_h == 0 {
+            continue;
+        }
+        hm.node_rows.push((
+            Rect::new(area.x, y_cursor, area.width, stripe_h),
+            1 + node_idx,
+        ));
+        y_cursor = y_cursor.saturating_add(stripe_h);
+    }
+}
+
 fn render_screen(frame: &mut Frame, state: &TuiState) {
+    state.hit_map.borrow_mut().clear();
+
     let area = frame.area();
     let theme = &state.theme;
     let truecolor = state.truecolor;
@@ -104,6 +167,9 @@ fn render_screen(frame: &mut Frame, state: &TuiState) {
         if state.show_help {
             render_help_overlay(frame, area, state);
         }
+        if state.show_help || !matches!(state.config_ui.modal, ConfigModal::None) {
+            state.hit_map.borrow_mut().clear();
+        }
         return;
     }
 
@@ -123,6 +189,10 @@ fn render_screen(frame: &mut Frame, state: &TuiState) {
     if state.show_help {
         render_help_overlay(frame, area, state);
     }
+
+    if state.show_help || !matches!(state.config_ui.modal, ConfigModal::None) {
+        state.hit_map.borrow_mut().clear();
+    }
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -133,7 +203,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     let truecolor = state.truecolor;
     let mut spans = Vec::new();
 
-    append_tab_bar(&mut spans, state);
+    append_tab_bar(&mut spans, state, area);
     spans.push(Span::styled(
         " │ ",
         Style::default().fg(tc(theme.border, truecolor)),
@@ -198,7 +268,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
-fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState) {
+fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState, area: Rect) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
     let all_active = state.active_tab == 0;
@@ -208,50 +278,81 @@ fn append_tab_bar<'a>(spans: &mut Vec<Span<'a>>, state: &'a TuiState) {
         .add_modifier(Modifier::BOLD);
     let inactive_style = Style::default().fg(tc(theme.fg, truecolor));
 
+    let max_x = area.x.saturating_add(area.width);
+    let y = area.y;
+    let mut cur_x = area.x;
+    let mut hm = state.hit_map.borrow_mut();
+
     spans.push(Span::raw(" "));
-    if all_active {
-        spans.push(Span::styled("[All]", active_style));
+    cur_x = advance_x(cur_x, 1);
+    let all_span = if all_active {
+        Span::styled("[All]", active_style)
     } else {
-        spans.push(Span::styled(
-            " All ",
-            Style::default().fg(tc(theme.muted, truecolor)),
-        ));
+        Span::styled(" All ", Style::default().fg(tc(theme.muted, truecolor)))
+    };
+    let all_w = all_span.width();
+    if let Some(rect) = clipped_row_rect(cur_x, y, all_w, max_x) {
+        hm.tabs.push((rect, 0));
     }
+    spans.push(all_span);
+    cur_x = advance_x(cur_x, all_w);
 
     for (idx, node_id) in state.node_order.iter().enumerate() {
         let is_active = state.active_tab == idx + 1;
         let node_color = state.node_color(node_id, idx);
         spans.push(Span::raw(" "));
-        if is_active {
-            spans.push(Span::styled(format!("[{node_id}]"), active_style));
+        cur_x = advance_x(cur_x, 1);
+        let tab_w = if is_active {
+            let span = Span::styled(format!("[{node_id}]"), active_style);
+            let w = span.width();
+            spans.push(span);
+            w
         } else {
-            spans.push(ui::marker(node_color));
-            spans.push(Span::styled(
+            let marker = ui::marker(node_color);
+            let name = Span::styled(
                 node_id.as_str(),
                 inactive_style.add_modifier(Modifier::BOLD),
-            ));
+            );
+            let w = marker.width() + name.width();
+            spans.push(marker);
+            spans.push(name);
+            w
+        };
+        if let Some(rect) = clipped_row_rect(cur_x, y, tab_w, max_x) {
+            hm.tabs.push((rect, idx + 1));
         }
+        cur_x = advance_x(cur_x, tab_w);
     }
 
     spans.push(Span::raw(" "));
-    if state.is_containers_tab() {
-        spans.push(Span::styled("[Containers]", active_style));
+    cur_x = advance_x(cur_x, 1);
+    let containers_span = if state.is_containers_tab() {
+        Span::styled("[Containers]", active_style)
     } else {
-        spans.push(Span::styled(
+        Span::styled(
             " Containers ",
             Style::default().fg(tc(theme.muted, truecolor)),
-        ));
+        )
+    };
+    let containers_w = containers_span.width();
+    if let Some(rect) = clipped_row_rect(cur_x, y, containers_w, max_x) {
+        hm.tabs.push((rect, state.containers_tab_index()));
     }
+    spans.push(containers_span);
+    cur_x = advance_x(cur_x, containers_w);
 
     spans.push(Span::raw(" "));
-    if state.is_config_tab() {
-        spans.push(Span::styled("[Config]", active_style));
+    cur_x = advance_x(cur_x, 1);
+    let config_span = if state.is_config_tab() {
+        Span::styled("[Config]", active_style)
     } else {
-        spans.push(Span::styled(
-            " Config ",
-            Style::default().fg(tc(theme.muted, truecolor)),
-        ));
+        Span::styled(" Config ", Style::default().fg(tc(theme.muted, truecolor)))
+    };
+    let config_w = config_span.width();
+    if let Some(rect) = clipped_row_rect(cur_x, y, config_w, max_x) {
+        hm.tabs.push((rect, state.config_tab_index()));
     }
+    spans.push(config_span);
 }
 
 fn append_node_status_spans(
@@ -463,10 +564,12 @@ fn render_nodes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let fg_style = skin.fg();
     let muted_style = skin.muted();
 
+    let mut hm = state.hit_map.borrow_mut();
     for (idx, node_id) in state.node_order.iter().enumerate().take(max_rows) {
         let Some(view) = state.nodes.get(node_id) else {
             continue;
         };
+        record_node_row(&mut hm, inner, lines.len(), idx);
         let node_color = state.node_color(node_id, idx);
 
         let mut spans = vec![
@@ -599,6 +702,9 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if visible.len() > 1 {
+        state.hit_map.borrow_mut().cpu_mode_toggle = panel_title_rect(area, &title);
+    }
 
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -875,6 +981,10 @@ fn render_cpu_chart(
         state.cpu_mode
     };
 
+    if state.active_tab == 0 && mode == CpuViewMode::NormalizedPerNode {
+        record_node_stripes(&mut state.hit_map.borrow_mut(), area, visible);
+    }
+
     let skin = Skin::new(theme, truecolor);
     let widget = CpuChartWidget {
         series,
@@ -909,6 +1019,7 @@ impl CoreCell {
 }
 
 struct CoreGroup<'a> {
+    node_idx: usize,
     label: Option<(String, Color)>,
     cores: &'a [CoreSample],
 }
@@ -946,6 +1057,7 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let groups: Vec<CoreGroup<'_>> = visible
         .iter()
         .map(|(idx, id, view)| CoreGroup {
+            node_idx: *idx,
             label: multi.then(|| (id.as_str().to_owned(), state.node_color(id, *idx))),
             cores: view
                 .latest
@@ -1036,7 +1148,9 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut hm = state.hit_map.borrow_mut();
     for (g, &rows_allowed) in groups.iter().zip(&budget) {
+        let start_row = lines.len();
         let prefix = |first: bool| -> Vec<Span<'static>> {
             match (&g.label, first) {
                 (Some((text, color)), true) => vec![
@@ -1053,48 +1167,62 @@ fn render_cores_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             let mut spans = prefix(true);
             spans.push(Span::styled("--", muted));
             lines.push(Line::from(spans));
-            continue;
+        } else {
+            let truncated = rows_allowed < group_rows(g, cols);
+            for (ci, chunk) in g.cores.chunks(cols).take(rows_allowed).enumerate() {
+                let last = truncated && ci + 1 == rows_allowed;
+                let hidden = g.cores.len() - (ci * cols + chunk.len()).min(g.cores.len());
+                // The last visible row gives up one cell (if it has two or more) for `+N more`.
+                let drop_cell = last && chunk.len() > 1;
+                let shown = if drop_cell {
+                    chunk.len() - 1
+                } else {
+                    chunk.len()
+                };
+                let n_more = hidden + usize::from(drop_cell);
+                let mut spans = prefix(ci == 0);
+                for (i, core) in chunk.iter().take(shown).enumerate() {
+                    if i > 0 {
+                        spans.push(Span::raw(" ".repeat(sep)));
+                    }
+                    let pct = ui::clamp_pct(core.total_pct);
+                    spans.push(Span::styled(format!("{:>id_w$} ", core.id), muted));
+                    spans.extend(ui::bar(&skin, pct, bar_w));
+                    let color = Style::default().fg(skin.gradient(pct));
+                    match mode {
+                        CoreCell::Full => {
+                            spans.push(Span::styled(format!(" {}", ui::pct_w(pct, 6)), color));
+                        }
+                        CoreCell::Whole => {
+                            spans.push(Span::styled(format!(" {pct:>3.0}%"), color));
+                        }
+                        CoreCell::Bare => {}
+                    }
+                }
+                if last {
+                    spans.push(Span::styled(
+                        format!("{}+{n_more} more", " ".repeat(sep)),
+                        muted,
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
         }
-        let truncated = rows_allowed < group_rows(g, cols);
-        for (ci, chunk) in g.cores.chunks(cols).take(rows_allowed).enumerate() {
-            let last = truncated && ci + 1 == rows_allowed;
-            let hidden = g.cores.len() - (ci * cols + chunk.len()).min(g.cores.len());
-            // The last visible row gives up one cell (if it has two or more) for `+N more`.
-            let drop_cell = last && chunk.len() > 1;
-            let shown = if drop_cell {
-                chunk.len() - 1
-            } else {
-                chunk.len()
-            };
-            let n_more = hidden + usize::from(drop_cell);
-            let mut spans = prefix(ci == 0);
-            for (i, core) in chunk.iter().take(shown).enumerate() {
-                if i > 0 {
-                    spans.push(Span::raw(" ".repeat(sep)));
-                }
-                let pct = ui::clamp_pct(core.total_pct);
-                spans.push(Span::styled(format!("{:>id_w$} ", core.id), muted));
-                spans.extend(ui::bar(&skin, pct, bar_w));
-                let color = Style::default().fg(skin.gradient(pct));
-                match mode {
-                    CoreCell::Full => {
-                        spans.push(Span::styled(format!(" {}", ui::pct_w(pct, 6)), color));
-                    }
-                    CoreCell::Whole => {
-                        spans.push(Span::styled(format!(" {pct:>3.0}%"), color));
-                    }
-                    CoreCell::Bare => {}
+        if state.active_tab == 0 && multi {
+            let end_row = lines.len().min(height);
+            if end_row > start_row {
+                if let (Ok(y_off), Ok(h)) =
+                    (u16::try_from(start_row), u16::try_from(end_row - start_row))
+                {
+                    hm.node_rows.push((
+                        Rect::new(inner.x, inner.y.saturating_add(y_off), inner.width, h),
+                        1 + g.node_idx,
+                    ));
                 }
             }
-            if last {
-                spans.push(Span::styled(
-                    format!("{}+{n_more} more", " ".repeat(sep)),
-                    muted,
-                ));
-            }
-            lines.push(Line::from(spans));
         }
     }
+    drop(hm);
     ui::render_lines(frame, inner, lines);
 }
 
@@ -1271,9 +1399,13 @@ fn render_multi_node_memory(
     });
 
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(max_rows);
+    let mut hm = state.hit_map.borrow_mut();
     for (&(idx, node_id, _), mem) in visible.iter().zip(&mems) {
         if lines.len() >= max_rows {
             break;
+        }
+        if state.active_tab == 0 {
+            record_node_row(&mut hm, inner, lines.len(), idx);
         }
         let label = vec![
             ui::marker(state.node_color(node_id, idx)),
@@ -1334,6 +1466,9 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let block = ui::panel(&skin, &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if visible.len() > 1 {
+        state.hit_map.borrow_mut().net_mode_toggle = panel_title_rect(area, &title);
+    }
 
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -1371,6 +1506,9 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         let (agg, _, _) = compute_net(&histories, true, 0, bucket_ms);
         let summary = net_summary_line(agg, tx_color, rx_color, &skin, inner.width);
         frame.render_widget(Paragraph::new(summary), chunks[0]);
+        if state.active_tab == 0 {
+            record_node_stripes(&mut state.hit_map.borrow_mut(), chunks[1], &visible);
+        }
 
         let series: Vec<NetSeries<'_>> = visible
             .iter()
@@ -1939,9 +2077,97 @@ fn format_proc_command<'a>(row: &ProcRow<'a>, basename: bool) -> Cow<'a, str> {
     }
 }
 
+fn record_proc_headers(
+    hm: &mut HitMap,
+    inner: Rect,
+    show_node_col: bool,
+    node_w: usize,
+    pid_w: Option<usize>,
+    max_scroll: usize,
+) {
+    hm.proc_area = Some(inner);
+    hm.proc_max_scroll = max_scroll;
+    let max_x = inner.x.saturating_add(inner.width);
+    let mut hx = inner.x;
+    if show_node_col {
+        if let Some(r) = clipped_row_rect(hx, inner.y, node_w, max_x) {
+            hm.proc_headers.push((r, ProcSort::Node));
+        }
+        hx = advance_x(hx, node_w + 1);
+    }
+    if let Some(pw) = pid_w {
+        if let Some(r) = clipped_row_rect(hx, inner.y, pw, max_x) {
+            hm.proc_headers.push((r, ProcSort::Pid));
+        }
+        hx = advance_x(hx, pw + 1);
+        hx = advance_x(hx, 8 + 1); // USER
+    }
+    if let Some(r) = clipped_row_rect(hx, inner.y, 6, max_x) {
+        hm.proc_headers.push((r, ProcSort::Cpu));
+    }
+    hx = advance_x(hx, 6 + 1);
+    if let Some(r) = clipped_row_rect(hx, inner.y, 9, max_x) {
+        hm.proc_headers.push((r, ProcSort::Mem));
+    }
+    hx = advance_x(hx, 9 + 1);
+    if pid_w.is_some() {
+        hx = advance_x(hx, 1 + 1); // S
+    }
+    let cmd_w = usize::from(max_x.saturating_sub(hx));
+    if let Some(r) = clipped_row_rect(hx, inner.y, cmd_w, max_x) {
+        hm.proc_headers.push((r, ProcSort::Command));
+    }
+}
+
+fn build_proc_row_line<'a>(
+    row: &ProcRow<'a>,
+    state: &TuiState,
+    skin: &Skin<'_>,
+    show_node_col: bool,
+    node_w: usize,
+    pid_w: Option<usize>,
+) -> Line<'a> {
+    let p = row.proc;
+    let is_selected = state
+        .proc_selected
+        .as_ref()
+        .is_some_and(|(n, pid)| n == row.node && *pid == p.pid);
+    let sel_style = skin.selected();
+    let row_fg = if is_selected { sel_style } else { skin.fg() };
+    let cpu_s = ui::fit_right(&ui::pct_unbounded(p.cpu_pct), 6);
+    let mem_s = ui::fit_right(&ui::bytes(p.mem_bytes), 9);
+    let cmd_s = format_proc_command(row, state.proc_basename);
+
+    let mut spans = Vec::with_capacity(3);
+    if show_node_col {
+        let node_color = state.node_color(row.node, row.node_idx);
+        let node_style = if is_selected {
+            sel_style.fg(node_color)
+        } else {
+            Style::default().fg(node_color)
+        };
+        spans.push(Span::styled(
+            format!("{} ", ui::fit(row.node.as_str(), node_w)),
+            node_style,
+        ));
+    }
+    if let Some(pw) = pid_w {
+        let user_s = ui::fit(&p.user, 8);
+        spans.push(Span::styled(
+            format!("{:>pw$} {} {} {} {} ", p.pid, user_s, cpu_s, mem_s, p.state),
+            row_fg,
+        ));
+    } else {
+        spans.push(Span::styled(format!("{cpu_s} {mem_s} "), row_fg));
+    }
+    spans.push(Span::styled(cmd_s, row_fg));
+    Line::from(spans)
+}
+
 fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
+    let skin = Skin::new(theme, truecolor);
     let visible = visible_nodes(state);
     // `ui::panel` uses `Borders::ALL` (2 border rows); 1 more row is the column header.
     let inner_w = area.width.saturating_sub(2);
@@ -1954,7 +2180,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let (rows, total_rows) = build_process_rows(&visible, state, max_rows);
     let title = process_panel_title(state, &visible, total_rows);
 
-    let block = ui::panel(&Skin::new(theme, truecolor), &title);
+    let block = ui::panel(&skin, &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1971,11 +2197,24 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .max()
         .unwrap_or(6)
         .max(6);
-    let hdr_style = Style::default()
-        .fg(tc(theme.title_accent, truecolor))
-        .add_modifier(Modifier::BOLD);
-    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
-    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let hdr_style = skin.key();
+    let muted_style = skin.muted();
+
+    let mut hm = state.hit_map.borrow_mut();
+    let max_scroll = if max_rows == 0 {
+        0
+    } else {
+        total_rows.saturating_sub(max_rows)
+    };
+    record_proc_headers(
+        &mut hm,
+        inner,
+        show_node_col,
+        node_w,
+        Some(pid_w),
+        max_scroll,
+    );
+    let max_y = inner.y.saturating_add(inner.height);
 
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = if show_node_col {
@@ -1995,32 +2234,29 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         let msg = empty_processes_message(state, &visible);
         lines.push(Line::from(Span::styled(msg, muted_style)));
     } else {
-        for row in rows.into_iter().take(max_rows) {
-            let p = row.proc;
-            let cpu_s = ui::fit_right(&ui::pct_unbounded(p.cpu_pct), 6);
-            let mem_s = ui::fit_right(&ui::bytes(p.mem_bytes), 9);
-            let user_s = ui::fit(&p.user, 8);
-            let cmd_s = format_proc_command(&row, state.proc_basename);
-
-            let mut spans = Vec::with_capacity(3);
-            if show_node_col {
-                let node_color = state.node_color(row.node, row.node_idx);
-                spans.push(Span::styled(
-                    format!("{} ", ui::fit(row.node.as_str(), node_w)),
-                    Style::default().fg(node_color),
+        for (row_idx, row) in rows.into_iter().take(max_rows).enumerate() {
+            let row_y = inner
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(row_idx).unwrap_or(u16::MAX));
+            if row_y < max_y {
+                hm.proc_rows.push((
+                    Rect::new(inner.x, row_y, inner.width, 1),
+                    row.node.clone(),
+                    row.proc.pid,
                 ));
             }
-            spans.push(Span::styled(
-                format!(
-                    "{:>pid_w$} {} {} {} {} ",
-                    p.pid, user_s, cpu_s, mem_s, p.state
-                ),
-                fg_style,
+            lines.push(build_proc_row_line(
+                &row,
+                state,
+                &skin,
+                show_node_col,
+                node_w,
+                Some(pid_w),
             ));
-            spans.push(Span::styled(cmd_s, fg_style));
-            lines.push(Line::from(spans));
         }
     }
+    drop(hm);
 
     ui::render_lines(frame, inner, lines);
 }
@@ -2028,6 +2264,7 @@ fn render_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 fn render_side_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
+    let skin = Skin::new(theme, truecolor);
     let visible = visible_nodes(state);
     let inner_w = area.width.saturating_sub(2);
     let inner_h = area.height.saturating_sub(2);
@@ -2039,7 +2276,7 @@ fn render_side_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) 
     let (rows, total_rows) = build_process_rows(&visible, state, max_rows);
     let title = process_panel_title(state, &visible, total_rows);
 
-    let block = ui::panel(&Skin::new(theme, truecolor), &title);
+    let block = ui::panel(&skin, &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -2049,11 +2286,17 @@ fn render_side_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) 
 
     let show_node_col = state.active_tab == 0;
     let node_w = node_col_width(state).min(10);
-    let hdr_style = Style::default()
-        .fg(tc(theme.title_accent, truecolor))
-        .add_modifier(Modifier::BOLD);
-    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
-    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let hdr_style = skin.key();
+    let muted_style = skin.muted();
+
+    let mut hm = state.hit_map.borrow_mut();
+    let max_scroll = if max_rows == 0 {
+        0
+    } else {
+        total_rows.saturating_sub(max_rows)
+    };
+    record_proc_headers(&mut hm, inner, show_node_col, node_w, None, max_scroll);
+    let max_y = inner.y.saturating_add(inner.height);
 
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = if show_node_col {
@@ -2070,25 +2313,29 @@ fn render_side_processes_panel(frame: &mut Frame, area: Rect, state: &TuiState) 
         let msg = empty_processes_message(state, &visible);
         lines.push(Line::from(Span::styled(msg, muted_style)));
     } else {
-        for row in rows.into_iter().take(max_rows) {
-            let p = row.proc;
-            let cpu_s = ui::fit_right(&ui::pct_unbounded(p.cpu_pct), 6);
-            let mem_s = ui::fit_right(&ui::bytes(p.mem_bytes), 9);
-            let cmd_s = format_proc_command(&row, state.proc_basename);
-
-            let mut spans = Vec::with_capacity(3);
-            if show_node_col {
-                let node_color = state.node_color(row.node, row.node_idx);
-                spans.push(Span::styled(
-                    format!("{} ", ui::fit(row.node.as_str(), node_w)),
-                    Style::default().fg(node_color),
+        for (row_idx, row) in rows.into_iter().take(max_rows).enumerate() {
+            let row_y = inner
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(row_idx).unwrap_or(u16::MAX));
+            if row_y < max_y {
+                hm.proc_rows.push((
+                    Rect::new(inner.x, row_y, inner.width, 1),
+                    row.node.clone(),
+                    row.proc.pid,
                 ));
             }
-            spans.push(Span::styled(format!("{cpu_s} {mem_s} "), fg_style));
-            spans.push(Span::styled(cmd_s, fg_style));
-            lines.push(Line::from(spans));
+            lines.push(build_proc_row_line(
+                &row,
+                state,
+                &skin,
+                show_node_col,
+                node_w,
+                None,
+            ));
         }
     }
+    drop(hm);
 
     ui::render_lines(frame, inner, lines);
 }
@@ -2246,16 +2493,22 @@ fn build_flat_process_rows<'a>(
         }
     }
     let total = rows.len();
+    let max_scroll = total.saturating_sub(max_rows);
+    let scroll = state.proc_scroll.min(max_scroll);
+    let needed = scroll.saturating_add(max_rows);
     if max_rows == 0 {
         rows.clear();
-    } else if total > max_rows {
-        rows.select_nth_unstable_by(max_rows - 1, |a, b| {
+    } else if total > needed {
+        rows.select_nth_unstable_by(needed - 1, |a, b| {
             cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc)
         });
-        rows.truncate(max_rows);
+        rows.truncate(needed);
         rows.sort_by(|a, b| cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc));
     } else {
         rows.sort_by(|a, b| cmp_proc_row(a, b, state.proc_sort, state.proc_sort_desc));
+    }
+    if scroll > 0 {
+        rows.drain(..scroll.min(rows.len()));
     }
     (rows, total)
 }
@@ -2267,7 +2520,12 @@ fn build_tree_process_rows<'a>(
     cg_filter: Option<&(NodeId, CgroupId)>,
     max_rows: usize,
 ) -> (Vec<ProcRow<'a>>, usize) {
-    let mut rows = Vec::with_capacity(max_rows);
+    let needed = if max_rows == 0 {
+        0
+    } else {
+        state.proc_scroll.saturating_add(max_rows)
+    };
+    let mut rows = Vec::with_capacity(needed.min(1024));
     let mut total = 0usize;
     for &(node_idx, node, view) in visible {
         let node_matches =
@@ -2295,7 +2553,7 @@ fn build_tree_process_rows<'a>(
         }
         let pid_set: HashSet<u32> = filtered.iter().map(|p| p.pid).collect();
         total += pid_set.len();
-        if rows.len() >= max_rows {
+        if rows.len() >= needed {
             continue;
         }
         let mut children: HashMap<u32, Vec<&ProcessSample>> = HashMap::new();
@@ -2316,7 +2574,7 @@ fn build_tree_process_rows<'a>(
 
         let mut visited: HashSet<u32> = HashSet::with_capacity(filtered.len());
         for root in roots {
-            if rows.len() >= max_rows {
+            if rows.len() >= needed {
                 break;
             }
             append_tree_rows(
@@ -2329,11 +2587,11 @@ fn build_tree_process_rows<'a>(
                 &children,
                 &mut visited,
                 &mut rows,
-                max_rows,
+                needed,
             );
         }
 
-        if rows.len() < max_rows {
+        if rows.len() < needed {
             // Processes in a ppid cycle have no root; surface them as extra roots.
             let mut leftover: Vec<&ProcessSample> = filtered
                 .iter()
@@ -2342,7 +2600,7 @@ fn build_tree_process_rows<'a>(
                 .collect();
             leftover.sort_by(|a, b| cmp_proc_sample(a, b, state.proc_sort, state.proc_sort_desc));
             for proc in leftover {
-                if rows.len() >= max_rows {
+                if rows.len() >= needed {
                     break;
                 }
                 append_tree_rows(
@@ -2355,11 +2613,17 @@ fn build_tree_process_rows<'a>(
                     &children,
                     &mut visited,
                     &mut rows,
-                    max_rows,
+                    needed,
                 );
             }
         }
     }
+    let max_scroll = total.saturating_sub(max_rows);
+    let scroll = state.proc_scroll.min(max_scroll);
+    if scroll > 0 {
+        rows.drain(..scroll.min(rows.len()));
+    }
+    rows.truncate(max_rows);
     (rows, total)
 }
 
@@ -2653,6 +2917,10 @@ fn cmp_cgroup_entry(
                 .then_with(|| a.2.name.cmp(&b.2.name))
         }
         CgroupSort::Name => cmp_ascii_ignore_case(&a.2.name, &b.2.name).then_with(|| a.1.cmp(b.1)),
+        CgroupSort::Kind => cgroup_kind_label(a.2.kind)
+            .cmp(cgroup_kind_label(b.2.kind))
+            .then_with(|| b.2.cpu_pct.total_cmp(&a.2.cpu_pct))
+            .then_with(|| cmp_ascii_ignore_case(&a.2.name, &b.2.name)),
         CgroupSort::Node => {
             a.1.cmp(b.1)
                 .then_with(|| b.2.cpu_pct.total_cmp(&a.2.cpu_pct))
@@ -3065,6 +3333,56 @@ fn render_container_row_line<'a>(
     ])
 }
 
+fn record_cgroup_headers(
+    hm: &mut HitMap,
+    inner: Rect,
+    show_node_col: bool,
+    node_w: usize,
+    name_w: usize,
+    spark_w: Option<usize>,
+) {
+    let max_x = inner.x.saturating_add(inner.width);
+    let mut hx = inner.x;
+    if show_node_col {
+        if let Some(r) = clipped_row_rect(hx, inner.y, node_w, max_x) {
+            hm.cgroup_headers.push((r, CgroupSort::Node));
+        }
+        hx = advance_x(hx, node_w + 1);
+    }
+    if let Some(r) = clipped_row_rect(hx, inner.y, 6, max_x) {
+        hm.cgroup_headers.push((r, CgroupSort::Kind));
+    }
+    hx = advance_x(hx, 6 + 1);
+    if let Some(r) = clipped_row_rect(hx, inner.y, name_w, max_x) {
+        hm.cgroup_headers.push((r, CgroupSort::Name));
+    }
+    hx = advance_x(hx, name_w + 1);
+    if let Some(r) = clipped_row_rect(hx, inner.y, 6, max_x) {
+        hm.cgroup_headers.push((r, CgroupSort::Cpu));
+    }
+    hx = advance_x(hx, 6 + 1);
+    if let Some(sw) = spark_w {
+        hx = advance_x(hx, sw + 1); // HIST
+    }
+    if let Some(r) = clipped_row_rect(hx, inner.y, 9, max_x) {
+        hm.cgroup_headers.push((r, CgroupSort::Mem));
+    }
+    if spark_w.is_some() {
+        hx = advance_x(hx, 9 + 1);
+        if let Some(r) = clipped_row_rect(hx, inner.y, RATE_PAIR_W, max_x) {
+            hm.cgroup_headers.push((r, CgroupSort::Io));
+        }
+        hx = advance_x(hx, RATE_PAIR_W + 1);
+        if let Some(r) = clipped_row_rect(hx, inner.y, RATE_PAIR_W, max_x) {
+            hm.cgroup_headers.push((r, CgroupSort::Net));
+        }
+        hx = advance_x(hx, RATE_PAIR_W + 1);
+        if let Some(r) = clipped_row_rect(hx, inner.y, 5, max_x) {
+            hm.cgroup_headers.push((r, CgroupSort::Pids));
+        }
+    }
+}
+
 fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
@@ -3108,8 +3426,14 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     );
     lines.push(Line::from(Span::styled(header, hdr_style)));
 
+    let mut hm = state.hit_map.borrow_mut();
+    hm.cgroup_area = Some(inner);
+    record_cgroup_headers(&mut hm, inner, true, node_w, name_w, Some(spark_w));
+    let max_y = inner.y.saturating_add(inner.height);
+
     let max_rows = usize::from(inner.height.saturating_sub(1));
     if items.is_empty() && max_rows > 0 {
+        drop(hm);
         let msg = empty_cgroups_message(state, &all_nodes);
         lines.push(Line::from(Span::styled(msg, muted_style)));
         ui::render_lines(frame, inner, lines);
@@ -3127,7 +3451,7 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         0
     };
 
-    for item in items.into_iter().skip(scroll).take(max_rows) {
+    for (vis_idx, item) in items.into_iter().skip(scroll).take(max_rows).enumerate() {
         match item {
             ContainerDisplayItem::Header(header) => {
                 let text = match header {
@@ -3139,6 +3463,18 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
                 lines.push(Line::from(Span::styled(text, hdr_style)));
             }
             ContainerDisplayItem::Row { select_idx, row } => {
+                let row_y = inner
+                    .y
+                    .saturating_add(1)
+                    .saturating_add(u16::try_from(vis_idx).unwrap_or(u16::MAX));
+                if row_y < max_y {
+                    hm.cgroup_rows.push((
+                        Rect::new(inner.x, row_y, inner.width, 1),
+                        select_idx,
+                        row.node.clone(),
+                        row.cg.id.clone(),
+                    ));
+                }
                 lines.push(render_container_row_line(
                     &row,
                     select_idx == selected,
@@ -3150,13 +3486,58 @@ fn render_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             }
         }
     }
+    drop(hm);
 
     ui::render_lines(frame, inner, lines);
 }
 
+fn render_side_container_row_line<'a>(
+    row: &CgroupRow<'a>,
+    show_node_col: bool,
+    node_w: usize,
+    name_w: usize,
+    state: &TuiState,
+    skin: &Skin<'_>,
+) -> Line<'a> {
+    let cg = row.cg;
+    let cpu_pct = if cg.cpu_pct.is_finite() {
+        cg.cpu_pct.clamp(0.0, 9999.9)
+    } else {
+        0.0
+    };
+    let cpu_s = ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6);
+    let mem_s = ui::fit_right(&ui::bytes(cg.mem_bytes), 9);
+    let display_name: Cow<'_, str> = if row.indent.is_empty() {
+        Cow::Borrowed(cg.name.as_str())
+    } else {
+        Cow::Owned(format!("{}{}", row.indent, cg.name))
+    };
+    let name_s = ui::fit(&display_name, name_w);
+    let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
+    let cpu_color = state
+        .theme
+        .gradient_color(cpu_pct.min(100.0), state.truecolor);
+
+    let mut spans = Vec::with_capacity(5);
+    if show_node_col {
+        let node_color = state.node_color(row.node, row.node_idx);
+        spans.push(Span::styled(
+            format!("{} ", ui::fit(row.node.as_str(), node_w)),
+            Style::default().fg(node_color),
+        ));
+    }
+    spans.push(Span::styled(format!("{kind_s} "), skin.muted()));
+    spans.push(Span::styled(format!("{name_s} "), skin.fg()));
+    spans.push(Span::styled(
+        format!("{cpu_s} "),
+        Style::default().fg(cpu_color),
+    ));
+    spans.push(Span::styled(mem_s, skin.fg()));
+    Line::from(spans)
+}
+
 fn render_side_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let theme = &state.theme;
-    let truecolor = state.truecolor;
+    let skin = Skin::new(&state.theme, state.truecolor);
     let visible = visible_nodes(state);
     let entries = collect_filtered_cgroups(state, &visible, false);
     let mut rows = Vec::new();
@@ -3184,7 +3565,7 @@ fn render_side_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState)
         let _ = write!(title, " [/{}]", state.cgroup_filter);
     }
 
-    let block = ui::panel(&Skin::new(theme, truecolor), &title);
+    let block = ui::panel(&skin, &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -3200,12 +3581,6 @@ fn render_side_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState)
         .saturating_sub(fixed_w)
         .clamp(6, 48);
 
-    let hdr_style = Style::default()
-        .fg(tc(theme.title_accent, truecolor))
-        .add_modifier(Modifier::BOLD);
-    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
-    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
-
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     let header = if show_node_col {
         format!(
@@ -3218,47 +3593,31 @@ fn render_side_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState)
             "KIND", "NAME", "CPU%", "MEM"
         )
     };
-    lines.push(Line::from(Span::styled(header, hdr_style)));
+    lines.push(Line::from(Span::styled(header, skin.key())));
+
+    record_cgroup_headers(
+        &mut state.hit_map.borrow_mut(),
+        inner,
+        show_node_col,
+        node_w,
+        name_w,
+        None,
+    );
 
     let max_rows = usize::from(inner.height.saturating_sub(1));
     if rows.is_empty() && max_rows > 0 {
         let msg = empty_cgroups_message(state, &visible);
-        lines.push(Line::from(Span::styled(msg, muted_style)));
+        lines.push(Line::from(Span::styled(msg, skin.muted())));
     } else {
         for row in rows.into_iter().take(max_rows) {
-            let cg = row.cg;
-            let cpu_pct = if cg.cpu_pct.is_finite() {
-                cg.cpu_pct.clamp(0.0, 9999.9)
-            } else {
-                0.0
-            };
-            let cpu_s = ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6);
-            let mem_s = ui::fit_right(&ui::bytes(cg.mem_bytes), 9);
-            let display_name: Cow<'_, str> = if row.indent.is_empty() {
-                Cow::Borrowed(cg.name.as_str())
-            } else {
-                Cow::Owned(format!("{}{}", row.indent, cg.name))
-            };
-            let name_s = ui::fit(&display_name, name_w);
-            let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
-            let cpu_color = theme.gradient_color(cpu_pct.min(100.0), truecolor);
-
-            let mut spans = Vec::with_capacity(5);
-            if show_node_col {
-                let node_color = state.node_color(row.node, row.node_idx);
-                spans.push(Span::styled(
-                    format!("{} ", ui::fit(row.node.as_str(), node_w)),
-                    Style::default().fg(node_color),
-                ));
-            }
-            spans.push(Span::styled(format!("{kind_s} "), muted_style));
-            spans.push(Span::styled(format!("{name_s} "), fg_style));
-            spans.push(Span::styled(
-                format!("{cpu_s} "),
-                Style::default().fg(cpu_color),
+            lines.push(render_side_container_row_line(
+                &row,
+                show_node_col,
+                node_w,
+                name_w,
+                state,
+                &skin,
             ));
-            spans.push(Span::styled(mem_s, fg_style));
-            lines.push(Line::from(spans));
         }
     }
 

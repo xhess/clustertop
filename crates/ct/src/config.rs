@@ -1179,9 +1179,10 @@ fn parse_cgroup_sort(raw: &str) -> Result<CgroupSort, ConfigError> {
         "net" => Ok(CgroupSort::Net),
         "pids" => Ok(CgroupSort::Pids),
         "name" => Ok(CgroupSort::Name),
+        "kind" => Ok(CgroupSort::Kind),
         "node" => Ok(CgroupSort::Node),
         other => Err(ConfigError::new(format!(
-            "invalid view.cgroup_sort '{other}': expected 'cpu', 'mem', 'io', 'net', 'pids', 'name', or 'node'"
+            "invalid view.cgroup_sort '{other}': expected 'cpu', 'mem', 'io', 'net', 'pids', 'name', 'kind', or 'node'"
         ))),
     }
 }
@@ -1905,6 +1906,7 @@ unknown_view_opt = "keep-me"
             CgroupSort::Net,
             CgroupSort::Pids,
             CgroupSort::Name,
+            CgroupSort::Kind,
             CgroupSort::Node,
         ];
 

@@ -1,7 +1,9 @@
 # 0009: Mouse support (tabs, column sorting, table scrolling)
-- Status: open
+- Status: closed
 - Type: feat
 - Opened: 2026-11-23
+- Closed: 2026-12-04
+- Plan: [../plans/0009-mouse-support.md](../plans/0009-mouse-support.md)
 ## Description
 Optional mouse interaction in the TUI (`EnableMouseCapture` / `DisableMouseCapture` on terminal enter/exit/panic): clicking tabs in the header bar, clicking column headers in `Processes` and `Containers` to sort (or toggle direction), clicking rows to select, and scrolling tables with the mouse wheel.
 

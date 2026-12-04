@@ -1,14 +1,19 @@
 //! Application state and terminal event loop for the multi-node TUI.
 
 use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::cursor::Show;
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -18,6 +23,7 @@ use ct_proto::{
     ProcessSample, Tier,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 use ratatui::Terminal;
 use tokio::sync::{mpsc, watch};
@@ -346,6 +352,8 @@ pub enum CgroupSort {
     Pids,
     /// Sort by container/unit display name.
     Name,
+    /// Sort by cgroup/runtime kind label.
+    Kind,
     /// Sort by node identifier.
     Node,
 }
@@ -360,7 +368,8 @@ impl CgroupSort {
             Self::Io => Self::Net,
             Self::Net => Self::Pids,
             Self::Pids => Self::Name,
-            Self::Name => Self::Node,
+            Self::Name => Self::Kind,
+            Self::Kind => Self::Node,
             Self::Node => Self::Cpu,
         }
     }
@@ -375,6 +384,7 @@ impl CgroupSort {
             Self::Net => "net",
             Self::Pids => "pids",
             Self::Name => "name",
+            Self::Kind => "kind",
             Self::Node => "node",
         }
     }
@@ -503,6 +513,38 @@ impl Default for ViewStateSnapshot {
     }
 }
 
+/// Hit-test regions populated during rendering for mouse interaction.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HitMap {
+    pub(crate) tabs: Vec<(Rect, usize)>,
+    pub(crate) cpu_mode_toggle: Option<Rect>,
+    pub(crate) net_mode_toggle: Option<Rect>,
+    pub(crate) proc_headers: Vec<(Rect, ProcSort)>,
+    pub(crate) proc_area: Option<Rect>,
+    pub(crate) proc_max_scroll: usize,
+    pub(crate) proc_rows: Vec<(Rect, NodeId, u32)>,
+    pub(crate) cgroup_headers: Vec<(Rect, CgroupSort)>,
+    pub(crate) cgroup_area: Option<Rect>,
+    pub(crate) cgroup_rows: Vec<(Rect, usize, NodeId, CgroupId)>,
+    pub(crate) node_rows: Vec<(Rect, usize)>,
+}
+
+impl HitMap {
+    pub(crate) fn clear(&mut self) {
+        self.tabs.clear();
+        self.cpu_mode_toggle = None;
+        self.net_mode_toggle = None;
+        self.proc_headers.clear();
+        self.proc_area = None;
+        self.proc_max_scroll = 0;
+        self.proc_rows.clear();
+        self.cgroup_headers.clear();
+        self.cgroup_area = None;
+        self.cgroup_rows.clear();
+        self.node_rows.clear();
+    }
+}
+
 /// Multi-node TUI application state.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -553,6 +595,12 @@ pub struct TuiState {
     pub proc_show_kthreads: bool,
     /// Optional drill-down cgroup filter `(node, cgroup_id)` for the process table.
     pub proc_cgroup_filter: Option<(NodeId, CgroupId)>,
+    /// Currently selected process `(node, pid)` in the process table, if any.
+    pub proc_selected: Option<(NodeId, u32)>,
+    /// Vertical scroll offset (in rows) for the process table.
+    pub proc_scroll: usize,
+    /// Hit-test regions populated during the latest render pass.
+    pub(crate) hit_map: RefCell<HitMap>,
     /// Bounded CPU% sparkline history per `(NodeId, CgroupId)` on the Containers tab.
     pub cgroup_history: HashMap<(NodeId, CgroupId), VecDeque<f64>>,
     /// Active grouping mode for the Containers tab.
@@ -660,6 +708,9 @@ impl TuiState {
             proc_tree: default_view.proc_tree,
             proc_show_kthreads: default_view.proc_show_kthreads,
             proc_cgroup_filter: None,
+            proc_selected: None,
+            proc_scroll: 0,
+            hit_map: RefCell::new(HitMap::default()),
             cgroup_history: HashMap::new(),
             cgroup_group: default_view.cgroup_group,
             cgroup_kind_filter: default_view.cgroup_kind_filter,
@@ -897,11 +948,13 @@ impl TuiState {
     /// Cycles the process table sort column (`s`).
     pub fn cycle_proc_sort(&mut self) {
         self.proc_sort = self.proc_sort.cycle();
+        self.proc_scroll = 0;
     }
 
     /// Reverses the process table sort direction (`r`).
     pub fn reverse_proc_sort(&mut self) {
         self.proc_sort_desc = !self.proc_sort_desc;
+        self.proc_scroll = 0;
     }
 
     /// Cycles the per-node process limit (`All -> 1 -> 2 -> 3 -> 5 -> All`) via `n`.
@@ -913,6 +966,7 @@ impl TuiState {
             Some(3) => Some(5),
             Some(_) => None,
         };
+        self.proc_scroll = 0;
     }
 
     /// Toggles process command basename shortening (`b`).
@@ -923,11 +977,13 @@ impl TuiState {
     /// Toggles per-node `ppid` tree indentation (`T`).
     pub fn toggle_proc_tree(&mut self) {
         self.proc_tree = !self.proc_tree;
+        self.proc_scroll = 0;
     }
 
     /// Toggles kernel-thread rows in the process tree (`x`).
     pub fn toggle_proc_kthreads(&mut self) {
         self.proc_show_kthreads = !self.proc_show_kthreads;
+        self.proc_scroll = 0;
     }
 
     /// Currently selected container identity (test/inspection helper).
@@ -1003,6 +1059,9 @@ impl TuiState {
         let was_proc = self.proc_scan_needed();
         let was_cgroup = self.cgroup_scan_needed();
         self.active_tab = new_tab;
+        self.proc_scroll = 0;
+        self.proc_filter_active = false;
+        self.cgroup_filter_active = false;
         if was_proc != self.proc_scan_needed() {
             self.notify_proc_visibility();
         }
@@ -1455,12 +1514,14 @@ impl TuiState {
             return;
         }
         if self.proc_filter_active {
-            Self::handle_filter_key(
+            if Self::handle_filter_key(
                 key.code,
                 has_ctrl_or_alt,
                 &mut self.proc_filter,
                 &mut self.proc_filter_active,
-            );
+            ) {
+                self.proc_scroll = 0;
+            }
             return;
         }
         if self.cgroup_filter_active {
@@ -2034,24 +2095,207 @@ impl TuiState {
         }
         true
     }
+
+    /// Handles a terminal mouse event using the hit-test regions from the latest render.
+    ///
+    /// Returns `true` when application state changed and the screen should be redrawn.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if self.show_help {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.show_help = false;
+                return true;
+            }
+            return false;
+        }
+        if !matches!(self.config_ui.modal, ConfigModal::None) {
+            return false;
+        }
+
+        let pos = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.handle_left_click(pos),
+            MouseEventKind::ScrollUp => self.handle_scroll(pos, -1),
+            MouseEventKind::ScrollDown => self.handle_scroll(pos, 1),
+            _ => false,
+        }
+    }
+
+    fn handle_left_click(&mut self, pos: Position) -> bool {
+        enum LeftClickTarget {
+            Tab(usize),
+            CpuModeToggle,
+            NetModeToggle,
+            ProcHeader(ProcSort),
+            CgroupHeader(CgroupSort),
+            ProcRow(NodeId, u32),
+            CgroupRow(usize, NodeId, CgroupId),
+        }
+
+        let target = {
+            let hm = self.hit_map.borrow();
+            if let Some(&(_, idx)) = hm.tabs.iter().find(|(r, _)| r.contains(pos)) {
+                Some(LeftClickTarget::Tab(idx))
+            } else if hm.cpu_mode_toggle.is_some_and(|r| r.contains(pos)) {
+                Some(LeftClickTarget::CpuModeToggle)
+            } else if hm.net_mode_toggle.is_some_and(|r| r.contains(pos)) {
+                Some(LeftClickTarget::NetModeToggle)
+            } else if let Some(&(_, sort)) = hm.proc_headers.iter().find(|(r, _)| r.contains(pos)) {
+                Some(LeftClickTarget::ProcHeader(sort))
+            } else if let Some(&(_, sort)) = hm.cgroup_headers.iter().find(|(r, _)| r.contains(pos))
+            {
+                Some(LeftClickTarget::CgroupHeader(sort))
+            } else if let Some((_, node, pid)) =
+                hm.proc_rows.iter().find(|(r, _, _)| r.contains(pos))
+            {
+                Some(LeftClickTarget::ProcRow(node.clone(), *pid))
+            } else if let Some((_, select_idx, node, cg)) =
+                hm.cgroup_rows.iter().find(|(r, _, _, _)| r.contains(pos))
+            {
+                Some(LeftClickTarget::CgroupRow(
+                    *select_idx,
+                    node.clone(),
+                    cg.clone(),
+                ))
+            } else if let Some(&(_, idx)) = hm.node_rows.iter().find(|(r, _)| r.contains(pos)) {
+                Some(LeftClickTarget::Tab(idx))
+            } else {
+                None
+            }
+        };
+
+        match target {
+            None => false,
+            Some(LeftClickTarget::Tab(idx)) => {
+                if idx < self.tab_count() && self.active_tab != idx {
+                    self.select_tab(idx);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(LeftClickTarget::CpuModeToggle) => {
+                self.toggle_cpu_mode();
+                true
+            }
+            Some(LeftClickTarget::NetModeToggle) => {
+                self.toggle_net_mode();
+                true
+            }
+            Some(LeftClickTarget::ProcHeader(sort)) => {
+                if self.proc_sort == sort {
+                    self.proc_sort_desc = !self.proc_sort_desc;
+                } else {
+                    self.proc_sort = sort;
+                    self.proc_sort_desc = matches!(sort, ProcSort::Cpu | ProcSort::Mem);
+                }
+                self.proc_scroll = 0;
+                true
+            }
+            Some(LeftClickTarget::CgroupHeader(sort)) => {
+                if self.cgroup_sort == sort {
+                    self.cgroup_sort_desc = !self.cgroup_sort_desc;
+                } else {
+                    self.cgroup_sort = sort;
+                    self.cgroup_sort_desc =
+                        !matches!(sort, CgroupSort::Name | CgroupSort::Kind | CgroupSort::Node);
+                }
+                true
+            }
+            Some(LeftClickTarget::ProcRow(node, pid)) => {
+                let next = Some((node, pid));
+                if self.proc_selected == next {
+                    false
+                } else {
+                    self.proc_selected = next;
+                    true
+                }
+            }
+            Some(LeftClickTarget::CgroupRow(select_idx, node, cg)) => {
+                let next_key = Some((node, cg));
+                if self.cgroup_selected == select_idx && self.cgroup_selected_key == next_key {
+                    false
+                } else {
+                    self.cgroup_selected = select_idx;
+                    self.cgroup_selected_key = next_key;
+                    true
+                }
+            }
+        }
+    }
+
+    fn handle_scroll(&mut self, pos: Position, dir: isize) -> bool {
+        enum ScrollTarget {
+            Proc { max_scroll: usize },
+            Cgroup,
+        }
+
+        let target = {
+            let hm = self.hit_map.borrow();
+            if hm.proc_area.is_some_and(|r| r.contains(pos)) {
+                Some(ScrollTarget::Proc {
+                    max_scroll: hm.proc_max_scroll,
+                })
+            } else if hm.cgroup_area.is_some_and(|r| r.contains(pos)) {
+                Some(ScrollTarget::Cgroup)
+            } else {
+                None
+            }
+        };
+
+        match target {
+            None => false,
+            Some(ScrollTarget::Proc { max_scroll }) => {
+                let prev = self.proc_scroll;
+                let clamped_prev = prev.min(max_scroll);
+                let next = clamped_prev
+                    .saturating_add_signed(dir.saturating_mul(3))
+                    .min(max_scroll);
+                self.proc_scroll = next;
+                next != prev
+            }
+            Some(ScrollTarget::Cgroup) => {
+                let prev_idx = self.cgroup_selected;
+                let prev_key = self.cgroup_selected_key.clone();
+                crate::view::move_cgroup_selection(self, dir);
+                self.cgroup_selected != prev_idx || self.cgroup_selected_key != prev_key
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum InputEvent {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Resize(u16),
 }
 
-/// RAII guard that enters raw mode + alternate screen and restores the terminal on drop.
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn install_terminal_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = disable_raw_mode();
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen, Show);
+            prev(info);
+        }));
+    });
+}
+
+/// RAII guard that enters raw mode + alternate screen + mouse capture and restores the terminal on drop.
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
 
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
+        install_terminal_panic_hook();
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+            let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -2060,7 +2304,7 @@ impl TerminalGuard {
             Ok(terminal) => Ok(Self { terminal }),
             Err(err) => {
                 let mut stdout = io::stdout();
-                let _ = execute!(stdout, LeaveAlternateScreen);
+                let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
                 let _ = disable_raw_mode();
                 Err(err)
             }
@@ -2071,7 +2315,11 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = self.terminal.show_cursor();
     }
 }
@@ -2120,6 +2368,18 @@ pub async fn run_tui(state: &mut TuiState, mut rx: mpsc::Receiver<NodeEvent>) ->
                                 break;
                             }
                         }
+                        Ok(Event::Mouse(mouse))
+                            if matches!(
+                                mouse.kind,
+                                MouseEventKind::Down(MouseButton::Left)
+                                    | MouseEventKind::ScrollUp
+                                    | MouseEventKind::ScrollDown
+                            ) =>
+                        {
+                            if input_tx.blocking_send(InputEvent::Mouse(mouse)).is_err() {
+                                break;
+                            }
+                        }
                         Ok(Event::Resize(w, _h)) => {
                             if input_tx.blocking_send(InputEvent::Resize(w)).is_err() {
                                 break;
@@ -2158,10 +2418,17 @@ async fn wait_config_feedback(
     }
 }
 
-fn apply_input_event(state: &mut TuiState, ev: InputEvent) {
+fn apply_input_event(state: &mut TuiState, ev: InputEvent) -> bool {
     match ev {
-        InputEvent::Key(key) => state.handle_key(key),
-        InputEvent::Resize(w) => state.set_chart_width(estimate_chart_width(w)),
+        InputEvent::Key(key) => {
+            state.handle_key(key);
+            true
+        }
+        InputEvent::Mouse(mouse) => state.handle_mouse(mouse),
+        InputEvent::Resize(w) => {
+            state.set_chart_width(estimate_chart_width(w));
+            true
+        }
     }
 }
 
@@ -2266,6 +2533,25 @@ fn wall_clock_aligned_anchor(now: tokio::time::Instant, cadence: Duration) -> to
     now + Duration::from_millis(delta_u64)
 }
 
+fn drain_input_events(
+    state: &mut TuiState,
+    first: InputEvent,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+) -> bool {
+    let mut changed = apply_input_event(state, first);
+    while !state.should_quit {
+        match input_rx.try_recv() {
+            Ok(extra) => {
+                if apply_input_event(state, extra) {
+                    changed = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    changed
+}
+
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut TuiState,
@@ -2339,13 +2625,7 @@ async fn run_event_loop(
             }
             maybe_input = input_rx.recv() => {
                 if let Some(ev) = maybe_input {
-                    apply_input_event(state, ev);
-                    while !state.should_quit {
-                        match input_rx.try_recv() {
-                            Ok(extra) => apply_input_event(state, extra),
-                            Err(_) => break,
-                        }
-                    }
+                    let changed = drain_input_events(state, ev, input_rx);
                     if state.should_quit {
                         break;
                     }
@@ -2357,7 +2637,9 @@ async fn run_event_loop(
                             new_cadence,
                         );
                     }
-                    needs_draw = true;
+                    if changed {
+                        needs_draw = true;
+                    }
                 } else {
                     state.should_quit = true;
                     break;

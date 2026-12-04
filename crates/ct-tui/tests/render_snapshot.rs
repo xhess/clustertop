@@ -3052,3 +3052,521 @@ fn wide_characters_in_an_agent_version_keep_the_difference_marker() {
     let marked = screen.lines().filter(|l| l.contains("p1 ≠client")).count();
     assert_eq!(marked, 2, "{screen}");
 }
+
+fn find_text_in_buffer(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
+    let area = buf.area;
+    for y in 0..area.height {
+        let mut line = String::new();
+        let mut col_offsets = Vec::new();
+        for x in 0..area.width {
+            col_offsets.push((line.len(), x));
+            line.push_str(buf[(x, y)].symbol());
+        }
+        if let Some(byte_idx) = line.find(needle) {
+            if let Some(&(_, x)) = col_offsets.iter().find(|&&(b, _)| b >= byte_idx) {
+                return Some((x, y));
+            }
+        }
+    }
+    None
+}
+
+fn mouse_left_click(col: u16, row: u16) -> crossterm::event::MouseEvent {
+    crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn mouse_scroll_down(col: u16, row: u16) -> crossterm::event::MouseEvent {
+    crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn mouse_scroll_up(col: u16, row: u16) -> crossterm::event::MouseEvent {
+    crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollUp,
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn mouse_clicking_header_tabs_switches_tabs() {
+    let mut state = two_node_state(true);
+    let buf = render_to_buffer(&state, 120, 30);
+    assert_eq!(state.active_tab, 0);
+
+    // Clicking already-active [All] tab is a no-op.
+    let (all_x, all_y) = find_text_in_buffer(&buf, "[All]").expect("All tab");
+    assert!(!state.handle_mouse(mouse_left_click(all_x, all_y)));
+    assert_eq!(state.active_tab, 0);
+
+    // Click node-b tab.
+    let (nb_x, nb_y) = find_text_in_buffer(&buf, "node-b").expect("node-b tab");
+    assert_eq!(nb_y, 0);
+    assert!(state.handle_mouse(mouse_left_click(nb_x, nb_y)));
+    assert_eq!(state.active_tab, 2);
+
+    // Re-render and click Containers tab.
+    let buf = render_to_buffer(&state, 120, 30);
+    let (containers_x, containers_y) =
+        find_text_in_buffer(&buf, "Containers").expect("Containers tab");
+    assert_eq!(containers_y, 0);
+    assert!(state.handle_mouse(mouse_left_click(containers_x, containers_y)));
+    assert!(state.is_containers_tab());
+
+    // Re-render and click Config tab.
+    let buf = render_to_buffer(&state, 120, 30);
+    let (config_x, config_y) = find_text_in_buffer(&buf, "Config").expect("Config tab");
+    assert_eq!(config_y, 0);
+    assert!(state.handle_mouse(mouse_left_click(config_x, config_y)));
+    assert!(state.is_config_tab());
+
+    // Re-render and click All tab.
+    let buf = render_to_buffer(&state, 120, 30);
+    let (all_x, all_y) = find_text_in_buffer(&buf, " All ").expect("inactive All tab");
+    assert_eq!(all_y, 0);
+    assert!(state.handle_mouse(mouse_left_click(all_x, all_y)));
+    assert_eq!(state.active_tab, 0);
+}
+
+#[test]
+fn mouse_processes_sort_select_and_wheel_scroll() {
+    let mut state = two_node_state(true);
+    state.toggle_processes();
+
+    let mut procs_a = Vec::new();
+    let mut procs_b = Vec::new();
+    for i in 1u32..=12 {
+        let p = ct_proto::ProcessSample {
+            pid: 1000 + i,
+            ppid: 1,
+            uid: 0,
+            user: "root".to_owned(),
+            state: 'S',
+            cpu_pct: f64::from(100 - i * 5),
+            mem_bytes: u64::from(i) * 10 * 1024 * 1024,
+            command: format!("worker-{i:02}"),
+            cgroup: None,
+        };
+        if i % 2 == 1 {
+            procs_a.push(p);
+        } else {
+            procs_b.push(p);
+        }
+    }
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-a"),
+        processes: procs_a,
+        omitted: 0,
+    });
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-b"),
+        processes: procs_b,
+        omitted: 0,
+    });
+
+    let buf = render_to_buffer(&state, 120, 24);
+
+    // Click MEM header -> selects Mem descending; second click toggles ascending.
+    let (mem_x, hdr_y) = find_text_in_buffer(&buf, "MEM").expect("MEM header");
+    assert!(state.handle_mouse(mouse_left_click(mem_x, hdr_y)));
+    assert_eq!(state.proc_sort, ct_tui::ProcSort::Mem);
+    assert!(state.proc_sort_desc);
+
+    let _ = render_to_buffer(&state, 120, 24);
+    assert!(state.handle_mouse(mouse_left_click(mem_x, hdr_y)));
+    assert_eq!(state.proc_sort, ct_tui::ProcSort::Mem);
+    assert!(!state.proc_sort_desc);
+
+    // Click PID header -> selects Pid ascending by default.
+    let buf = render_to_buffer(&state, 120, 24);
+    let (pid_x, pid_y) = find_text_in_buffer(&buf, "PID").expect("PID header");
+    assert!(state.handle_mouse(mouse_left_click(pid_x, pid_y)));
+    assert_eq!(state.proc_sort, ct_tui::ProcSort::Pid);
+    assert!(!state.proc_sort_desc);
+
+    // Click CPU% header -> selects Cpu descending by default.
+    let buf = render_to_buffer(&state, 120, 24);
+    let (cpu_x, cpu_y) = find_text_in_buffer(&buf, "CPU%").expect("CPU% header");
+    assert!(state.handle_mouse(mouse_left_click(cpu_x, cpu_y)));
+    assert_eq!(state.proc_sort, ct_tui::ProcSort::Cpu);
+    assert!(state.proc_sort_desc);
+
+    // Click a visible process row -> selects it and highlights with border bg.
+    let buf = render_to_buffer(&state, 120, 24);
+    let (row_x, row_y) = find_text_in_buffer(&buf, "worker-02").expect("worker-02 row");
+    assert!(state.handle_mouse(mouse_left_click(row_x, row_y)));
+    assert_eq!(state.proc_selected, Some((NodeId::new("node-b"), 1002)));
+    let highlighted = render_to_buffer(&state, 120, 24);
+    let expected_bg = state.theme.border.to_terminal_color(state.truecolor);
+    assert_eq!(highlighted[(row_x, row_y)].bg, expected_bg);
+
+    // Mouse wheel down scrolls proc_scroll by 3 and clamps at max_scroll without overshooting.
+    assert_eq!(state.proc_scroll, 0);
+    assert!(state.handle_mouse(mouse_scroll_down(row_x, row_y)));
+    assert_eq!(state.proc_scroll, 3);
+    let _ = render_to_buffer(&state, 120, 24);
+    for _ in 0..10 {
+        state.handle_mouse(mouse_scroll_down(row_x, row_y));
+    }
+    let max_seen = state.proc_scroll;
+    assert!(max_seen > 0 && max_seen < 12);
+    // Further wheel down at bottom is a no-op.
+    assert!(!state.handle_mouse(mouse_scroll_down(row_x, row_y)));
+    assert_eq!(state.proc_scroll, max_seen);
+
+    // Wheel up scrolls back to 0.
+    for _ in 0..10 {
+        state.handle_mouse(mouse_scroll_up(row_x, row_y));
+    }
+    assert_eq!(state.proc_scroll, 0);
+    assert!(!state.handle_mouse(mouse_scroll_up(row_x, row_y)));
+}
+
+#[test]
+fn mouse_containers_sort_select_header_ignore_and_wheel() {
+    let mut state = two_node_state(true);
+    state.select_tab(state.containers_tab_index());
+    state.cgroup_group = ct_tui::CgroupGroup::Node;
+
+    let make_cg = |name: &str, cpu: f64, mem_mb: u64| ct_proto::CgroupSample {
+        id: ct_proto::CgroupId::new(format!("/lxc/{name}")),
+        name: name.to_owned(),
+        kind: ct_proto::CgroupKind::IncusLxc,
+        runtime_id: None,
+        parent: None,
+        cpu_pct: cpu,
+        mem_bytes: mem_mb * 1024 * 1024,
+        mem_anon_bytes: 0,
+        mem_file_bytes: 0,
+        io_read_bytes_per_sec: 0.0,
+        io_write_bytes_per_sec: 0.0,
+        net: ct_proto::CgroupNet::Host,
+        pids: 4,
+    };
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: vec![make_cg("alpha", 40.0, 256), make_cg("beta", 15.0, 512)],
+        omitted: 0,
+    });
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-b"),
+        cgroups: vec![make_cg("gamma", 25.0, 128)],
+        omitted: 0,
+    });
+
+    let buf = render_to_buffer(&state, 120, 24);
+
+    // Click MEM header -> selects Mem descending; second click toggles ascending.
+    let (mem_x, hdr_y) = find_text_in_buffer(&buf, "MEM").expect("MEM header");
+    assert!(state.handle_mouse(mouse_left_click(mem_x, hdr_y)));
+    assert_eq!(state.cgroup_sort, ct_tui::CgroupSort::Mem);
+    assert!(state.cgroup_sort_desc);
+
+    let _ = render_to_buffer(&state, 120, 24);
+    assert!(state.handle_mouse(mouse_left_click(mem_x, hdr_y)));
+    assert_eq!(state.cgroup_sort, ct_tui::CgroupSort::Mem);
+    assert!(!state.cgroup_sort_desc);
+
+    // Click NAME header -> selects Name ascending by default.
+    let buf = render_to_buffer(&state, 120, 24);
+    let (name_x, name_y) = find_text_in_buffer(&buf, "NAME").expect("NAME header");
+    assert!(state.handle_mouse(mouse_left_click(name_x, name_y)));
+    assert_eq!(state.cgroup_sort, ct_tui::CgroupSort::Name);
+    assert!(!state.cgroup_sort_desc);
+
+    // Re-render and click a group header row -> no-op, does not panic or break selection.
+    let buf = render_to_buffer(&state, 120, 24);
+    let (grp_x, grp_y) = find_text_in_buffer(&buf, "── node-a").expect("node-a group header");
+    let prev_sel = state.cgroup_selected;
+    let prev_key = state.cgroup_selected_key.clone();
+    assert!(!state.handle_mouse(mouse_left_click(grp_x, grp_y)));
+    assert_eq!(state.cgroup_selected, prev_sel);
+    assert_eq!(state.cgroup_selected_key, prev_key);
+
+    // Click gamma row -> selects gamma on node-b.
+    let (gamma_x, gamma_y) = find_text_in_buffer(&buf, "gamma").expect("gamma row");
+    assert!(state.handle_mouse(mouse_left_click(gamma_x, gamma_y)));
+    assert_eq!(
+        state.cgroup_selected_key,
+        Some((NodeId::new("node-b"), ct_proto::CgroupId::new("/lxc/gamma")))
+    );
+
+    // Mouse wheel up moves selection to previous container.
+    let _ = render_to_buffer(&state, 120, 24);
+    assert!(state.handle_mouse(mouse_scroll_up(gamma_x, gamma_y)));
+    assert_eq!(
+        state.cgroup_selected_key,
+        Some((NodeId::new("node-a"), ct_proto::CgroupId::new("/lxc/beta")))
+    );
+}
+
+#[test]
+fn mouse_overlays_gate_background_hits() {
+    let mut state = two_node_state(true);
+    let buf = render_to_buffer(&state, 120, 30);
+    let (cg_x, cg_y) = find_text_in_buffer(&buf, "Containers").expect("Containers tab");
+
+    // Open Help overlay and render.
+    state.show_help = true;
+    let _ = render_to_buffer(&state, 120, 30);
+
+    // Wheel while help is open is ignored.
+    assert!(!state.handle_mouse(mouse_scroll_down(cg_x, cg_y)));
+    assert!(state.show_help);
+
+    // Left-click closes help and does NOT switch to Containers tab.
+    assert!(state.handle_mouse(mouse_left_click(cg_x, cg_y)));
+    assert!(!state.show_help);
+    assert_eq!(state.active_tab, 0);
+
+    // Switch to Config tab and open AddNode modal.
+    state.select_tab(state.config_tab_index());
+    let buf = render_to_buffer(&state, 120, 30);
+    let (all_x, all_y) = find_text_in_buffer(&buf, " All ").expect("All tab");
+    state.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert!(!matches!(state.config_ui.modal, ct_tui::ConfigModal::None));
+    let _ = render_to_buffer(&state, 120, 30);
+
+    // Clicking background tab while Config modal is open is ignored.
+    assert!(!state.handle_mouse(mouse_left_click(all_x, all_y)));
+    assert!(state.is_config_tab());
+    assert!(!matches!(state.config_ui.modal, ct_tui::ConfigModal::None));
+}
+
+#[test]
+fn mouse_tab_click_clears_filter_and_side_panes_handle_headers_and_wheel() {
+    let mut state = two_node_state(true);
+    state.toggle_processes();
+    state.proc_filter_active = true;
+    let buf = render_to_buffer(&state, 120, 30);
+    let (containers_x, containers_y) =
+        find_text_in_buffer(&buf, "Containers").expect("Containers tab");
+    assert!(state.handle_mouse(mouse_left_click(containers_x, containers_y)));
+    assert!(state.is_containers_tab());
+    assert!(
+        !state.proc_filter_active,
+        "switching tabs must clear active process filter input"
+    );
+
+    // Switch back to All, hide full process table, enable SidePaneMode::Processes.
+    state.select_tab(0);
+    state.toggle_processes();
+    state.cycle_side_pane();
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Processes);
+    state.apply_event(NodeEvent::Processes {
+        node: NodeId::new("node-a"),
+        processes: vec![ct_proto::ProcessSample {
+            pid: 42,
+            ppid: 1,
+            uid: 0,
+            user: "root".to_owned(),
+            state: 'R',
+            cpu_pct: 12.5,
+            mem_bytes: 64 * 1024 * 1024,
+            command: "side-proc".to_owned(),
+            cgroup: None,
+        }],
+        omitted: 0,
+    });
+    let buf = render_to_buffer(&state, 120, 30);
+    let (mem_x, mem_y) = find_text_in_buffer(&buf, "MEM").expect("side Processes MEM header");
+    assert!(state.handle_mouse(mouse_left_click(mem_x, mem_y)));
+    assert_eq!(state.proc_sort, ct_tui::ProcSort::Mem);
+    assert!(state.proc_sort_desc);
+
+    // Cycle to SidePaneMode::Containers and verify header sort works while wheel is a no-op.
+    state.cycle_side_pane();
+    assert_eq!(state.side_pane, ct_tui::SidePaneMode::Containers);
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: vec![
+            ct_proto::CgroupSample {
+                id: ct_proto::CgroupId::new("/lxc/one"),
+                name: "one".to_owned(),
+                kind: ct_proto::CgroupKind::IncusLxc,
+                runtime_id: None,
+                parent: None,
+                cpu_pct: 20.0,
+                mem_bytes: 128 * 1024 * 1024,
+                mem_anon_bytes: 0,
+                mem_file_bytes: 0,
+                io_read_bytes_per_sec: 0.0,
+                io_write_bytes_per_sec: 0.0,
+                net: ct_proto::CgroupNet::Host,
+                pids: 2,
+            },
+            ct_proto::CgroupSample {
+                id: ct_proto::CgroupId::new("/lxc/two"),
+                name: "two".to_owned(),
+                kind: ct_proto::CgroupKind::IncusLxc,
+                runtime_id: None,
+                parent: None,
+                cpu_pct: 10.0,
+                mem_bytes: 256 * 1024 * 1024,
+                mem_anon_bytes: 0,
+                mem_file_bytes: 0,
+                io_read_bytes_per_sec: 0.0,
+                io_write_bytes_per_sec: 0.0,
+                net: ct_proto::CgroupNet::Host,
+                pids: 2,
+            },
+        ],
+        omitted: 0,
+    });
+    let buf = render_to_buffer(&state, 120, 30);
+    let (name_x, name_y) = find_text_in_buffer(&buf, "NAME").expect("side Containers NAME header");
+    assert!(state.handle_mouse(mouse_left_click(name_x, name_y)));
+    assert_eq!(state.cgroup_sort, ct_tui::CgroupSort::Name);
+    assert!(!state.cgroup_sort_desc);
+
+    // Wheel over side Containers pane must NOT mutate Containers-tab selection.
+    let (row_x, row_y) = find_text_in_buffer(&buf, "one").expect("side container row");
+    assert_eq!(state.cgroup_selected, 0);
+    assert!(state.cgroup_selected_key.is_none());
+    assert!(!state.handle_mouse(mouse_scroll_down(row_x, row_y)));
+    assert_eq!(state.cgroup_selected, 0);
+    assert!(state.cgroup_selected_key.is_none());
+}
+
+#[test]
+fn mouse_containers_kind_sort_header_and_toggle() {
+    let mut state = two_node_state(true);
+    state.select_tab(state.containers_tab_index());
+    state.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: vec![
+            ct_proto::CgroupSample {
+                id: ct_proto::CgroupId::new("/lxc/incus-box"),
+                name: "incus-box".to_owned(),
+                kind: ct_proto::CgroupKind::IncusLxc,
+                runtime_id: None,
+                parent: None,
+                cpu_pct: 50.0,
+                mem_bytes: 128 * 1024 * 1024,
+                mem_anon_bytes: 0,
+                mem_file_bytes: 0,
+                io_read_bytes_per_sec: 0.0,
+                io_write_bytes_per_sec: 0.0,
+                net: ct_proto::CgroupNet::Host,
+                pids: 2,
+            },
+            ct_proto::CgroupSample {
+                id: ct_proto::CgroupId::new("/docker/web"),
+                name: "docker-web".to_owned(),
+                kind: ct_proto::CgroupKind::Docker,
+                runtime_id: None,
+                parent: None,
+                cpu_pct: 5.0,
+                mem_bytes: 64 * 1024 * 1024,
+                mem_anon_bytes: 0,
+                mem_file_bytes: 0,
+                io_read_bytes_per_sec: 0.0,
+                io_write_bytes_per_sec: 0.0,
+                net: ct_proto::CgroupNet::Host,
+                pids: 1,
+            },
+        ],
+        omitted: 0,
+    });
+    let buf = render_to_buffer(&state, 120, 24);
+    let (kind_x, kind_y) = find_text_in_buffer(&buf, "KIND").expect("KIND header");
+    assert!(state.handle_mouse(mouse_left_click(kind_x, kind_y)));
+    assert_eq!(state.cgroup_sort, ct_tui::CgroupSort::Kind);
+    assert!(!state.cgroup_sort_desc);
+    let asc_buf = render_to_buffer(&state, 120, 24);
+    let (_, docker_y) = find_text_in_buffer(&asc_buf, "docker-web").expect("docker-web row");
+    let (_, incus_y) = find_text_in_buffer(&asc_buf, "incus-box").expect("incus-box row");
+    assert!(
+        docker_y < incus_y,
+        "ascending kind puts docker before incus"
+    );
+
+    // Second click toggles descending (incus before docker).
+    assert!(state.handle_mouse(mouse_left_click(kind_x, kind_y)));
+    assert_eq!(state.cgroup_sort, ct_tui::CgroupSort::Kind);
+    assert!(state.cgroup_sort_desc);
+    let desc_buf = render_to_buffer(&state, 120, 24);
+    let (_, docker_y) = find_text_in_buffer(&desc_buf, "docker-web").expect("docker-web row");
+    let (_, incus_y) = find_text_in_buffer(&desc_buf, "incus-box").expect("incus-box row");
+    assert!(
+        incus_y < docker_y,
+        "descending kind puts incus before docker"
+    );
+}
+
+#[test]
+fn mouse_overview_panel_title_toggles_and_node_clicks() {
+    let mut state = two_node_state(true);
+    for node in ["node-a", "node-b"] {
+        state.apply_event(NodeEvent::Sample {
+            node: NodeId::new(node),
+            sample: synthetic_sample(),
+        });
+    }
+    assert_eq!(state.cpu_mode, CpuViewMode::StackedCores);
+    assert_eq!(state.net_mode, ct_tui::NetViewMode::Sum);
+    let buf = render_to_buffer(&state, 120, 36);
+    let (cpu_t_x, cpu_t_y) = find_text_in_buffer(&buf, "CPU [stacked]").expect("CPU title");
+    assert!(state.handle_mouse(mouse_left_click(cpu_t_x, cpu_t_y)));
+    assert_eq!(state.cpu_mode, CpuViewMode::NormalizedPerNode);
+
+    let buf = render_to_buffer(&state, 120, 36);
+    let (net_t_x, net_t_y) = find_text_in_buffer(&buf, "Net [sum]").expect("Net title");
+    assert!(state.handle_mouse(mouse_left_click(net_t_x, net_t_y)));
+    assert_eq!(state.net_mode, ct_tui::NetViewMode::PerNode);
+
+    // 3. Clicking node rows/stripes in Memory, CPU [normalized], and Net [per-node] jumps to node tab.
+    let buf = render_to_buffer(&state, 120, 36);
+
+    // Memory panel node-b row (Memory title is on the right half; node-b row is below it).
+    let (mem_title_x, mem_title_y) = find_text_in_buffer(&buf, "Memory").expect("Memory title");
+    let mem_node_b_y = mem_title_y + 2;
+    assert!(state.handle_mouse(mouse_left_click(mem_title_x, mem_node_b_y)));
+    assert_eq!(
+        state.active_tab, 2,
+        "clicking Memory node-b row jumps to node-b tab"
+    );
+
+    // Back to Overview: click CPU [normalized] node-b stripe (second half of CPU chart).
+    state.select_tab(0);
+    let buf = render_to_buffer(&state, 120, 36);
+    let (cpu_norm_x, cpu_norm_y) =
+        find_text_in_buffer(&buf, "CPU [normalized]").expect("CPU [normalized] title");
+    // Row +1 is legend, rows +2.. are stripes; find node-b label inside CPU panel.
+    let cpu_node_b_row = ((cpu_norm_y + 2)..(cpu_norm_y + 12))
+        .find(|&y| {
+            let mut s = String::new();
+            for x in 0..16u16 {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.contains("node-b")
+        })
+        .expect("node-b stripe in CPU [normalized]");
+    assert!(state.handle_mouse(mouse_left_click(cpu_norm_x + 4, cpu_node_b_row)));
+    assert_eq!(
+        state.active_tab, 2,
+        "clicking CPU normalized stripe jumps to node-b tab"
+    );
+
+    // Back to Overview: click Net [per-node] node-a stripe.
+    state.select_tab(0);
+    let buf = render_to_buffer(&state, 120, 36);
+    let (net_pn_x, net_pn_y) =
+        find_text_in_buffer(&buf, "Net [per-node]").expect("Net [per-node] title");
+    // Row +1 is summary, row +2 is first stripe (node-a).
+    assert!(state.handle_mouse(mouse_left_click(net_pn_x + 2, net_pn_y + 2)));
+    assert_eq!(
+        state.active_tab, 1,
+        "clicking Net per-node stripe jumps to node-a tab"
+    );
+}

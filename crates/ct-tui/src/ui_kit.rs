@@ -85,6 +85,14 @@ impl<'a> Skin<'a> {
         Style::default().fg(self.color(self.theme.border))
     }
 
+    /// Highlight style for a selected table row.
+    #[must_use]
+    pub fn selected(&self) -> Style {
+        self.fg()
+            .bg(self.color(self.theme.border))
+            .add_modifier(Modifier::BOLD)
+    }
+
     /// The CPU mode colours in stacking order (`user`, `nice`, `system`, `iowait`, `irq`, `steal`).
     #[must_use]
     pub fn cpu_modes(&self) -> [Color; 6] {
