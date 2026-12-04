@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.12.0.2 (2026-12-04)
+
+### Features
+- feat(tui): add mouse support for tabs, sorting, selection, and scrolling
+
 ## v2026.12.0.1 (2026-12-04)
 
 ### Features
