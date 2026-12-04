@@ -46,6 +46,8 @@ pub struct CpuChartWidget<'a> {
     pub axis_style: Style,
     /// Background style applied to empty cells.
     pub bg_style: Style,
+    /// Optional explicit time-bucket width (ms), falling back to sample intervals when `None`.
+    pub bucket_ms: Option<u64>,
 }
 
 impl Widget for CpuChartWidget<'_> {
@@ -88,7 +90,9 @@ impl CpuChartWidget<'_> {
         // `None` = empty dot, `Some(series_idx)` = owned by that node.
         let mut grid: Vec<Option<u16>> = vec![None; num_cols * dot_height];
 
-        if let Some(time_grid) = TimeGrid::new(self.series.iter().map(|s| s.history)) {
+        if let Some(time_grid) =
+            TimeGrid::new(self.series.iter().map(|s| s.history), self.bucket_ms)
+        {
             let mut cursors: Vec<HistoryCursor<'_>> = self
                 .series
                 .iter()
@@ -156,6 +160,10 @@ impl CpuChartWidget<'_> {
         let rem_h = total_h % num_stripes;
         let mut y_cursor = area.y;
         let mut col_dots: Vec<usize> = Vec::new();
+        let time_grid = TimeGrid::new(
+            self.series[..num_stripes].iter().map(|s| s.history),
+            self.bucket_ms,
+        );
 
         for (idx, s) in self.series[..num_stripes].iter().enumerate() {
             let stripe_h_usize = base_h + usize::from(idx < rem_h);
@@ -179,22 +187,7 @@ impl CpuChartWidget<'_> {
             let stripe_plot = Rect::new(plot_area.x, y_cursor, plot_area.width, stripe_h);
             let num_cols = usize::from(stripe_plot.width) * 2;
             let dot_height = usize::from(stripe_plot.height) * 4;
-            #[allow(clippy::cast_precision_loss)]
-            let dot_height_f = dot_height as f64;
-
-            col_dots.clear();
-            col_dots.resize(num_cols, 0);
-            for (col_idx, slot) in col_dots.iter_mut().enumerate() {
-                let Some(pct) = sample_pct_at_col(s.history, num_cols, col_idx) else {
-                    continue;
-                };
-                if pct <= 0.0 {
-                    continue;
-                }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let dots = ((pct / 100.0) * dot_height_f).round().max(1.0) as usize;
-                *slot = dots.min(dot_height);
-            }
+            fill_normalized_col_dots(s.history, time_grid, num_cols, dot_height, &mut col_dots);
 
             for cell_y in 0..stripe_plot.height {
                 for cell_x in 0..stripe_plot.width {
@@ -224,6 +217,46 @@ impl CpuChartWidget<'_> {
             }
 
             y_cursor = y_cursor.saturating_add(stripe_h);
+        }
+    }
+}
+
+fn fill_normalized_col_dots(
+    history: &VecDeque<NodeSample>,
+    time_grid: Option<TimeGrid>,
+    num_cols: usize,
+    dot_height: usize,
+    col_dots: &mut Vec<usize>,
+) {
+    #[allow(clippy::cast_precision_loss)]
+    let dot_height_f = dot_height as f64;
+    let pct_to_dots = |pct: f64| -> usize {
+        if pct <= 0.0 {
+            return 0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let dots = ((pct / 100.0) * dot_height_f).round().max(1.0) as usize;
+        dots.min(dot_height)
+    };
+
+    col_dots.clear();
+    col_dots.resize(num_cols, 0);
+    if let Some(grid) = time_grid {
+        let mut h_cursor = HistoryCursor::new(history);
+        for col_idx in (0..num_cols).rev() {
+            let age = (num_cols - 1 - col_idx) as u64;
+            let Some(end) = grid.end_ms(age) else {
+                break;
+            };
+            if let Some(pct) = h_cursor.sample_at(end, grid.bucket_ms).and_then(cpu_pct) {
+                col_dots[col_idx] = pct_to_dots(pct);
+            }
+        }
+    } else {
+        for (col_idx, slot) in col_dots.iter_mut().enumerate() {
+            if let Some(pct) = sample_pct_at_col(history, num_cols, col_idx) {
+                *slot = pct_to_dots(pct);
+            }
         }
     }
 }
@@ -317,8 +350,12 @@ fn cpu_pct(sample: &NodeSample) -> Option<f64> {
 /// (newest at the right edge). Each node uses sample-and-hold, and is empty where its
 /// newest sample is stale. Without timestamps it falls back to index alignment.
 #[cfg_attr(not(test), allow(dead_code))]
-fn aligned_pct_columns(series: &[CpuSeries<'_>], num_cols: usize) -> Vec<Vec<Option<f64>>> {
-    let Some(grid) = TimeGrid::new(series.iter().map(|s| s.history)) else {
+fn aligned_pct_columns(
+    series: &[CpuSeries<'_>],
+    num_cols: usize,
+    bucket_ms: Option<u64>,
+) -> Vec<Vec<Option<f64>>> {
+    let Some(grid) = TimeGrid::new(series.iter().map(|s| s.history), bucket_ms) else {
         return series
             .iter()
             .map(|s| {
@@ -433,7 +470,11 @@ type ModeColumn = Option<[f64; CpuModes::COUNT]>;
 ///
 /// With timestamps the columns are the same equal time buckets as the stacked chart
 /// ([`TimeGrid`]) with sample-and-hold; without them it aligns by index.
-fn mode_columns(history: &VecDeque<NodeSample>, num_cols: usize) -> Vec<ModeColumn> {
+fn mode_columns(
+    history: &VecDeque<NodeSample>,
+    num_cols: usize,
+    bucket_ms: Option<u64>,
+) -> Vec<ModeColumn> {
     let modes_of = |s: &NodeSample| {
         s.cpu.as_ref().map(|c| {
             c.resolved_modes().0.values().map(|v| {
@@ -445,7 +486,7 @@ fn mode_columns(history: &VecDeque<NodeSample>, num_cols: usize) -> Vec<ModeColu
             })
         })
     };
-    let Some(grid) = TimeGrid::new([history]) else {
+    let Some(grid) = TimeGrid::new([history], bucket_ms) else {
         return (0..num_cols)
             .map(|c| sample_at_col(history, num_cols, c).and_then(modes_of))
             .collect();
@@ -498,6 +539,8 @@ pub struct CpuModeChartWidget<'a> {
     pub axis_style: Style,
     /// Background style applied to empty cells.
     pub bg_style: Style,
+    /// Optional explicit time-bucket width (ms), falling back to sample intervals when `None`.
+    pub bucket_ms: Option<u64>,
 }
 
 impl Widget for CpuModeChartWidget<'_> {
@@ -519,7 +562,10 @@ impl Widget for CpuModeChartWidget<'_> {
         let num_cols = usize::from(plot_area.width) * 2;
         let dot_height = usize::from(plot_area.height) * 4;
         let mut grid: Vec<Option<u16>> = vec![None; num_cols * dot_height];
-        for (col_idx, modes) in mode_columns(self.history, num_cols).into_iter().enumerate() {
+        for (col_idx, modes) in mode_columns(self.history, num_cols, self.bucket_ms)
+            .into_iter()
+            .enumerate()
+        {
             let Some(modes) = modes else { continue };
             let col_dots = &mut grid[col_idx * dot_height..(col_idx + 1) * dot_height];
             let mut cursor = 0usize;
@@ -651,7 +697,7 @@ mod tests {
                 history: &b,
             },
         ];
-        let cols = aligned_pct_columns(&series, 4);
+        let cols = aligned_pct_columns(&series, 4, None);
         assert_eq!(cols[0], vec![None, Some(10.0), Some(20.0), Some(30.0)]);
         assert_eq!(cols[1], vec![None, None, None, Some(90.0)]);
     }
@@ -670,7 +716,7 @@ mod tests {
         };
         // Interval 2 s: 2 s buckets, a sample is held for up to two buckets, none before it.
         let h: VecDeque<_> = [mode_sample(2_000, m(10.0)), mode_sample(6_000, m(30.0))].into();
-        let cols = mode_columns(&h, 4);
+        let cols = mode_columns(&h, 4, None);
         let user: Vec<Option<f64>> = cols.iter().map(|c| c.map(|v| v[0])).collect();
         assert_eq!(user, vec![None, Some(10.0), Some(10.0), Some(30.0)]);
     }
@@ -694,7 +740,7 @@ mod tests {
             ),
         ]
         .into();
-        let cols = mode_columns(&h, 3);
+        let cols = mode_columns(&h, 3, None);
         assert_eq!(cols[0], None);
         assert_eq!(cols[1].map(|v| v[0]), Some(5.0));
         assert_eq!(cols[2].map(|v| v[0]), Some(7.0));
@@ -725,6 +771,7 @@ mod tests {
             colors,
             axis_style: Style::default(),
             bg_style: Style::default(),
+            bucket_ms: None,
         }
         .render(area, &mut buf);
         let fg = |y| buf[(3, y)].fg;
@@ -758,7 +805,7 @@ mod tests {
     fn legacy_samples_without_modes_still_fill_the_chart() {
         // `sample()` has total_pct = user_pct = 40 and all-zero modes, like an older agent.
         let h: VecDeque<_> = [sample(0, 40.0)].into();
-        let cols = mode_columns(&h, 1);
+        let cols = mode_columns(&h, 1, None);
         let user = cols[0].expect("column")[0];
         assert!((user - 40.0).abs() < 1e-9, "{user}");
     }
@@ -792,7 +839,7 @@ mod tests {
                 cores: 1,
                 history: &h,
             }];
-            let cols = aligned_pct_columns(&series, 100);
+            let cols = aligned_pct_columns(&series, 100, None);
             let filled = cols[0].iter().filter(|c| c.is_some()).count();
             assert_eq!(filled, 20, "step {step_ms}ms");
             assert!(cols[0][99].is_some());
@@ -836,7 +883,7 @@ mod tests {
         let b: VecDeque<_> = (0..6u32)
             .map(|i| timed(T0 + 123 + u64::from(i) * 5_000, 40.0 + f64::from(i), 5.0))
             .collect();
-        let cols = aligned_pct_columns(&mixed_series(&a, &b), 40);
+        let cols = aligned_pct_columns(&mixed_series(&a, &b), 40, None);
         // Skip the leading columns before node-b's first sample.
         let first_b = cols[1].iter().position(Option::is_some).unwrap();
         assert!(first_b < 10);
@@ -855,7 +902,7 @@ mod tests {
         // node-b (5s) stops at T0+10s; node-a (0.5s) continues for 30s.
         let a: VecDeque<_> = (0..60).map(|i| timed(T0 + i * 500, 10.0, 0.5)).collect();
         let b: VecDeque<_> = (0..3).map(|i| timed(T0 + i * 5_000, 50.0, 5.0)).collect();
-        let cols = aligned_pct_columns(&mixed_series(&a, &b), 60);
+        let cols = aligned_pct_columns(&mixed_series(&a, &b), 60, None);
         let last_a = T0 + 59 * 500;
         // Column for age k ends around last_a - 500*k + (bucket slack).
         let held: Vec<usize> = (0..60).filter(|&c| cols[1][c].is_some()).collect();
@@ -892,6 +939,7 @@ mod tests {
             total_cores: 1,
             axis_style: Style::default(),
             bg_style: Style::default(),
+            bucket_ms: None,
         };
         let area = Rect::new(0, 0, 60, 6);
         let mut buf = Buffer::empty(area);
@@ -967,6 +1015,7 @@ mod tests {
             total_cores: 32,
             axis_style: Style::default(),
             bg_style: Style::default(),
+            bucket_ms: None,
         }
         .render(area, &mut buf);
         // Rightmost cell (x = 11): rows 0..9 must be empty, bottom row (y = 9) has only
@@ -988,5 +1037,69 @@ mod tests {
         assert_eq!(col50[10..15], [Some(2); 5]);
         assert_eq!(col50[15..20], [Some(3); 5]);
         assert!(col50[20..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn cpu_past_columns_immutable_under_interval_jitter_and_boundary_skew() {
+        let jitters = [1.97, 1.99, 2.01, 2.03];
+        let mut a = VecDeque::new();
+        let mut b = VecDeque::new();
+        for k in 1..=8u16 {
+            let k_idx = usize::from(k);
+            let k_ms = u64::from(k) * 2_000;
+            let j_a = jitters[k_idx % jitters.len()];
+            let j_b = jitters[(k_idx + 1) % jitters.len()];
+            a.push_back(timed(T0 + k_ms - 15, f64::from(k * 5), j_a));
+            b.push_back(timed(T0 + k_ms + 25, f64::from(k * 7), j_b));
+        }
+
+        let prev = aligned_pct_columns(&mixed_series(&a, &b), 10, Some(2_000));
+        // Both nodes' tick 1..=8 land in the same buckets without overwriting k - 1.
+        assert_eq!(prev[0][2], Some(5.0));
+        assert_eq!(prev[1][2], Some(7.0));
+        assert_eq!(prev[0][3], Some(10.0));
+        assert_eq!(prev[1][3], Some(14.0));
+
+        // Append tick 9 with jitter; every past column must remain strictly identical.
+        a.push_back(timed(T0 + 9 * 2_000 - 11, 45.0, 2.03));
+        b.push_back(timed(T0 + 9 * 2_000 + 19, 63.0, 1.97));
+        let next = aligned_pct_columns(&mixed_series(&a, &b), 10, Some(2_000));
+
+        assert_eq!(prev[0][1..], next[0][..9]);
+        assert_eq!(prev[1][1..], next[1][..9]);
+    }
+
+    #[test]
+    fn render_normalized_aligns_stripes_by_timestamp_not_index() {
+        use super::CpuChartWidget;
+        use crate::app::CpuViewMode;
+        use ratatui::style::Style;
+        use ratatui::widgets::Widget;
+
+        // node-a reports through T0+8000; node-b only reported at T0+2000 (stale at both sub-columns of rightmost cell).
+        let a: VecDeque<_> = [
+            timed(T0 + 2_000, 50.0, 2.0),
+            timed(T0 + 4_000, 50.0, 2.0),
+            timed(T0 + 6_000, 50.0, 2.0),
+            timed(T0 + 8_000, 50.0, 2.0),
+        ]
+        .into();
+        let b: VecDeque<_> = [timed(T0 + 2_000, 50.0, 2.0)].into();
+
+        let area = Rect::new(0, 0, 14, 2);
+        let mut buf = Buffer::empty(area);
+        CpuChartWidget {
+            series: mixed_series(&a, &b).to_vec(),
+            mode: CpuViewMode::NormalizedPerNode,
+            total_cores: 2,
+            axis_style: Style::default(),
+            bg_style: Style::default(),
+            bucket_ms: Some(2_000),
+        }
+        .render(area, &mut buf);
+
+        // Rightmost cell: row 0 (node-a) is active, row 1 (node-b) is stale/empty.
+        assert_ne!(buf[(area.width - 1, 0)].symbol(), " ");
+        assert_eq!(buf[(area.width - 1, 1)].symbol(), " ");
     }
 }

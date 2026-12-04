@@ -829,6 +829,8 @@ fn render_cpu_chart(
     }
     let theme = &state.theme;
     let truecolor = state.truecolor;
+    let visible_ids: Vec<&NodeId> = visible.iter().map(|(_, id, _)| *id).collect();
+    let bucket_ms = Some(state.chart_bucket_ms(&visible_ids));
     if visible.len() == 1 && state.active_tab > 0 {
         let skin = Skin::new(theme, truecolor);
         frame.render_widget(
@@ -837,6 +839,7 @@ fn render_cpu_chart(
                 colors: skin.cpu_modes(),
                 axis_style: skin.muted(),
                 bg_style: Style::default().bg(tc(theme.bg, truecolor)),
+                bucket_ms,
             },
             area,
         );
@@ -877,6 +880,7 @@ fn render_cpu_chart(
         total_cores: total_cores.max(1),
         axis_style: skin.muted(),
         bg_style: Style::default().bg(tc(theme.bg, truecolor)),
+        bucket_ms,
     };
     frame.render_widget(widget, area);
 }
@@ -1307,6 +1311,8 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     let visible = visible_nodes(state);
+    let visible_ids: Vec<&NodeId> = visible.iter().map(|(_, id, _)| *id).collect();
+    let bucket_ms = Some(state.chart_bucket_ms(&visible_ids));
     let histories: Vec<&VecDeque<NodeSample>> =
         visible.iter().map(|(_, _, v)| &v.history).collect();
     if histories.is_empty() || histories.iter().all(|h| h.is_empty()) {
@@ -1318,7 +1324,7 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 
     if inner.height == 1 {
-        let (agg, _, _) = compute_net(&histories, true, 0);
+        let (agg, _, _) = compute_net(&histories, true, 0, bucket_ms);
         let tx_color = tc(theme.title_accent, truecolor);
         let rx_color = tc(theme.mem_bar, truecolor);
         let summary = Line::from(vec![
@@ -1343,7 +1349,7 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let (plot_area, draw_axis, axis_w) = split_net_plot_area(chunks[1]);
     let num_cols = usize::from(plot_area.width) * 2;
-    let (agg, col_rates, max_rate) = compute_net(&histories, true, num_cols);
+    let (agg, col_rates, max_rate) = compute_net(&histories, true, num_cols, bucket_ms);
     let tx_color = tc(theme.title_accent, truecolor);
     let rx_color = tc(theme.mem_bar, truecolor);
 

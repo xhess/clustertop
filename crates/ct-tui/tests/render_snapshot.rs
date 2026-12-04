@@ -889,6 +889,7 @@ fn net_chart_and_aggregate_align_by_timestamp_bucket() {
                 rx_color: Color::Blue,
                 axis_style: Style::default(),
                 bg_style: Style::default(),
+                bucket_ms: None,
             }
             .render(Rect::new(0, 0, 10, 4), frame.buffer_mut());
         })

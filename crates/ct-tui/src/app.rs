@@ -1101,6 +1101,55 @@ impl TuiState {
         clamp_display_cadence_secs(effective)
     }
 
+    /// Returns the configured chart time-bucket width in milliseconds for `visible_nodes`,
+    /// derived from `cli_interval_override` or the minimum configured interval of matching
+    /// enabled nodes in `config_ui.snapshot` (falling back to all enabled nodes / global
+    /// `interval_secs`), rounded to ms and clamped to `100..=10_000`.
+    #[must_use]
+    pub fn chart_bucket_ms(&self, visible_nodes: &[&NodeId]) -> u64 {
+        let secs = if let Some(cli_secs) = self.cli_interval_override {
+            cli_secs
+        } else {
+            let global = self.config_ui.snapshot.interval_secs;
+            let min_visible = self
+                .config_ui
+                .snapshot
+                .nodes
+                .iter()
+                .filter(|n| n.enabled && visible_nodes.iter().any(|id| id.as_str() == n.name))
+                .map(|n| n.interval_secs.unwrap_or(global))
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            if min_visible.is_finite() {
+                min_visible
+            } else {
+                let min_any = self
+                    .config_ui
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| n.enabled)
+                    .map(|n| n.interval_secs.unwrap_or(global))
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .fold(f64::INFINITY, f64::min);
+                if min_any.is_finite() {
+                    min_any
+                } else {
+                    global
+                }
+            }
+        };
+        if !secs.is_finite() || secs <= 0.0 {
+            return crate::net_chart::DEFAULT_BUCKET_MS;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ms = (secs * 1000.0).round() as u64;
+        ms.clamp(
+            crate::net_chart::MIN_BUCKET_MS,
+            crate::net_chart::MAX_BUCKET_MS,
+        )
+    }
+
     /// Returns `true` during initial startup while any node is still `Connecting`
     /// or `Up` without having delivered its first metric sample yet.
     #[must_use]
@@ -2439,6 +2488,36 @@ mod tests {
         assert_eq!(state_with_cli.display_cadence(), Duration::from_millis(400));
         state_with_cli.apply_config_snapshot();
         assert_eq!(state_with_cli.display_cadence(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn chart_bucket_ms_respects_visible_nodes_cli_override_and_clamping() {
+        let node_a = NodeId::new("node-a");
+        let node_b = NodeId::new("node-b");
+        let mut state = TuiState::new(vec![node_a.clone(), node_b.clone()], Theme::btop_default());
+
+        assert_eq!(state.chart_bucket_ms(&[&node_a, &node_b]), 2_000);
+
+        // Only visible enabled nodes contribute.
+        state.config_ui.snapshot.nodes[0].interval_secs = Some(0.5);
+        assert_eq!(state.chart_bucket_ms(&[&node_b]), 2_000);
+        assert_eq!(state.chart_bucket_ms(&[&node_a, &node_b]), 500);
+
+        // Disabled visible node is ignored.
+        state.config_ui.snapshot.nodes[0].enabled = false;
+        assert_eq!(state.chart_bucket_ms(&[&node_a, &node_b]), 2_000);
+
+        // Clamped to 100..=10_000 ms.
+        state.config_ui.snapshot.nodes[0].enabled = true;
+        state.config_ui.snapshot.nodes[0].interval_secs = Some(0.02);
+        assert_eq!(state.chart_bucket_ms(&[&node_a]), 100);
+        state.config_ui.snapshot.nodes[0].interval_secs = Some(30.0);
+        assert_eq!(state.chart_bucket_ms(&[&node_a]), 10_000);
+
+        // CLI override takes precedence until cleared.
+        let state_cli =
+            TuiState::new(vec![node_a.clone()], Theme::btop_default()).with_cli_interval(Some(1.5));
+        assert_eq!(state_cli.chart_bucket_ms(&[&node_a]), 1_500);
     }
 
     #[test]

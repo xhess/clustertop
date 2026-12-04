@@ -13,10 +13,10 @@ use crate::ui_kit as ui;
 use crate::cpu_chart::{braille_bit, braille_char};
 
 /// Fallback time bucket size (ms) when no sample reports a usable interval.
-const DEFAULT_BUCKET_MS: u64 = 1000;
+pub(crate) const DEFAULT_BUCKET_MS: u64 = 1000;
 /// Lower and upper clamp (ms) for the derived bucket size.
-const MIN_BUCKET_MS: u64 = 100;
-const MAX_BUCKET_MS: u64 = 10_000;
+pub(crate) const MIN_BUCKET_MS: u64 = 100;
+pub(crate) const MAX_BUCKET_MS: u64 = 10_000;
 /// Upper bound on the buckets scanned when computing peaks.
 const MAX_AGG_BUCKETS: u64 = 4096;
 
@@ -50,15 +50,20 @@ impl TimeGrid {
     /// Builds the grid, or `None` when no sample carries a timestamp.
     pub(crate) fn new<'a>(
         histories: impl IntoIterator<Item = &'a VecDeque<NodeSample>> + Clone,
+        explicit_bucket_ms: Option<u64>,
     ) -> Option<Self> {
-        Self::with_bounds(histories).map(|(grid, _)| grid)
+        Self::with_bounds(histories, explicit_bucket_ms).map(|(grid, _)| grid)
     }
 
     /// Builds the grid together with the oldest positive `timestamp_ms` in a single pass.
     pub(crate) fn with_bounds<'a>(
         histories: impl IntoIterator<Item = &'a VecDeque<NodeSample>> + Clone,
+        explicit_bucket_ms: Option<u64>,
     ) -> Option<(Self, u64)> {
-        let bucket_ms = bucket_ms(histories.clone());
+        let bucket_ms = explicit_bucket_ms.map_or_else(
+            || bucket_ms(histories.clone()),
+            |ms| ms.clamp(MIN_BUCKET_MS, MAX_BUCKET_MS),
+        );
         let mut oldest = u64::MAX;
         let mut latest = 0u64;
         let mut found = false;
@@ -74,10 +79,11 @@ impl TimeGrid {
         if !found {
             return None;
         }
+        let half = bucket_ms / 2;
         Some((
             Self {
                 bucket_ms,
-                latest_bucket: latest / bucket_ms,
+                latest_bucket: latest.saturating_add(half) / bucket_ms,
             },
             oldest,
         ))
@@ -86,7 +92,12 @@ impl TimeGrid {
     /// Inclusive end time (ms) of the bucket `age` buckets before the newest one.
     pub(crate) fn end_ms(&self, age: u64) -> Option<u64> {
         let bucket = self.latest_bucket.checked_sub(age)?;
-        Some((bucket + 1) * self.bucket_ms - 1)
+        let half = self.bucket_ms / 2;
+        Some(
+            bucket
+                .saturating_mul(self.bucket_ms)
+                .saturating_add(self.bucket_ms - 1 - half),
+        )
     }
 }
 
@@ -161,6 +172,7 @@ pub(crate) fn compute_net(
     histories: &[&VecDeque<NodeSample>],
     want_agg: bool,
     num_cols: usize,
+    bucket_ms: Option<u64>,
 ) -> (NetAggregate, Vec<(f64, f64)>, f64) {
     let mut agg = NetAggregate::default();
     let mut col_rates = vec![(0.0, 0.0); num_cols];
@@ -170,11 +182,13 @@ pub(crate) fn compute_net(
         return (agg, col_rates, max_rate);
     }
 
-    if let Some((grid, oldest)) = TimeGrid::with_bounds(histories.iter().copied()) {
+    if let Some((grid, oldest)) = TimeGrid::with_bounds(histories.iter().copied(), bucket_ms) {
         let span = if want_agg {
-            grid.end_ms(0).map_or(0, |end| {
-                (end.saturating_sub(oldest) / grid.bucket_ms).min(MAX_AGG_BUCKETS)
-            })
+            let half = grid.bucket_ms / 2;
+            let oldest_bucket = oldest.saturating_add(half) / grid.bucket_ms;
+            grid.latest_bucket
+                .saturating_sub(oldest_bucket)
+                .min(MAX_AGG_BUCKETS)
         } else {
             0
         };
@@ -266,7 +280,7 @@ pub(crate) fn compute_net(
 /// Computes current and peak aggregate RX/TX rates across `histories`.
 #[must_use]
 pub fn aggregate_net_stats(histories: &[&VecDeque<NodeSample>]) -> NetAggregate {
-    compute_net(histories, true, 0).0
+    compute_net(histories, true, 0, None).0
 }
 
 /// Mirrored RX/TX 2×4 braille graph widget.
@@ -285,6 +299,8 @@ pub struct NetChartWidget<'a> {
     pub axis_style: Style,
     /// Background style for plot cells.
     pub bg_style: Style,
+    /// Optional explicit time-bucket width (ms), falling back to `bucket_ms(histories)` when `None`.
+    pub bucket_ms: Option<u64>,
 }
 
 /// Splits `area` into the plot area and whether the left rate axis is drawn.
@@ -416,7 +432,8 @@ impl Widget for NetChartWidget<'_> {
 
         let (plot_area, draw_axis, axis_w) = split_net_plot_area(area);
         let num_cols = usize::from(plot_area.width) * 2;
-        let (_, col_rates, max_rate) = compute_net(&self.histories, false, num_cols);
+        let (_, col_rates, max_rate) =
+            compute_net(&self.histories, false, num_cols, self.bucket_ms);
         PreparedNetChart {
             plot_area,
             draw_axis,
@@ -504,5 +521,74 @@ mod tests {
                 "mismatch at end_ms={end_ms}"
             );
         }
+    }
+
+    fn mk_net_sample(ts: u64, interval: f64, rx: f64, tx: f64) -> NodeSample {
+        let mut s = mk_sample(ts, interval);
+        s.net.push(ct_proto::NetIfaceSample {
+            name: "eth0".to_owned(),
+            rx_bytes_per_sec: rx,
+            tx_bytes_per_sec: tx,
+            rx_packets_per_sec: 0.0,
+            tx_packets_per_sec: 0.0,
+            rx_errs_per_sec: 0.0,
+            tx_errs_per_sec: 0.0,
+        });
+        s
+    }
+
+    #[test]
+    fn centered_time_grid_keeps_boundary_skew_in_same_bucket() {
+        const T0: u64 = 1_700_000_000_000;
+        let a: VecDeque<NodeSample> = [
+            mk_net_sample(T0 + 2_000 - 15, 2.0, 100.0, 10.0),
+            mk_net_sample(T0 + 4_000 - 15, 2.0, 300.0, 30.0),
+        ]
+        .into();
+        let b: VecDeque<NodeSample> = [
+            mk_net_sample(T0 + 2_000 + 25, 2.0, 200.0, 20.0),
+            mk_net_sample(T0 + 4_000 + 25, 2.0, 400.0, 40.0),
+        ]
+        .into();
+
+        let (agg, cols, _) = compute_net(&[&a, &b], true, 2, Some(2_000));
+        assert_eq!(cols, vec![(30.0, 300.0), (70.0, 700.0)]);
+        assert!((agg.cur_rx - 700.0).abs() < f64::EPSILON);
+        assert!((agg.cur_tx - 70.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn compute_net_past_columns_immutable_under_interval_jitter() {
+        const T0: u64 = 1_700_000_000_000;
+        let jitters = [1.97, 1.99, 2.01, 2.03];
+        let mut a = VecDeque::new();
+        let mut b = VecDeque::new();
+        for k in 1..=8u16 {
+            let k_idx = usize::from(k);
+            let k_ms = u64::from(k) * 2_000;
+            let j_a = jitters[k_idx % jitters.len()];
+            let j_b = jitters[(k_idx + 2) % jitters.len()];
+            a.push_back(mk_net_sample(
+                T0 + k_ms - 15,
+                j_a,
+                f64::from(k * 100),
+                f64::from(k * 10),
+            ));
+            b.push_back(mk_net_sample(
+                T0 + k_ms + 25,
+                j_b,
+                f64::from(k * 50),
+                f64::from(k * 5),
+            ));
+        }
+
+        let (_, prev_cols, _) = compute_net(&[&a, &b], false, 10, Some(2_000));
+
+        // Append tick 9 with different jittered intervals; every past column must stay identical.
+        a.push_back(mk_net_sample(T0 + 9 * 2_000 - 12, 2.04, 900.0, 90.0));
+        b.push_back(mk_net_sample(T0 + 9 * 2_000 + 18, 1.96, 450.0, 45.0));
+        let (_, next_cols, _) = compute_net(&[&a, &b], false, 10, Some(2_000));
+
+        assert_eq!(prev_cols[1..], next_cols[..9]);
     }
 }
