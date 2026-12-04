@@ -2427,7 +2427,7 @@ fn processes_seven_digit_pid_aligns_header_and_rows() {
 }
 
 #[test]
-fn process_per_node_limit_n_key_limits_each_node_fairly() {
+fn process_per_node_limit_l_key_limits_each_node_fairly() {
     let mut state = TuiState::new(
         vec![NodeId::new("node-a"), NodeId::new("node-b")],
         Theme::btop_default(),
@@ -2465,8 +2465,8 @@ fn process_per_node_limit_n_key_limits_each_node_fairly() {
     state.handle_key(KeyEvent::from(KeyCode::Char('p')));
     assert_eq!(state.proc_per_node_limit, None);
 
-    // Cycle `n`: None -> 1 -> 2 -> 3 -> 5 -> None.
-    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    // Cycle `l`: None -> 1 -> 2 -> 3 -> 5 -> None.
+    state.handle_key(KeyEvent::from(KeyCode::Char('l')));
     assert_eq!(state.proc_per_node_limit, Some(1));
     let s1 = render_to_string(&state, 120, 30);
     assert!(s1.contains("Processes (2)"), "{s1}");
@@ -2476,7 +2476,7 @@ fn process_per_node_limit_n_key_limits_each_node_fairly() {
     assert!(!s1.contains("a-top2"));
     assert!(!s1.contains("b-top2"));
 
-    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('l')));
     assert_eq!(state.proc_per_node_limit, Some(2));
     let s2 = render_to_string(&state, 120, 30);
     assert!(s2.contains("Processes (4)"), "{s2}");
@@ -2494,11 +2494,11 @@ fn process_per_node_limit_n_key_limits_each_node_fairly() {
     assert!(!s2_tree.contains("a-low3"));
     state.handle_key(KeyEvent::from(KeyCode::Char('T')));
 
-    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('l')));
     assert_eq!(state.proc_per_node_limit, Some(3));
-    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('l')));
     assert_eq!(state.proc_per_node_limit, Some(5));
-    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('l')));
     assert_eq!(state.proc_per_node_limit, None);
     let s_all = render_to_string(&state, 120, 30);
     assert!(s_all.contains("Processes (7)"), "{s_all}");
@@ -2717,10 +2717,16 @@ fn overview_side_pane_processes_layout_controls_and_tiny_sizes() {
     assert!(pane_row < mem_row, "{screen_procs}");
     assert!(mem_col >= pane_col.saturating_sub(2), "{screen_procs}");
 
-    // `n` and `b` controls work directly on Processes side pane.
-    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    // `l` and `b` controls work directly on Processes side pane, while `n` toggles Net mode.
+    state.handle_key(KeyEvent::from(KeyCode::Char('l')));
     state.handle_key(KeyEvent::from(KeyCode::Char('b')));
+    state.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(state.net_mode, ct_tui::NetViewMode::PerNode);
     let screen_procs_opts = render_to_string(&state, 120, 36);
+    assert!(
+        screen_procs_opts.contains("Net [per-node]"),
+        "{screen_procs_opts}"
+    );
     assert!(
         screen_procs_opts.contains("Processes (2)"),
         "{screen_procs_opts}"

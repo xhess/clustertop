@@ -1523,8 +1523,8 @@ impl TuiState {
             KeyCode::Char('x' | 'X') => self.toggle_proc_kthreads(),
             KeyCode::Char('p' | 'P') => self.toggle_processes(),
             KeyCode::Char('v' | 'V') if !self.show_processes => self.cycle_side_pane(),
-            KeyCode::Char('n' | 'N') if procs_vis => self.cycle_proc_per_node_limit(),
-            KeyCode::Char('n' | 'N') if !procs_vis => self.toggle_net_mode(),
+            KeyCode::Char('n' | 'N') => self.toggle_net_mode(),
+            KeyCode::Char('l' | 'L') if procs_vis => self.cycle_proc_per_node_limit(),
             KeyCode::Char('b' | 'B') if procs_vis => self.toggle_proc_basename(),
             KeyCode::Char('f' | 'F') if side_cgroups_vis => self.cycle_cgroup_kind_filter(),
             KeyCode::Char('s' | 'S') => {

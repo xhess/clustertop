@@ -11,7 +11,7 @@ source: crates/ct-tui/tests/view_snapshots.rs
 │100%              │n            Toggle Net sum / per-node                      │                  │
 │                  │v            Cycle side pane (off/procs/containers)         │                  │
 │                  │p            Toggle merged process table                    │                  │
-│ 50% ⣿⣿⣶⣷⣿⣿⣷⣾⣾⣿⣿⣶⣷│n / b        Processes: top-N/node / basename               │⣾⣾⣿⣿⣷⣷⣾⣿⣿⣾⣶⣿⣿⣷⣷⣾⣿⣿│
+│ 50% ⣿⣿⣶⣷⣿⣿⣷⣾⣾⣿⣿⣶⣷│l / b        Processes: top-N/node / basename               │⣾⣾⣿⣿⣷⣷⣾⣿⣿⣾⣶⣿⣿⣷⣷⣾⣿⣿│
 │     ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│s / r        Cycle / reverse sort                           │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
 │  0% ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│/            Filter processes (Enter/Esc)                   │⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│
 ╰──────────────────│T            Toggle per-node process tree                   │──────────────────╯

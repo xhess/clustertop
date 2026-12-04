@@ -666,7 +666,7 @@ pub const HELP_ROWS: &[(&str, &str)] = &[
     ("n", "Toggle Net sum / per-node"),
     ("v", "Cycle side pane (off/procs/containers)"),
     ("p", "Toggle merged process table"),
-    ("n / b", "Processes: top-N/node / basename"),
+    ("l / b", "Processes: top-N/node / basename"),
     ("s / r", "Cycle / reverse sort"),
     ("/", "Filter processes (Enter/Esc)"),
     ("T", "Toggle per-node process tree"),

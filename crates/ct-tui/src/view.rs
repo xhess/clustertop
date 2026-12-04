@@ -1733,6 +1733,7 @@ fn side_pane_footer_line(skin: &Skin<'_>, state: &TuiState, width: usize) -> Lin
         ("?", "help"),
         ("Tab/1-9", "tabs"),
         ("c", "cpu"),
+        ("n", "net"),
         ("p", "procs"),
         ("v", "view"),
     ];
@@ -1741,7 +1742,7 @@ fn side_pane_footer_line(skin: &Skin<'_>, state: &TuiState, width: usize) -> Lin
             pairs.extend([
                 ("s", "sort"),
                 ("r", "rev"),
-                ("n", "top"),
+                ("l", "top"),
                 ("b", "base"),
                 ("/", "filter"),
             ]);
