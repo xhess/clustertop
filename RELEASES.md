@@ -1,5 +1,14 @@
 # Releases
 
+## v2026.12.0.1 (2026-12-04)
+
+### Features
+- feat(tui): height-gradient stacked CPU braille and per-node Net toggle
+
+### Fixes
+- fix(tui): move process top-N/node limit hotkey to l so n always toggles Net
+- fix(tui): stabilize chart time buckets against tick jitter
+
 ## v2026.11.0.27 (2026-11-30)
 
 ### Fixes
