@@ -356,25 +356,26 @@ fn multi_node_stacked_and_normalized_modes_and_c_toggle() {
         "expected braille dots in stacked mode"
     );
 
-    // Verify Okabe-Ito colors appear on actual braille plot cells (not just the legend).
-    let c0 = okabe_ito_color(0, true);
-    let c2 = okabe_ito_color(2, true);
+    // Verify StackedCores uses the theme's height gradient on braille plot cells.
+    let grad_low = state.theme.gradient_color(0.0, true);
     let is_braille_cell = |sym: &str| sym.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c));
     assert!(
         stacked_buf
             .content()
             .iter()
-            .any(|cell| is_braille_cell(cell.symbol()) && cell.fg == c0),
-        "expected node-a Okabe-Ito color {c0:?} on braille plot cells"
-    );
-    assert!(
-        stacked_buf
-            .content()
-            .iter()
-            .any(|cell| is_braille_cell(cell.symbol()) && cell.fg == c2),
-        "expected node-c Okabe-Ito color {c2:?} on braille plot cells"
+            .any(|cell| is_braille_cell(cell.symbol()) && cell.fg == grad_low),
+        "expected theme low-gradient color {grad_low:?} on stacked braille plot cells"
     );
     assert!(OKABE_ITO_PALETTE.len() >= 8);
+
+    // Toggle Net between sum and per-node with 'n' when Processes is not open.
+    assert!(stacked_str.contains("Net [sum]"));
+    state.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(state.net_mode, ct_tui::NetViewMode::PerNode);
+    let net_per_node_str = buffer_to_string(&render_to_buffer(&state, 100, 30));
+    assert!(net_per_node_str.contains("Net [per-node]"));
+    state.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert_eq!(state.net_mode, ct_tui::NetViewMode::Sum);
 
     // Toggle to NormalizedPerNode with 'c'.
     state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
@@ -456,16 +457,16 @@ fn min_one_dot_height_vs_zero_load_and_256_color_and_adversarial_samples() {
         });
     }
     let tiny_buf = render_to_buffer(&state_tiny, 80, 24);
-    let c1_256 = okabe_ito_color(1, false);
-    assert!(matches!(c1_256, Color::Indexed(_)));
+    let grad_low_256 = state_tiny.theme.gradient_color(0.0, false);
+    assert!(matches!(grad_low_256, Color::Indexed(_)));
     assert!(
         tiny_buf.content().iter().any(|cell| {
             cell.symbol()
                 .chars()
                 .any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
-                && cell.fg == c1_256
+                && cell.fg == grad_low_256
         }),
-        "expected minimum 1-dot braille cell with 256-color fallback {c1_256:?}"
+        "expected minimum 1-dot braille cell with 256-color fallback {grad_low_256:?}"
     );
 
     // Adversarial samples: NaN, INFINITY, negative %, and 0 cores must not panic.

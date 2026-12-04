@@ -113,6 +113,36 @@ impl CpuViewMode {
     }
 }
 
+/// Display mode for the multi-node Network braille chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetViewMode {
+    /// Sum TX and RX across all visible nodes into one mirrored graph.
+    #[default]
+    Sum,
+    /// Render one horizontal braille stripe per visible node.
+    PerNode,
+}
+
+impl NetViewMode {
+    /// Toggles between [`NetViewMode::Sum`] and [`NetViewMode::PerNode`].
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Sum => Self::PerNode,
+            Self::PerNode => Self::Sum,
+        }
+    }
+
+    /// Short human-readable label for the mode.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sum => "sum",
+            Self::PerNode => "per-node",
+        }
+    }
+}
+
 /// Sort column for the merged process table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProcSort {
@@ -424,6 +454,8 @@ impl NodeView {
 pub struct ViewStateSnapshot {
     /// Active CPU chart display mode (`stacked` or `normalized`).
     pub cpu_mode: CpuViewMode,
+    /// Active Network chart display mode (`sum` or `per-node`).
+    pub net_mode: NetViewMode,
     /// Optional side pane next to the CPU chart (`off`, `processes`, or `containers`).
     pub side_pane: SidePaneMode,
     /// Whether the full merged process table is shown.
@@ -454,6 +486,7 @@ impl Default for ViewStateSnapshot {
     fn default() -> Self {
         Self {
             cpu_mode: CpuViewMode::default(),
+            net_mode: NetViewMode::default(),
             side_pane: SidePaneMode::default(),
             show_processes: false,
             proc_per_node_limit: None,
@@ -484,6 +517,8 @@ pub struct TuiState {
     pub node_colors: HashMap<NodeId, ThemeColor>,
     /// Active CPU chart display mode.
     pub cpu_mode: CpuViewMode,
+    /// Active Network chart display mode.
+    pub net_mode: NetViewMode,
     /// Maximum number of samples stored in each node's ring buffer (`chart_width * 2`).
     pub history_cap: usize,
     /// Active color theme.
@@ -607,6 +642,7 @@ impl TuiState {
             node_hosts,
             node_colors: HashMap::new(),
             cpu_mode: default_view.cpu_mode,
+            net_mode: default_view.net_mode,
             history_cap: DEFAULT_HISTORY_CAP,
             theme,
             themes,
@@ -682,6 +718,7 @@ impl TuiState {
     pub fn view_snapshot(&self) -> ViewStateSnapshot {
         ViewStateSnapshot {
             cpu_mode: self.cpu_mode,
+            net_mode: self.net_mode,
             side_pane: self.side_pane,
             show_processes: self.show_processes,
             proc_per_node_limit: self.proc_per_node_limit,
@@ -707,6 +744,7 @@ impl TuiState {
     /// Applies a [`ViewStateSnapshot`] to this state and syncs scan visibility watches.
     pub fn set_view_snapshot(&mut self, view: ViewStateSnapshot) {
         self.cpu_mode = view.cpu_mode;
+        self.net_mode = view.net_mode;
         self.side_pane = view.side_pane;
         self.show_processes = view.show_processes;
         self.proc_per_node_limit = view.proc_per_node_limit;
@@ -1385,6 +1423,11 @@ impl TuiState {
         self.cpu_mode = self.cpu_mode.toggle();
     }
 
+    /// Toggles [`NetViewMode`] between summed and per-node stripes.
+    pub fn toggle_net_mode(&mut self) {
+        self.net_mode = self.net_mode.toggle();
+    }
+
     /// Handles a terminal keyboard event (`q`/`Ctrl-C` quit, `t` theme, `c` CPU mode,
     /// `p` processes, `s`/`r`/`/`/`T` process controls, `Tab`/`BackTab`/`Left`/`Right`/`1..=9` tabs,
     /// `?`/`h`/`Esc` help).
@@ -1481,6 +1524,7 @@ impl TuiState {
             KeyCode::Char('p' | 'P') => self.toggle_processes(),
             KeyCode::Char('v' | 'V') if !self.show_processes => self.cycle_side_pane(),
             KeyCode::Char('n' | 'N') if procs_vis => self.cycle_proc_per_node_limit(),
+            KeyCode::Char('n' | 'N') if !procs_vis => self.toggle_net_mode(),
             KeyCode::Char('b' | 'B') if procs_vis => self.toggle_proc_basename(),
             KeyCode::Char('f' | 'F') if side_cgroups_vis => self.cycle_cgroup_kind_filter(),
             KeyCode::Char('s' | 'S') => {
@@ -2686,6 +2730,7 @@ mod tests {
 
         let custom_view = ViewStateSnapshot {
             cpu_mode: CpuViewMode::NormalizedPerNode,
+            net_mode: NetViewMode::PerNode,
             side_pane: SidePaneMode::Containers,
             show_processes: false,
             proc_per_node_limit: Some(3),

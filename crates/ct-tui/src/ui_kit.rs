@@ -663,6 +663,7 @@ pub const HELP_ROWS: &[(&str, &str)] = &[
     ("BackTab / ←", "Previous tab"),
     ("1..9", "Jump to tab 1..9"),
     ("c", "Toggle CPU stacked / normalized"),
+    ("n", "Toggle Net sum / per-node"),
     ("v", "Cycle side pane (off/procs/containers)"),
     ("p", "Toggle merged process table"),
     ("n / b", "Processes: top-N/node / basename"),

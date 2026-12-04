@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ct_proto::NodeId;
 use ct_tui::{
-    CgroupGroup, CgroupKindFilter, CgroupSort, CpuViewMode, ProcSort, SidePaneMode, Theme,
-    ThemeColor, ViewStateSnapshot,
+    CgroupGroup, CgroupKindFilter, CgroupSort, CpuViewMode, NetViewMode, ProcSort, SidePaneMode,
+    Theme, ThemeColor, ViewStateSnapshot,
 };
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -787,6 +787,13 @@ const fn cpu_mode_str(mode: CpuViewMode) -> &'static str {
     }
 }
 
+const fn net_mode_str(mode: NetViewMode) -> &'static str {
+    match mode {
+        NetViewMode::Sum => "sum",
+        NetViewMode::PerNode => "per-node",
+    }
+}
+
 const fn side_pane_str(mode: SidePaneMode) -> &'static str {
     match mode {
         SidePaneMode::Off => "off",
@@ -797,6 +804,7 @@ const fn side_pane_str(mode: SidePaneMode) -> &'static str {
 
 fn write_view_table(tbl: &mut toml_edit::Table, view: &ViewStateSnapshot) {
     tbl["cpu_mode"] = toml_edit::value(cpu_mode_str(view.cpu_mode));
+    tbl["net_mode"] = toml_edit::value(net_mode_str(view.net_mode));
     tbl["side_pane"] = toml_edit::value(side_pane_str(view.side_pane));
     tbl["show_processes"] = toml_edit::value(view.show_processes);
     if let Some(limit) = view.proc_per_node_limit {
@@ -1015,6 +1023,8 @@ struct RawViewConfig {
     #[serde(default)]
     cpu_mode: Option<String>,
     #[serde(default)]
+    net_mode: Option<String>,
+    #[serde(default)]
     side_pane: Option<String>,
     #[serde(default)]
     show_processes: Option<bool>,
@@ -1050,6 +1060,10 @@ impl RawViewConfig {
             cpu_mode: match self.cpu_mode.as_deref() {
                 Some(raw) => parse_cpu_mode(raw)?,
                 None => defaults.cpu_mode,
+            },
+            net_mode: match self.net_mode.as_deref() {
+                Some(raw) => parse_net_mode(raw)?,
+                None => defaults.net_mode,
             },
             side_pane: match self.side_pane.as_deref() {
                 Some(raw) => parse_side_pane(raw)?,
@@ -1090,6 +1104,16 @@ fn parse_cpu_mode(raw: &str) -> Result<CpuViewMode, ConfigError> {
         "normalized" | "normalized_per_node" => Ok(CpuViewMode::NormalizedPerNode),
         other => Err(ConfigError::new(format!(
             "invalid view.cpu_mode '{other}': expected 'stacked' or 'normalized'"
+        ))),
+    }
+}
+
+fn parse_net_mode(raw: &str) -> Result<NetViewMode, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sum" | "summed" => Ok(NetViewMode::Sum),
+        "per-node" | "per_node" => Ok(NetViewMode::PerNode),
+        other => Err(ConfigError::new(format!(
+            "invalid view.net_mode '{other}': expected 'sum' or 'per-node'"
         ))),
     }
 }
@@ -1888,6 +1912,11 @@ unknown_view_opt = "keep-me"
             let cfg = Config {
                 view: ViewStateSnapshot {
                     cpu_mode: cpu_modes[i % cpu_modes.len()],
+                    net_mode: if i % 2 == 0 {
+                        NetViewMode::Sum
+                    } else {
+                        NetViewMode::PerNode
+                    },
                     side_pane: side_panes[i % side_panes.len()],
                     show_processes: i % 2 == 1,
                     proc_per_node_limit: (i % 3 != 0).then_some(i + 1),

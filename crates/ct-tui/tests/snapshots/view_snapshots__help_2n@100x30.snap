@@ -3,12 +3,12 @@ source: crates/ct-tui/tests/view_snapshots.rs
 ---
  [All] ■ node-a ■ node-b  Containers   Config  │ 2/2 up                       clustertop vX.Y.Z
 ╭─┐Nodes┌──────────────────────────────────────────────────────────────────────────────────────────╮
-│■ node-a UP (Tier0) up 3d 4h 15m   load 1.25 0.90 0.50  6.12.0-fixture                            │
-│■ node-b UP (Tier0╭─┐Help┌─────────────────────────────────────────────────────╮                  │
-╰──────────────────│Tab / →      Next tab (All / node)                          │──────────────────╯
-╭─┐CPU [stacked]┌──│BackTab / ←  Previous tab                                   │──────────────────╮
-│total 7.9/16c  ■ n│1..9         Jump to tab 1..9                               │                  │
-│100%              │c            Toggle CPU stacked / normalized                │                  │
+│■ node-a UP (Tier0╭─┐Help┌─────────────────────────────────────────────────────╮                  │
+│■ node-b UP (Tier0│Tab / →      Next tab (All / node)                          │                  │
+╰──────────────────│BackTab / ←  Previous tab                                   │──────────────────╯
+╭─┐CPU [stacked]┌──│1..9         Jump to tab 1..9                               │──────────────────╮
+│total 7.9/16c  ■ n│c            Toggle CPU stacked / normalized                │                  │
+│100%              │n            Toggle Net sum / per-node                      │                  │
 │                  │v            Cycle side pane (off/procs/containers)         │                  │
 │                  │p            Toggle merged process table                    │                  │
 │ 50% ⣿⣿⣶⣷⣿⣿⣷⣾⣾⣿⣿⣶⣷│n / b        Processes: top-N/node / basename               │⣾⣾⣿⣿⣷⣷⣾⣿⣿⣾⣶⣿⣿⣷⣷⣾⣿⣿│
@@ -22,7 +22,7 @@ source: crates/ct-tui/tests/view_snapshots.rs
 │■ node-b  0 [■■■] │Space / J/K  Config: toggle / reorder node                  │                  │
 │                  │a/e/g/d/s    Config: add/edit/global/del/save               │                  │
 ╰──────────────────│t            Cycle color theme                              │──────────────────╯
-╭─┐Net┌────────────│W            Save config and view layout                    │──────────────────╮
+╭─┐Net [sum]┌──────│W            Save config and view layout                    │──────────────────╮
 │▲ 726.6KiB/s ▼ 2.1│? / h        Toggle this help overlay                       │:3.9MiB/s 30.0%   │
 │   3.5MiB/s       │Esc          Close help overlay                             │                  │
 │                  │q / Ctrl-C   Quit clustertop                                │3.9MiB/s 13.2%    │

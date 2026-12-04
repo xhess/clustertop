@@ -449,6 +449,205 @@ impl Widget for NetChartWidget<'_> {
     }
 }
 
+/// One node's time-series input for [`PerNodeNetChartWidget`].
+#[derive(Debug, Clone)]
+pub struct NetSeries<'a> {
+    /// Node identifier (for per-node stripe labels).
+    pub id: &'a str,
+    /// Per-node foreground color.
+    pub color: Color,
+    /// Ring buffer of samples, oldest first.
+    pub history: &'a VecDeque<NodeSample>,
+}
+
+/// Per-node 2×4 braille network chart rendering one horizontal stripe per node.
+///
+/// All stripes share one [`TimeGrid`] so nodes stay aligned in time. Each stripe scales
+/// to its own visible peak total throughput (`rx + tx`) so both quiet and busy nodes remain
+/// readable.
+#[derive(Debug, Clone)]
+pub struct PerNodeNetChartWidget<'a> {
+    /// Ordered node series, rendered top-to-bottom.
+    pub series: Vec<NetSeries<'a>>,
+    /// Background style applied to empty cells.
+    pub bg_style: Style,
+    /// Optional explicit time-bucket width (ms), falling back to sample intervals when `None`.
+    pub bucket_ms: Option<u64>,
+}
+
+impl Widget for PerNodeNetChartWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let num_stripes = self.series.len().min(usize::from(area.height));
+        if area.width == 0 || area.height == 0 || num_stripes == 0 {
+            return;
+        }
+
+        let max_name_len = self.series[..num_stripes]
+            .iter()
+            .map(|s| s.id.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(1, 10);
+
+        let (plot_area, draw_labels) = if usize::from(area.width) > max_name_len + 3 {
+            let label_w = u16::try_from(max_name_len + 1).unwrap_or(area.width);
+            (
+                Rect::new(
+                    area.x + label_w,
+                    area.y,
+                    area.width.saturating_sub(label_w),
+                    area.height,
+                ),
+                true,
+            )
+        } else {
+            (area, false)
+        };
+
+        if plot_area.width == 0 {
+            return;
+        }
+
+        let time_grid = TimeGrid::new(
+            self.series[..num_stripes].iter().map(|s| s.history),
+            self.bucket_ms,
+        );
+        let total_h = usize::from(area.height);
+        let base_h = total_h / num_stripes;
+        let rem_h = total_h % num_stripes;
+        let mut y_cursor = area.y;
+        let mut col_rates: Vec<f64> = Vec::new();
+
+        for (idx, s) in self.series[..num_stripes].iter().enumerate() {
+            let stripe_h_usize = base_h + usize::from(idx < rem_h);
+            let stripe_h = u16::try_from(stripe_h_usize).unwrap_or(0);
+            if stripe_h == 0 {
+                continue;
+            }
+
+            if draw_labels {
+                for (i, ch) in s.id.chars().take(max_name_len).enumerate() {
+                    let cx = area.x.saturating_add(u16::try_from(i).unwrap_or(0));
+                    if let Some(cell) = buf.cell_mut((cx, y_cursor)) {
+                        cell.set_char(ch).set_style(Style::default().fg(s.color));
+                    }
+                }
+            }
+
+            let stripe_plot = Rect::new(plot_area.x, y_cursor, plot_area.width, stripe_h);
+            let num_cols = usize::from(stripe_plot.width) * 2;
+            let dot_height = usize::from(stripe_plot.height) * 4;
+
+            let max_rate = fill_node_net_rates(&mut col_rates, s.history, num_cols, time_grid);
+            blit_net_stripe(
+                stripe_plot,
+                buf,
+                &col_rates,
+                max_rate,
+                dot_height,
+                s.color,
+                self.bg_style,
+            );
+
+            y_cursor = y_cursor.saturating_add(stripe_h);
+        }
+    }
+}
+
+fn fill_node_net_rates(
+    col_rates: &mut Vec<f64>,
+    history: &VecDeque<NodeSample>,
+    num_cols: usize,
+    time_grid: Option<TimeGrid>,
+) -> f64 {
+    col_rates.clear();
+    col_rates.resize(num_cols, 0.0);
+    let mut max_rate = 1.0f64;
+
+    if let Some(grid) = time_grid {
+        let mut cursor = HistoryCursor::new(history);
+        let mut cached: Option<(usize, f64)> = None;
+        for col_idx in (0..num_cols).rev() {
+            let age = (num_cols - 1 - col_idx) as u64;
+            let Some(end) = grid.end_ms(age) else {
+                break;
+            };
+            if let Some((idx, sample)) = cursor.sample_at_indexed(end, grid.bucket_ms) {
+                let total = match cached {
+                    Some((cached_idx, val)) if cached_idx == idx => val,
+                    _ => {
+                        let (rx, tx) = sample_net_totals(sample);
+                        let val = rx + tx;
+                        cached = Some((idx, val));
+                        val
+                    }
+                };
+                col_rates[col_idx] = total;
+                max_rate = max_rate.max(total);
+            }
+        }
+    } else {
+        let len = history.len();
+        for (col_idx, slot) in col_rates.iter_mut().enumerate() {
+            let sample = if len >= num_cols {
+                history.get(len - num_cols + col_idx)
+            } else {
+                let offset = num_cols - len;
+                col_idx.checked_sub(offset).and_then(|i| history.get(i))
+            };
+            if let Some(s) = sample {
+                let (rx, tx) = sample_net_totals(s);
+                let total = rx + tx;
+                *slot = total;
+                max_rate = max_rate.max(total);
+            }
+        }
+    }
+
+    max_rate
+}
+
+fn blit_net_stripe(
+    stripe_plot: Rect,
+    buf: &mut Buffer,
+    col_rates: &[f64],
+    max_rate: f64,
+    dot_height: usize,
+    color: Color,
+    bg_style: Style,
+) {
+    for cell_y in 0..stripe_plot.height {
+        for cell_x in 0..stripe_plot.width {
+            let mut mask = 0u8;
+            for dx in 0..2 {
+                let rate = col_rates
+                    .get(usize::from(cell_x) * 2 + dx)
+                    .copied()
+                    .unwrap_or(0.0);
+                let dots = scaled_dots(rate, max_rate, dot_height);
+                for dy_in_cell in 0..4 {
+                    let y_from_top = usize::from(cell_y) * 4 + dy_in_cell;
+                    if let Some(y_from_bottom) = dot_height.checked_sub(1 + y_from_top) {
+                        if y_from_bottom < dots {
+                            mask |= braille_bit(dx, dy_in_cell);
+                        }
+                    }
+                }
+            }
+            let bx = stripe_plot.x + cell_x;
+            let by = stripe_plot.y + cell_y;
+            if let Some(cell) = buf.cell_mut((bx, by)) {
+                if mask == 0 {
+                    cell.set_char(' ').set_style(bg_style);
+                } else {
+                    cell.set_char(braille_char(mask))
+                        .set_style(bg_style.fg(color));
+                }
+            }
+        }
+    }
+}
+
 fn sample_net_totals(sample: &NodeSample) -> (f64, f64) {
     let mut rx = 0.0f64;
     let mut tx = 0.0f64;
@@ -590,5 +789,49 @@ mod tests {
         let (_, next_cols, _) = compute_net(&[&a, &b], false, 10, Some(2_000));
 
         assert_eq!(prev_cols[1..], next_cols[..9]);
+    }
+
+    #[test]
+    fn per_node_net_chart_renders_time_aligned_stripes_per_node() {
+        const T0: u64 = 1_700_000_000_000;
+        let a: VecDeque<NodeSample> = [
+            mk_net_sample(T0 + 2_000, 2.0, 500.0, 100.0),
+            mk_net_sample(T0 + 4_000, 2.0, 500.0, 100.0),
+            mk_net_sample(T0 + 6_000, 2.0, 500.0, 100.0),
+            mk_net_sample(T0 + 8_000, 2.0, 500.0, 100.0),
+        ]
+        .into();
+        // node-b only reported at T0+2000 (stale at T0+6000 and T0+8000).
+        let b: VecDeque<NodeSample> = [mk_net_sample(T0 + 2_000, 2.0, 400.0, 50.0)].into();
+
+        let area = Rect::new(0, 0, 16, 2);
+        let mut buf = Buffer::empty(area);
+        PerNodeNetChartWidget {
+            series: vec![
+                NetSeries {
+                    id: "node-a",
+                    color: Color::Red,
+                    history: &a,
+                },
+                NetSeries {
+                    id: "node-b",
+                    color: Color::Blue,
+                    history: &b,
+                },
+            ],
+            bg_style: Style::default(),
+            bucket_ms: Some(2_000),
+        }
+        .render(area, &mut buf);
+
+        // Labels appear on left edge in each node's color.
+        assert_eq!(buf[(0, 0)].symbol(), "n");
+        assert_eq!(buf[(0, 0)].fg, Color::Red);
+        assert_eq!(buf[(0, 1)].symbol(), "n");
+        assert_eq!(buf[(0, 1)].fg, Color::Blue);
+        // Rightmost cell: node-a is active in Red, node-b is stale/empty.
+        assert_ne!(buf[(area.width - 1, 0)].symbol(), " ");
+        assert_eq!(buf[(area.width - 1, 0)].fg, Color::Red);
+        assert_eq!(buf[(area.width - 1, 1)].symbol(), " ");
     }
 }

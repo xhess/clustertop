@@ -12,6 +12,7 @@ use crate::ui_kit as ui;
 
 use crate::app::CpuViewMode;
 use crate::net_chart::{HistoryCursor, TimeGrid};
+use crate::theme::Theme;
 
 /// One node's time-series input for [`CpuChartWidget`].
 #[derive(Debug, Clone)]
@@ -29,14 +30,14 @@ pub struct CpuSeries<'a> {
 /// Custom ratatui [`Widget`] rendering a 2×4 braille CPU chart.
 ///
 /// Supports two modes:
-/// - [`CpuViewMode::StackedCores`]: stacks nodes in config order up to `Σ cores` using
-///   cumulative boundary rounding (with a stack-level 1-dot floor for any non-zero load,
-///   colored by the busiest node in the column), coloring each 2×4 braille cell by the
-///   node covering the most dots in that cell.
-/// - [`CpuViewMode::NormalizedPerNode`]: renders one `0..=100%` horizontal stripe per node.
+/// - [`CpuViewMode::StackedCores`]: sums node utilisation onto a fixed `0..=100%` (`Σ cores`)
+///   2×4 braille area colored by vertical height using the theme's 3-stop load gradient
+///   (`grad_low` → `grad_mid` → `grad_high`), with a 1-dot visibility floor for non-zero load.
+/// - [`CpuViewMode::NormalizedPerNode`]: renders one `0..=100%` horizontal stripe per node in
+///   each node's Okabe-Ito color.
 #[derive(Debug, Clone)]
 pub struct CpuChartWidget<'a> {
-    /// Ordered node series (stacking bottom-to-top in `StackedCores` mode).
+    /// Ordered node series.
     pub series: Vec<CpuSeries<'a>>,
     /// Active chart mode.
     pub mode: CpuViewMode,
@@ -48,6 +49,9 @@ pub struct CpuChartWidget<'a> {
     pub bg_style: Style,
     /// Optional explicit time-bucket width (ms), falling back to sample intervals when `None`.
     pub bucket_ms: Option<u64>,
+    /// Optional `(theme, truecolor)` for height-gradient coloring in `StackedCores` mode.
+    /// Defaults to [`Theme::btop_default`] with `truecolor = true` when `None`.
+    pub gradient: Option<(&'a Theme, bool)>,
 }
 
 impl Widget for CpuChartWidget<'_> {
@@ -86,9 +90,7 @@ impl CpuChartWidget<'_> {
         #[allow(clippy::cast_precision_loss)]
         let total_cores_f = total_cores as f64;
 
-        // Flat column-major grid: `col_idx * dot_height + y_from_bottom`.
-        // `None` = empty dot, `Some(series_idx)` = owned by that node.
-        let mut grid: Vec<Option<u16>> = vec![None; num_cols * dot_height];
+        let mut col_dots = vec![0usize; num_cols];
 
         if let Some(time_grid) =
             TimeGrid::new(self.series.iter().map(|s| s.history), self.bucket_ms)
@@ -103,37 +105,39 @@ impl CpuChartWidget<'_> {
                 let Some(end) = time_grid.end_ms(age) else {
                     break;
                 };
-                let col_dots = &mut grid[col_idx * dot_height..(col_idx + 1) * dot_height];
-                let samples = self
-                    .series
-                    .iter()
-                    .zip(cursors.iter_mut())
-                    .enumerate()
-                    .filter_map(|(series_idx, (s, h_cursor))| {
-                        let pct = h_cursor
-                            .sample_at(end, time_grid.bucket_ms)
-                            .and_then(cpu_pct)?;
-                        Some((series_idx, s.cores, pct))
-                    });
-                stack_column_cores(col_dots, samples, total_cores_f);
+                let samples =
+                    self.series
+                        .iter()
+                        .zip(cursors.iter_mut())
+                        .filter_map(|(s, h_cursor)| {
+                            let pct = h_cursor
+                                .sample_at(end, time_grid.bucket_ms)
+                                .and_then(cpu_pct)?;
+                            Some((s.cores, pct))
+                        });
+                col_dots[col_idx] = sum_column_dots(samples, total_cores_f, dot_height);
             }
         } else {
-            for col_idx in 0..num_cols {
-                let col_dots = &mut grid[col_idx * dot_height..(col_idx + 1) * dot_height];
-                let samples = self
-                    .series
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(series_idx, s)| {
-                        let pct = sample_pct_at_col(s.history, num_cols, col_idx)?;
-                        Some((series_idx, s.cores, pct))
-                    });
-                stack_column_cores(col_dots, samples, total_cores_f);
+            for (col_idx, slot) in col_dots.iter_mut().enumerate() {
+                let samples = self.series.iter().filter_map(|s| {
+                    let pct = sample_pct_at_col(s.history, num_cols, col_idx)?;
+                    Some((s.cores, pct))
+                });
+                *slot = sum_column_dots(samples, total_cores_f, dot_height);
             }
         }
 
-        let colors: Vec<Color> = self.series.iter().map(|s| s.color).collect();
-        blit_braille_cells(plot_area, buf, &grid, dot_height, &colors, self.bg_style);
+        let default_theme = Theme::btop_default();
+        let (theme, truecolor) = self.gradient.unwrap_or((&default_theme, true));
+        blit_gradient_braille_cells(
+            plot_area,
+            buf,
+            &col_dots,
+            dot_height,
+            theme,
+            truecolor,
+            self.bg_style,
+        );
     }
 
     fn render_normalized(&self, area: Rect, buf: &mut Buffer) {
@@ -261,48 +265,84 @@ fn fill_normalized_col_dots(
     }
 }
 
-/// Stacks one column's node CPU percentages into `col_dots` (bottom-up) using cumulative
-/// boundary rounding, with a stack-level 1-dot visibility floor colored by the busiest node.
-fn stack_column_cores(
-    col_dots: &mut [Option<u16>],
-    samples: impl IntoIterator<Item = (usize, usize, f64)>,
+/// Sums node CPU utilisation in one column into a dot height in `0..=dot_height`, with a
+/// 1-dot visibility floor for any non-zero load.
+fn sum_column_dots(
+    samples: impl IntoIterator<Item = (usize, f64)>,
     total_cores_f: f64,
-) {
-    let dot_height = col_dots.len();
-    #[allow(clippy::cast_precision_loss)]
-    let dot_height_f = dot_height as f64;
-    let mut cum_cores = 0.0f64;
-    let mut cursor = 0usize;
-    let mut max_used = 0.0f64;
-    let mut max_owner: Option<u16> = None;
-
-    for (series_idx, cores, pct) in samples {
-        if pct <= 0.0 || cores == 0 {
-            continue;
-        }
-        let Ok(owner) = u16::try_from(series_idx) else {
-            continue;
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let used_cores = (pct / 100.0) * (cores as f64);
-        if used_cores > max_used {
-            max_used = used_cores;
-            max_owner = Some(owner);
-        }
-        cum_cores += used_cores;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let edge = ((cum_cores / total_cores_f) * dot_height_f).round() as usize;
-        let end_y = edge.min(dot_height);
-        if end_y > cursor {
-            col_dots[cursor..end_y].fill(Some(owner));
-            cursor = end_y;
+    dot_height: usize,
+) -> usize {
+    if dot_height == 0 || total_cores_f <= 0.0 {
+        return 0;
+    }
+    let mut used_cores = 0.0f64;
+    for (cores, pct) in samples {
+        if pct > 0.0 && cores > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let c = cores as f64;
+            used_cores += (pct / 100.0) * c;
         }
     }
+    if used_cores <= 0.0 {
+        return 0;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let dots = ((used_cores / total_cores_f) * (dot_height as f64))
+        .round()
+        .max(1.0) as usize;
+    dots.min(dot_height)
+}
 
-    if cursor == 0 && cum_cores > 0.0 {
-        if let Some(owner) = max_owner {
-            if let Some(slot) = col_dots.first_mut() {
-                *slot = Some(owner);
+/// Blits a single-series column dot-height vector as 2×4 braille cells colored by row height
+/// using the theme's 3-stop load gradient (`0%` at bottom row → `100%` at top row).
+fn blit_gradient_braille_cells(
+    plot_area: Rect,
+    buf: &mut Buffer,
+    col_dots: &[usize],
+    dot_height: usize,
+    theme: &Theme,
+    truecolor: bool,
+    bg_style: Style,
+) {
+    for cell_y in 0..plot_area.height {
+        let row_pct = if plot_area.height <= 1 {
+            0.0
+        } else {
+            let from_bottom = f64::from(plot_area.height - 1 - cell_y);
+            let denom = f64::from(plot_area.height - 1);
+            (from_bottom / denom) * 100.0
+        };
+        let row_fg = theme.gradient_color(row_pct, truecolor);
+
+        for cell_x in 0..plot_area.width {
+            let mut mask = 0u8;
+            for dx in 0..2 {
+                let dots = col_dots
+                    .get(usize::from(cell_x) * 2 + dx)
+                    .copied()
+                    .unwrap_or(0);
+                for dy_in_cell in 0..4 {
+                    let y_from_top = usize::from(cell_y) * 4 + dy_in_cell;
+                    if let Some(y_from_bottom) = dot_height.checked_sub(1 + y_from_top) {
+                        if y_from_bottom < dots {
+                            mask |= braille_bit(dx, dy_in_cell);
+                        }
+                    }
+                }
+            }
+            let bx = plot_area.x + cell_x;
+            let by = plot_area.y + cell_y;
+            if let Some(cell) = buf.cell_mut((bx, by)) {
+                if mask == 0 {
+                    cell.set_char(' ').set_style(bg_style);
+                } else {
+                    cell.set_char(braille_char(mask))
+                        .set_style(bg_style.fg(row_fg));
+                }
             }
         }
     }
@@ -940,6 +980,7 @@ mod tests {
             axis_style: Style::default(),
             bg_style: Style::default(),
             bucket_ms: None,
+            gradient: None,
         };
         let area = Rect::new(0, 0, 60, 6);
         let mut buf = Buffer::empty(area);
@@ -958,85 +999,53 @@ mod tests {
     }
 
     #[test]
-    fn stacked_cores_uses_cumulative_rounding_and_stack_floor() {
-        use super::{stack_column_cores, CpuChartWidget};
+    fn stacked_cores_uses_height_gradient_and_stack_floor() {
+        use super::{sum_column_dots, CpuChartWidget};
         use crate::app::CpuViewMode;
+        use crate::theme::Theme;
 
-        // 7 idle nodes at 1% CPU on a 10-row (40-dot) chart must not inflate to 7 dots.
-        // Node 2 has 8 cores (used_cores = 0.08) vs 4 cores (0.04) on the others:
-        // sum = 0.32 / 32 * 40 = 0.4 -> rounds to 0, stack floor gives 1 dot owned by node 2.
-        let mut col = vec![None; 40];
+        // 7 idle nodes at 1% CPU on a 10-row (40-dot) chart must not inflate to 7 dots:
+        // sum = 0.32 / 32 * 40 = 0.4 -> rounds to 0, visibility floor gives 1 dot.
         let idle_samples = [
-            (0, 4, 1.0),
-            (1, 4, 1.0),
-            (2, 8, 1.0),
-            (3, 4, 1.0),
-            (4, 4, 1.0),
-            (5, 4, 1.0),
-            (6, 4, 1.0),
+            (4, 1.0),
+            (4, 1.0),
+            (8, 1.0),
+            (4, 1.0),
+            (4, 1.0),
+            (4, 1.0),
+            (4, 1.0),
         ];
-        stack_column_cores(&mut col, idle_samples, 32.0);
-        let filled: Vec<(usize, u16)> = col
-            .iter()
-            .enumerate()
-            .filter_map(|(y, owner)| owner.map(|o| (y, o)))
-            .collect();
-        assert_eq!(filled, vec![(0, 2)]);
+        assert_eq!(sum_column_dots(idle_samples, 32.0, 40), 1);
 
-        // Also verify end-to-end widget rendering for 7 idle nodes on a 10-row area.
-        let colors = [
-            Color::Red,
-            Color::Green,
-            Color::Blue,
-            Color::Yellow,
-            Color::Magenta,
-            Color::Cyan,
-            Color::White,
-        ];
-        let histories: Vec<VecDeque<NodeSample>> = (0..7)
-            .map(|_| VecDeque::from([sample(2_000, 1.0), sample(4_000, 1.0)]))
-            .collect();
-        let cores_list = [4usize, 4, 8, 4, 4, 4, 4];
-        let series: Vec<CpuSeries<'_>> = histories
-            .iter()
-            .enumerate()
-            .map(|(i, h)| CpuSeries {
-                id: "node",
-                color: colors[i],
-                cores: cores_list[i],
-                history: h,
-            })
-            .collect();
-        let area = Rect::new(0, 0, 12, 10);
+        // Multiple nodes summing to 50% of total cores fill exactly round(0.5 * 40) = 20 dots.
+        let half_samples = [(4, 50.0), (4, 50.0), (4, 50.0), (4, 50.0)];
+        assert_eq!(sum_column_dots(half_samples, 16.0, 40), 20);
+
+        // End-to-end widget rendering: bottom row uses theme's low gradient stop (0%)
+        // and top row uses theme's high gradient stop (100%) when at 100% load.
+        let theme = Theme::btop_default();
+        let h_full: VecDeque<NodeSample> = [sample(2_000, 100.0), sample(4_000, 100.0)].into();
+        let series = vec![CpuSeries {
+            id: "node-a",
+            color: Color::Red,
+            cores: 4,
+            history: &h_full,
+        }];
+        let area = Rect::new(0, 0, 12, 6);
         let mut buf = Buffer::empty(area);
         CpuChartWidget {
             series,
             mode: CpuViewMode::StackedCores,
-            total_cores: 32,
+            total_cores: 4,
             axis_style: Style::default(),
             bg_style: Style::default(),
-            bucket_ms: None,
+            bucket_ms: Some(2_000),
+            gradient: Some((&theme, true)),
         }
         .render(area, &mut buf);
-        // Rightmost cell (x = 11): rows 0..9 must be empty, bottom row (y = 9) has only
-        // bottom-row braille dots (`⣀`, both sub-columns have 1 dot) in node 2's color.
-        for y in 0..9 {
-            assert_eq!(buf[(11, y)].symbol(), " ", "row {y} should be empty");
-        }
-        assert_eq!(buf[(11, 9)].symbol(), "⣀");
-        assert_eq!(buf[(11, 9)].fg, Color::Blue);
-
-        // Multiple nodes summing to 50% of total cores stack to exactly round(0.5 * 40) = 20 dots.
-        let mut col50 = vec![None; 40];
-        let half_samples = [(0, 4, 50.0), (1, 4, 50.0), (2, 4, 50.0), (3, 4, 50.0)];
-        stack_column_cores(&mut col50, half_samples, 16.0);
-        let total_dots = col50.iter().filter(|d| d.is_some()).count();
-        assert_eq!(total_dots, 20);
-        assert_eq!(col50[0..5], [Some(0); 5]);
-        assert_eq!(col50[5..10], [Some(1); 5]);
-        assert_eq!(col50[10..15], [Some(2); 5]);
-        assert_eq!(col50[15..20], [Some(3); 5]);
-        assert!(col50[20..].iter().all(Option::is_none));
+        assert_eq!(buf[(11, 5)].fg, theme.gradient_color(0.0, true));
+        assert_eq!(buf[(11, 0)].fg, theme.gradient_color(100.0, true));
+        assert_ne!(buf[(11, 5)].fg, buf[(11, 0)].fg);
     }
 
     #[test]
@@ -1095,6 +1104,7 @@ mod tests {
             axis_style: Style::default(),
             bg_style: Style::default(),
             bucket_ms: Some(2_000),
+            gradient: None,
         }
         .render(area, &mut buf);
 

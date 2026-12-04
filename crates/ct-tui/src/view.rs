@@ -17,12 +17,14 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{
-    CgroupGroup, CgroupKey, CgroupKindFilter, CgroupSort, CpuViewMode, NodeView, ProcSort,
-    SidePaneMode, TuiState,
+    CgroupGroup, CgroupKey, CgroupKindFilter, CgroupSort, CpuViewMode, NetViewMode, NodeView,
+    ProcSort, SidePaneMode, TuiState,
 };
 use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditNodeField};
 use crate::cpu_chart::{CpuChartWidget, CpuModeChartWidget, CpuSeries};
-use crate::net_chart::{compute_net, split_net_plot_area, PreparedNetChart};
+use crate::net_chart::{
+    compute_net, split_net_plot_area, NetSeries, PerNodeNetChartWidget, PreparedNetChart,
+};
 use crate::theme::{Theme, ThemeColor};
 use crate::ui_kit::{self as ui, Skin};
 
@@ -881,6 +883,7 @@ fn render_cpu_chart(
         axis_style: skin.muted(),
         bg_style: Style::default().bg(tc(theme.bg, truecolor)),
         bucket_ms,
+        gradient: Some((theme, truecolor)),
     };
     frame.render_widget(widget, area);
 }
@@ -1298,11 +1301,37 @@ fn render_multi_node_memory(
     ui::render_lines(frame, inner, lines);
 }
 
+fn net_summary_line(
+    agg: crate::net_chart::NetAggregate,
+    tx_color: Color,
+    rx_color: Color,
+    skin: &Skin<'_>,
+    width: u16,
+) -> Line<'static> {
+    let summary = Line::from(vec![
+        Span::styled("▲", Style::default().fg(tx_color)),
+        Span::styled(format!(" {} ", ui::rate(agg.cur_tx)), skin.fg()),
+        Span::styled("▼", Style::default().fg(rx_color)),
+        Span::styled(format!(" {}", ui::rate(agg.cur_rx)), skin.fg()),
+        Span::styled(
+            format!("  pk ▲{} ▼{}", ui::rate(agg.peak_tx), ui::rate(agg.peak_rx)),
+            skin.muted(),
+        ),
+    ]);
+    ui::clip_line(summary, usize::from(width))
+}
+
 fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
     let skin = Skin::new(theme, truecolor);
-    let block = ui::panel(&skin, "Net");
+    let visible = visible_nodes(state);
+    let title = if visible.len() > 1 {
+        format!("Net [{}]", state.net_mode.label())
+    } else {
+        "Net".to_owned()
+    };
+    let block = ui::panel(&skin, &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1310,7 +1339,6 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let visible = visible_nodes(state);
     let visible_ids: Vec<&NodeId> = visible.iter().map(|(_, id, _)| *id).collect();
     let bucket_ms = Some(state.chart_bucket_ms(&visible_ids));
     let histories: Vec<&VecDeque<NodeSample>> =
@@ -1323,21 +1351,13 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
+    let tx_color = tc(theme.title_accent, truecolor);
+    let rx_color = tc(theme.mem_bar, truecolor);
+    let bg_style = Style::default().bg(tc(theme.bg, truecolor));
+
     if inner.height == 1 {
         let (agg, _, _) = compute_net(&histories, true, 0, bucket_ms);
-        let tx_color = tc(theme.title_accent, truecolor);
-        let rx_color = tc(theme.mem_bar, truecolor);
-        let summary = Line::from(vec![
-            Span::styled("▲", Style::default().fg(tx_color)),
-            Span::styled(format!(" {} ", ui::rate(agg.cur_tx)), skin.fg()),
-            Span::styled("▼", Style::default().fg(rx_color)),
-            Span::styled(format!(" {}", ui::rate(agg.cur_rx)), skin.fg()),
-            Span::styled(
-                format!("  pk ▲{} ▼{}", ui::rate(agg.peak_tx), ui::rate(agg.peak_rx)),
-                skin.muted(),
-            ),
-        ]);
-        let summary = ui::clip_line(summary, usize::from(inner.width));
+        let summary = net_summary_line(agg, tx_color, rx_color, &skin, inner.width);
         frame.render_widget(Paragraph::new(summary), inner);
         return;
     }
@@ -1347,23 +1367,34 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
+    if visible.len() > 1 && state.net_mode == NetViewMode::PerNode {
+        let (agg, _, _) = compute_net(&histories, true, 0, bucket_ms);
+        let summary = net_summary_line(agg, tx_color, rx_color, &skin, inner.width);
+        frame.render_widget(Paragraph::new(summary), chunks[0]);
+
+        let series: Vec<NetSeries<'_>> = visible
+            .iter()
+            .map(|&(idx, node_id, view)| NetSeries {
+                id: node_id.as_str(),
+                color: state.node_color(node_id, idx),
+                history: &view.history,
+            })
+            .collect();
+        frame.render_widget(
+            PerNodeNetChartWidget {
+                series,
+                bg_style,
+                bucket_ms,
+            },
+            chunks[1],
+        );
+        return;
+    }
+
     let (plot_area, draw_axis, axis_w) = split_net_plot_area(chunks[1]);
     let num_cols = usize::from(plot_area.width) * 2;
     let (agg, col_rates, max_rate) = compute_net(&histories, true, num_cols, bucket_ms);
-    let tx_color = tc(theme.title_accent, truecolor);
-    let rx_color = tc(theme.mem_bar, truecolor);
-
-    let summary = Line::from(vec![
-        Span::styled("▲", Style::default().fg(tx_color)),
-        Span::styled(format!(" {} ", ui::rate(agg.cur_tx)), skin.fg()),
-        Span::styled("▼", Style::default().fg(rx_color)),
-        Span::styled(format!(" {}", ui::rate(agg.cur_rx)), skin.fg()),
-        Span::styled(
-            format!("  pk ▲{} ▼{}", ui::rate(agg.peak_tx), ui::rate(agg.peak_rx)),
-            skin.muted(),
-        ),
-    ]);
-    let summary = ui::clip_line(summary, usize::from(inner.width));
+    let summary = net_summary_line(agg, tx_color, rx_color, &skin, inner.width);
 
     frame.render_widget(Paragraph::new(summary), chunks[0]);
     frame.render_widget(
@@ -1376,7 +1407,7 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             tx_color,
             rx_color,
             axis_style: skin.muted(),
-            bg_style: Style::default().bg(tc(theme.bg, truecolor)),
+            bg_style,
         },
         chunks[1],
     );
