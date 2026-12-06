@@ -8,6 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
+use crate::cgroup_classify::{normalize_segments, outermost_container};
 use crate::cgroup_parser::unquote_header_path;
 use crate::parser::parse_net_dev;
 
@@ -24,11 +25,71 @@ const MAX_NETNS_BYTES: usize = 256 * 1024;
 /// Charged per stored line on top of its length, for the bookkeeping around it.
 const LINE_COST: usize = 64;
 
-/// The bytes one class of lines holds, shared max-min fairly between owners (users, or
-/// cgroup subtrees): while over the limit, the owner holding the most loses its latest
-/// entry (a process, or a cgroup).
+/// Who a scan budget share belongs to.
+///
+/// Entries under `user.slice/user-<uid>.slice` share the [`Uid`](Self::Uid) bucket with
+/// plain processes of that UID. Everything else below a container cgroup shares the
+/// [`Cgroup`](Self::Cgroup) bucket of its outermost container. Remaining processes fall
+/// back to their own UID, and remaining cgroups to their path up to the first non-slice.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ScanOwner {
+    /// A Linux UID, either directly or via `user.slice/user-<uid>.slice`.
+    Uid(u32),
+    /// A canonical cgroup path (`"/..."`), either the outermost container or the first
+    /// non-slice segment.
+    Cgroup(String),
+}
+
+fn user_slice_uid(segs: &[&str]) -> Option<u32> {
+    if segs.len() < 2 || segs[0] != "user.slice" {
+        return None;
+    }
+    let digits = segs[1].strip_prefix("user-")?.strip_suffix(".slice")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn shared_owner(segs: &[&str]) -> Option<ScanOwner> {
+    if let Some(uid) = user_slice_uid(segs) {
+        return Some(ScanOwner::Uid(uid));
+    }
+    outermost_container(segs).map(|end| ScanOwner::Cgroup(format!("/{}", segs[..end].join("/"))))
+}
+
+/// Who a process's budget share belongs to: its user slice UID, else its outermost
+/// container cgroup, else its own UID.
+#[must_use]
+pub fn process_owner(uid: u32, cgroup: Option<&str>) -> ScanOwner {
+    if let Some(path) = cgroup {
+        let segs = normalize_segments(path);
+        if let Some(owner) = shared_owner(&segs) {
+            return owner;
+        }
+    }
+    ScanOwner::Uid(uid)
+}
+
+/// Who a cgroup's budget share belongs to: its user slice UID, else its outermost
+/// container cgroup, else its path up to the first segment that is not a `.slice`.
+#[must_use]
+pub fn cgroup_owner(path: &str) -> ScanOwner {
+    let segs = normalize_segments(path);
+    if let Some(owner) = shared_owner(&segs) {
+        return owner;
+    }
+    let end = segs
+        .iter()
+        .position(|s| s.strip_suffix(".slice").is_none())
+        .map_or(segs.len(), |idx| idx + 1);
+    ScanOwner::Cgroup(format!("/{}", segs[..end].join("/")))
+}
+
+/// A byte budget shared max-min fairly between owners: while over the limit, the owner
+/// holding the most loses its latest entry.
 #[derive(Debug)]
-pub(crate) struct Pool<K> {
+pub struct Pool<K> {
     limit: usize,
     total: usize,
     owners: HashMap<K, (usize, Vec<(u32, usize)>)>,
@@ -36,7 +97,9 @@ pub(crate) struct Pool<K> {
 }
 
 impl<K: Clone + Ord + Hash> Pool<K> {
-    pub(crate) fn new(limit: usize) -> Self {
+    /// Creates an empty pool bounded to `limit` bytes.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
         Self {
             limit,
             total: 0,
@@ -46,7 +109,7 @@ impl<K: Clone + Ord + Hash> Pool<K> {
     }
 
     /// Charges `cost` for entry `id` of `owner`; returns the entries to drop from this pool.
-    pub(crate) fn add(&mut self, owner: K, id: u32, cost: usize) -> Vec<u32> {
+    pub fn add(&mut self, owner: K, id: u32, cost: usize) -> Vec<u32> {
         let (bytes, ids) = self.owners.entry(owner.clone()).or_default();
         let mut key = (*bytes, owner);
         self.by_size.remove(&key);
@@ -85,7 +148,7 @@ impl<K: Clone + Ord + Hash> Pool<K> {
 
 #[derive(Debug)]
 struct ProcLines {
-    uid: u32,
+    owner: ScanOwner,
     /// Arrival order of the `P` line.
     seq: usize,
     stat: String,
@@ -93,18 +156,27 @@ struct ProcLines {
     cmdline: Option<String>,
 }
 
+#[derive(Debug)]
+struct PendingProc {
+    pid: u32,
+    uid: u32,
+    stat: String,
+    cost: usize,
+}
+
 /// One `CTPROCPROBE` tick with bounded size.
 ///
 /// Command lines have their own budget, so long ones cost command text (the process shows
-/// as `[comm]`) before they cost processes. Within each budget no user can displace the
-/// processes of a user who holds less of it.
+/// as `[comm]`) before they cost processes. Within each budget no owner (see
+/// [`process_owner`]) can displace the entries of an owner who holds less of it.
 #[derive(Debug)]
 pub struct ProcTickBuffer {
     start: String,
     users: String,
+    pending: Option<PendingProc>,
     entries: HashMap<u32, ProcLines>,
-    procs: Pool<u32>,
-    cmds: Pool<u32>,
+    procs: Pool<ScanOwner>,
+    cmds: Pool<ScanOwner>,
     seq: usize,
     omitted: usize,
 }
@@ -120,6 +192,7 @@ impl ProcTickBuffer {
         Self {
             start: String::new(),
             users: String::new(),
+            pending: None,
             entries: HashMap::new(),
             procs: Pool::new(proc_bytes),
             cmds: Pool::new(cmd_bytes),
@@ -142,26 +215,44 @@ impl ProcTickBuffer {
                 push_line(&mut self.users, line);
             }
         } else if let Some((uid, stat)) = line.strip_prefix("P ").and_then(|r| r.split_once('\t')) {
+            self.flush_pending();
             let pid = stat.split(' ').next().and_then(|s| s.parse().ok());
             if let (Ok(uid), Some(pid)) = (uid.parse(), pid) {
-                self.process(uid, pid, line, cost);
+                if !self.entries.contains_key(&pid) {
+                    self.pending = Some(PendingProc {
+                        pid,
+                        uid,
+                        stat: line.to_owned(),
+                        cost,
+                    });
+                }
             }
-        } else if let Some(pid) = line_pid(line, "G ") {
+        } else if let Some((pid, cg_path)) = line_pid_rest(line, "G ") {
+            if self.pending.as_ref().is_some_and(|p| p.pid == pid) {
+                if let Some(pending) = self.pending.take() {
+                    self.commit_proc(pending, Some((line, cg_path, cost)));
+                }
+                return;
+            }
+            self.flush_pending();
             let Some(entry) = self.entries.get_mut(&pid) else {
                 return;
             };
             if entry.cgroup.is_none() {
                 entry.cgroup = Some(line.to_owned());
-                let dropped = self.procs.add(entry.uid, pid, cost);
+                let owner = entry.owner.clone();
+                let dropped = self.procs.add(owner, pid, cost);
                 self.drop_processes(&dropped);
             }
-        } else if let Some(pid) = line_pid(line, "C ") {
+        } else if let Some((pid, _)) = line_pid_rest(line, "C ") {
+            self.flush_pending();
             let Some(entry) = self.entries.get_mut(&pid) else {
                 return;
             };
             if entry.cmdline.is_none() {
                 entry.cmdline = Some(line.to_owned());
-                for pid in self.cmds.add(entry.uid, pid, cost) {
+                let owner = entry.owner.clone();
+                for pid in self.cmds.add(owner, pid, cost) {
                     if let Some(entry) = self.entries.get_mut(&pid) {
                         entry.cmdline = None;
                     }
@@ -170,20 +261,30 @@ impl ProcTickBuffer {
         }
     }
 
-    fn process(&mut self, uid: u32, pid: u32, line: &str, cost: usize) {
-        if self.entries.contains_key(&pid) {
-            return;
+    fn flush_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.commit_proc(pending, None);
         }
+    }
+
+    fn commit_proc(&mut self, pending: PendingProc, cgroup: Option<(&str, &str, usize)>) {
+        let (cgroup_line, cg_path, cg_cost) = match cgroup {
+            Some((line, path, cost)) => (Some(line.to_owned()), Some(path), cost),
+            None => (None, None, 0),
+        };
+        let owner = process_owner(pending.uid, cg_path);
         let entry = ProcLines {
-            uid,
+            owner: owner.clone(),
             seq: self.seq,
-            stat: line.to_owned(),
-            cgroup: None,
+            stat: pending.stat,
+            cgroup: cgroup_line,
             cmdline: None,
         };
         self.seq += 1;
-        self.entries.insert(pid, entry);
-        let dropped = self.procs.add(uid, pid, cost);
+        self.entries.insert(pending.pid, entry);
+        let dropped = self
+            .procs
+            .add(owner, pending.pid, pending.cost.saturating_add(cg_cost));
         self.drop_processes(&dropped);
     }
 
@@ -197,6 +298,7 @@ impl ProcTickBuffer {
 
     /// The tick text, ending in `@E`, and the number of processes left out of it.
     pub fn finish(&mut self) -> (String, usize) {
+        self.flush_pending();
         let mut entries: Vec<_> = self.entries.values().collect();
         entries.sort_unstable_by_key(|e| e.seq);
         let mut text = String::new();
@@ -218,8 +320,9 @@ impl ProcTickBuffer {
     }
 }
 
-fn line_pid(line: &str, prefix: &str) -> Option<u32> {
-    line.strip_prefix(prefix)?.split_once('\t')?.0.parse().ok()
+fn line_pid_rest<'a>(line: &'a str, prefix: &str) -> Option<(u32, &'a str)> {
+    let (pid, rest) = line.strip_prefix(prefix)?.split_once('\t')?;
+    Some((pid.parse().ok()?, rest))
 }
 
 fn push_line(text: &mut String, line: &str) {
@@ -241,20 +344,6 @@ enum Content {
     First,
     /// Lines starting with one of these keys.
     Keys(&'static [&'static str]),
-}
-
-/// Who a cgroup's budget share belongs to: its path up to the first cgroup that is not a
-/// slice, so a container or unit counts together with everything below it.
-pub(crate) fn cgroup_owner(rel: &str) -> &str {
-    let mut end = 0;
-    for segment in rel.split('/') {
-        end += segment.len();
-        if segment.strip_suffix(".slice").is_none() {
-            break;
-        }
-        end += 1;
-    }
-    rel.get(..end).unwrap_or(rel)
 }
 
 /// The lines of one cgroup, preceded by the `net/dev` of its first process if present.
@@ -285,7 +374,7 @@ pub struct CgroupTickBuffer {
     block: Block,
     /// The kept cgroups, by arrival order.
     blocks: HashMap<u32, String>,
-    pool: Pool<String>,
+    pool: Pool<ScanOwner>,
     seq: u32,
     content: Content,
     in_files: bool,
@@ -448,7 +537,7 @@ impl CgroupTickBuffer {
             self.omitted += 1;
             return;
         }
-        let owner = cgroup_owner(rel).to_owned();
+        let owner = cgroup_owner(rel);
         let cost = block.text.len().saturating_add(LINE_COST);
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
@@ -694,17 +783,338 @@ mod tests {
     }
 
     #[test]
-    fn owners_are_the_first_cgroup_below_the_slices() {
-        for (rel, owner) in [
-            ("system.slice", "system.slice"),
-            ("system.slice/a.service/x", "system.slice/a.service"),
-            ("lxc.payload.app/system.slice/a.service", "lxc.payload.app"),
+    fn owner_rule_user_slice_container_and_fallbacks() {
+        let cg = |s: &str| ScanOwner::Cgroup(s.to_owned());
+
+        // User slice takes precedence over process UID and nested containers (rootless Podman).
+        for path in [
+            "user.slice/user-1000.slice",
+            "/user.slice/user-1000.slice/session-42.scope/",
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/a.scope",
+            "/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abcdef0123456789.scope/container",
+        ] {
+            assert_eq!(process_owner(100_005, Some(path)), ScanOwner::Uid(1000), "{path}");
+            assert_eq!(cgroup_owner(path), ScanOwner::Uid(1000), "{path}");
+        }
+
+        // Invalid user slice names fall back instead of matching Rule 1.
+        for path in [
+            "user.slice/user-+1000.slice/a.scope",
+            "user.slice/user-abc.slice/a.scope",
+            "user.slice/user-.slice/a.scope",
+        ] {
+            assert_eq!(
+                process_owner(500, Some(path)),
+                ScanOwner::Uid(500),
+                "{path}"
+            );
+            assert_eq!(cgroup_owner(path), cg(&format!("/{path}")), "{path}");
+        }
+
+        // Containers: outermost container wins, including nested containers and inner user slices.
+        for (path, expected) in [
+            ("lxc.payload.app/system.slice/a.service", "/lxc.payload.app"),
             (
-                "user.slice/user-1.slice/user@1.service/app.slice/a.scope",
-                "user.slice/user-1.slice/user@1.service",
+                "/lxc.payload.app/system.slice/docker-0123456789abcdef.scope/sub",
+                "/lxc.payload.app",
+            ),
+            (
+                "/lxc.payload.app/user.slice/user-1000.slice/session-1.scope",
+                "/lxc.payload.app",
+            ),
+            (
+                "/system.slice/docker-0123456789abcdef.scope/sub",
+                "/system.slice/docker-0123456789abcdef.scope",
+            ),
+            ("/docker/fedcba9876543210/nested", "/docker/fedcba9876543210"),
+            (
+                "/system.slice/libpod-abcdef0123456789.scope/container",
+                "/system.slice/libpod-abcdef0123456789.scope",
+            ),
+            (
+                "/machine.slice/machine-debian\\x2d01.scope/payload/system.slice/nginx.service",
+                "/machine.slice/machine-debian\\x2d01.scope",
+            ),
+            (
+                "/kubepods/burstable/pod1234/aabbcc/sub",
+                "/kubepods/burstable/pod1234/aabbcc",
+            ),
+            (
+                "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod9988.slice/crio-1122.scope/sub",
+                "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod9988.slice/crio-1122.scope",
+            ),
+            (
+                "/system.slice/containerd.service/docker/abc123/sub",
+                "/system.slice/containerd.service/docker/abc123",
             ),
         ] {
-            assert_eq!(cgroup_owner(rel), owner);
+            assert_eq!(process_owner(100_005, Some(path)), cg(expected), "{path}");
+            assert_eq!(cgroup_owner(path), cg(expected), "{path}");
+        }
+
+        // Ignored prefixes are not containers; they fall back to UID / first non-slice.
+        assert_eq!(
+            process_owner(0, Some("/lxc.monitor.web-01")),
+            ScanOwner::Uid(0)
+        );
+        assert_eq!(
+            cgroup_owner("/lxc.monitor.web-01"),
+            cg("/lxc.monitor.web-01")
+        );
+        assert_eq!(
+            process_owner(0, Some("/system.slice/libpod-conmon-1234.scope")),
+            ScanOwner::Uid(0)
+        );
+        assert_eq!(
+            cgroup_owner("/system.slice/libpod-conmon-1234.scope"),
+            cg("/system.slice/libpod-conmon-1234.scope")
+        );
+
+        // Fallbacks: process -> UID; cgroup -> path up to first non-slice.
+        assert_eq!(process_owner(42, None), ScanOwner::Uid(42));
+        assert_eq!(process_owner(42, Some("")), ScanOwner::Uid(42));
+        assert_eq!(
+            process_owner(42, Some("/system.slice/sshd.service")),
+            ScanOwner::Uid(42)
+        );
+        for (rel, owner) in [
+            ("", "/"),
+            ("/", "/"),
+            ("system.slice", "/system.slice"),
+            ("system.slice/a.service/x", "/system.slice/a.service"),
+        ] {
+            assert_eq!(cgroup_owner(rel), cg(owner), "{rel}");
+        }
+    }
+
+    #[test]
+    fn subordinate_uids_in_user_slice_do_not_displace_another_user() {
+        let mut buffer = ProcTickBuffer::with_limits(16 * 1024, 4 * 1024);
+        buffer.start("@T 10.0 100 4096");
+        buffer.push("U 0 root");
+
+        // 2000 distinct subordinate UIDs inside user-1000.slice.
+        for i in 1..=2000_u32 {
+            let sub_uid = 100_000 + i;
+            buffer.push(&format!("P {sub_uid}\t{}", stat(i)));
+            buffer.push(&format!(
+                "G {i}\t/user.slice/user-1000.slice/user@1000.service/app.slice/job.scope/"
+            ));
+        }
+        // A plain UID 1000 process outside user.slice shares the same owner as user-1000.slice.
+        buffer.push(&format!("P 1000\t{}", stat(2001)));
+        buffer.push("G 2001\t/system.slice/cron.service/");
+        // Another user's processes arrive after the flood.
+        for pid in 2002..=2006_u32 {
+            buffer.push(&format!("P 1001\t{}", stat(pid)));
+            buffer.push(&format!(
+                "G {pid}\t/user.slice/user-1001.slice/session-1.scope/"
+            ));
+        }
+        for pid in 2007..=2010_u32 {
+            buffer.push(&format!("P 0\t{}", stat(pid)));
+            buffer.push(&format!("G {pid}\t/system.slice/sshd.service/"));
+        }
+        for pid in 1..=2010_u32 {
+            buffer.push(&format!("C {pid}\t/usr/bin/app --id {pid}"));
+        }
+
+        let (text, omitted) = buffer.finish();
+        let tick = parse_proc_tick(&text).expect("framing intact");
+        assert_eq!(tick.processes.len() + omitted, 2010);
+        assert!(omitted > 1800, "omitted={omitted}");
+
+        // UID 1001 and UID 0 survive intact with their command lines.
+        let others: Vec<_> = tick
+            .processes
+            .iter()
+            .filter(|p| p.uid == 1001 || p.uid == 0)
+            .collect();
+        assert_eq!(others.len(), 9);
+        for p in others {
+            assert_eq!(p.command, format!("/usr/bin/app --id {}", p.pid));
+            assert!(p.cgroup.is_some());
+        }
+        // Plain UID 1000 shared the flooded user-1000.slice owner, so it was evicted as the latest.
+        assert!(!tick.processes.iter().any(|p| p.pid == 2001));
+    }
+
+    #[test]
+    fn subordinate_uids_in_container_do_not_displace_another_user() {
+        let mut buffer = ProcTickBuffer::with_limits(16 * 1024, 4 * 1024);
+        buffer.start("@T 10.0 100 4096");
+
+        // 2000 distinct UIDs inside a nested container (Docker inside Incus -> outermost Incus).
+        for i in 1..=2000_u32 {
+            let sub_uid = 200_000 + i;
+            let cg = if i % 2 == 0 {
+                "/lxc.payload.app/system.slice/docker-0123456789abcdef.scope/"
+            } else {
+                "/lxc.payload.app/user.slice/user-1000.slice/session-1.scope/"
+            };
+            buffer.push(&format!("P {sub_uid}\t{}", stat(i)));
+            buffer.push(&format!("G {i}\t{cg}"));
+        }
+        for pid in 2001..=2005_u32 {
+            buffer.push(&format!("P 1000\t{}", stat(pid)));
+            buffer.push(&format!(
+                "G {pid}\t/user.slice/user-1000.slice/session-1.scope/"
+            ));
+        }
+        for pid in 1..=2005_u32 {
+            buffer.push(&format!("C {pid}\t/usr/bin/app --id {pid}"));
+        }
+
+        let (text, omitted) = buffer.finish();
+        let tick = parse_proc_tick(&text).expect("framing intact");
+        assert_eq!(tick.processes.len() + omitted, 2005);
+        assert!(omitted > 1800, "omitted={omitted}");
+
+        let host_user: Vec<_> = tick.processes.iter().filter(|p| p.uid == 1000).collect();
+        assert_eq!(host_user.len(), 5);
+        for p in host_user {
+            assert_eq!(p.command, format!("/usr/bin/app --id {}", p.pid));
+        }
+    }
+
+    #[test]
+    fn p_line_without_g_is_charged_to_its_uid() {
+        let mut buffer = ProcTickBuffer::with_limits(8 * 1024, 4 * 1024);
+        buffer.start("@T 10.0 100 4096");
+
+        for pid in 1..=300_u32 {
+            buffer.push(&format!("P 2000\t{}", stat(pid)));
+        }
+        // UID 0 process without G before C lines.
+        buffer.push(&format!("P 0\t{}", stat(301)));
+        for pid in 1..=301_u32 {
+            buffer.push(&format!("C {pid}\t/usr/bin/app --id {pid}"));
+        }
+        // Trailing P line without G or C right before finish().
+        buffer.push(&format!("P 1001\t{}", stat(302)));
+
+        let (text, omitted) = buffer.finish();
+        let tick = parse_proc_tick(&text).expect("framing intact");
+        assert_eq!(tick.processes.len() + omitted, 302);
+        assert!(omitted > 200, "omitted={omitted}");
+
+        let p301 = tick
+            .processes
+            .iter()
+            .find(|p| p.pid == 301)
+            .expect("pid 301");
+        assert_eq!(p301.uid, 0);
+        assert_eq!(p301.cgroup, None);
+        assert_eq!(p301.command, "/usr/bin/app --id 301");
+
+        let p302 = tick
+            .processes
+            .iter()
+            .find(|p| p.pid == 302)
+            .expect("pid 302");
+        assert_eq!(p302.uid, 1001);
+        assert_eq!(p302.cgroup, None);
+        assert_eq!(p302.command, "[app]");
+    }
+
+    #[test]
+    fn command_lines_are_shared_by_the_same_owners() {
+        // Large proc budget (all processes survive), tight cmd budget.
+        let mut buffer = ProcTickBuffer::with_limits(512 * 1024, 4 * 1024);
+        buffer.start("@T 10.0 100 4096");
+
+        let long_arg = "x".repeat(120);
+        for i in 1..=200_u32 {
+            let sub_uid = 100_000 + i;
+            buffer.push(&format!("P {sub_uid}\t{}", stat(i)));
+            buffer.push(&format!(
+                "G {i}\t/user.slice/user-1000.slice/session-{i}.scope/"
+            ));
+        }
+        for i in 201..=400_u32 {
+            let sub_uid = 200_000 + i;
+            buffer.push(&format!("P {sub_uid}\t{}", stat(i)));
+            buffer.push(&format!("G {i}\t/docker/abcdef0123456789/sub/"));
+        }
+        for pid in 401..=404_u32 {
+            buffer.push(&format!("P 1001\t{}", stat(pid)));
+            buffer.push(&format!(
+                "G {pid}\t/user.slice/user-1001.slice/session-1.scope/"
+            ));
+        }
+        for pid in 1..=400_u32 {
+            buffer.push(&format!("C {pid}\t/usr/bin/app {long_arg} {pid}"));
+        }
+        for pid in 401..=404_u32 {
+            buffer.push(&format!("C {pid}\t/usr/bin/keep --id {pid}"));
+        }
+
+        let (text, omitted) = buffer.finish();
+        let tick = parse_proc_tick(&text).expect("framing intact");
+        assert_eq!((tick.processes.len(), omitted), (404, 0));
+
+        // UID 1001 keeps all its command lines.
+        for p in tick.processes.iter().filter(|p| p.uid == 1001) {
+            assert_eq!(p.command, format!("/usr/bin/keep --id {}", p.pid));
+        }
+        // Both flooding owners lost most of their command lines.
+        let slice_dropped = tick
+            .processes
+            .iter()
+            .filter(|p| p.pid <= 200 && p.command == "[app]")
+            .count();
+        let container_dropped = tick
+            .processes
+            .iter()
+            .filter(|p| (201..=400).contains(&p.pid) && p.command == "[app]")
+            .count();
+        assert!(slice_dropped > 150, "slice_dropped={slice_dropped}");
+        assert!(
+            container_dropped > 150,
+            "container_dropped={container_dropped}"
+        );
+    }
+
+    #[test]
+    fn cgroup_buffer_shares_budget_by_user_slice_and_container() {
+        let mut buffer = CgroupTickBuffer::with_limit(24 * 1024);
+        buffer.start("@T 10.0 1.0");
+        buffer.push("@F");
+
+        // Many sessions under one user slice share Uid(1000).
+        for i in 0..80_u32 {
+            cgroup(
+                &mut buffer,
+                &format!("user.slice/user-1000.slice/session-{i:03}.scope"),
+                100 + i * 2,
+            );
+        }
+        // Many sub-cgroups under one Docker container share Cgroup("/docker/aaa...").
+        for i in 0..80_u32 {
+            cgroup(
+                &mut buffer,
+                &format!("docker/aaaaaaaaaaaaaaaa/sub{i:03}"),
+                500 + i * 2,
+            );
+        }
+        // Other owners arrive last and must survive.
+        let must_keep = [
+            "user.slice/user-1001.slice/session-1.scope",
+            "docker/bbbbbbbbbbbbbbbb",
+            "system.slice/sshd.service",
+        ];
+        for (i, rel) in must_keep.iter().enumerate() {
+            cgroup(&mut buffer, rel, 900 + u32::try_from(i).unwrap() * 2);
+        }
+
+        let (text, omitted) = buffer.finish();
+        let tick = parse_cgroup_tick(&text).expect("framing intact");
+        assert_eq!(tick.cgroups.len() + omitted, 160 + must_keep.len());
+        assert!(omitted > 100, "omitted={omitted}");
+
+        let kept: Vec<&str> = tick.cgroups.iter().map(|c| c.id.as_str()).collect();
+        for rel in must_keep {
+            assert!(kept.contains(&format!("/{rel}").as_str()), "lost {rel}");
         }
     }
 

@@ -580,7 +580,7 @@ impl CgroupBaseline {
                 |sum, iface| sum + size_of::<NetIfaceRaw>() + iface.name.len() + ALLOC_COST,
             );
             keep[idx] = true;
-            let owner = cgroup_owner(id.strip_prefix('/').unwrap_or(id));
+            let owner = cgroup_owner(id);
             for dropped in pool.add(owner, seq, cost) {
                 keep[dropped as usize] = false;
             }

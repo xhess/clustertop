@@ -17,7 +17,9 @@ pub use parser::{parse_header, parse_tick, ParseError};
 pub use proc_parser::{
     diff_processes, parse_proc_header, parse_proc_tick, ProcTickBuilder, RawProcEntry, RawProcTick,
 };
-pub use tick_buffer::{CgroupTickBuffer, ProcTickBuffer};
+pub use tick_buffer::{
+    cgroup_owner, process_owner, CgroupTickBuffer, Pool, ProcTickBuffer, ScanOwner,
+};
 
 /// Embedded Tier 0 POSIX `sh` probe script (v1).
 ///

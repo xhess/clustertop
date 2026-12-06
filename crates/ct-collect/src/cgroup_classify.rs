@@ -121,9 +121,38 @@ pub fn canonical_cgroup_id(path: &str) -> CgroupId {
     }
 }
 
-fn normalize_segments(path: &str) -> Vec<&str> {
+pub(crate) fn normalize_segments(path: &str) -> Vec<&str> {
     let rel = path.strip_prefix("/sys/fs/cgroup").unwrap_or(path);
     rel.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+fn is_container_kind(kind: CgroupKind) -> bool {
+    matches!(
+        kind,
+        CgroupKind::IncusLxc
+            | CgroupKind::Docker
+            | CgroupKind::Podman
+            | CgroupKind::Nspawn
+            | CgroupKind::Kubernetes
+    )
+}
+
+/// Length of the shortest prefix of `segs` that classifies as a container cgroup.
+pub(crate) fn outermost_container(segs: &[&str]) -> Option<usize> {
+    for end in 1..=segs.len() {
+        if IGNORED_PREFIXES
+            .iter()
+            .any(|p| segs[end - 1].starts_with(p))
+        {
+            return None;
+        }
+        if let Some((kind, _, _)) = classify_segments(&segs[..end]) {
+            if is_container_kind(kind) {
+                return Some(end);
+            }
+        }
+    }
+    None
 }
 
 fn short_12(s: &str) -> &str {
