@@ -29,10 +29,10 @@ use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
 
 use ct_collect::{
-    diff_cgroups, diff_processes, CgroupBaseline, CgroupTickBuilder, ProcTickBuilder,
-    RawCgroupTick, RawProcEntry, RawProcTick,
+    cgroup_owner, diff_cgroups, diff_processes, process_owner, CgroupBaseline, CgroupTickBuilder,
+    Pool, ProcTickBuilder, RawCgroupTick, RawProcEntry, RawProcTick, ScanOwner,
 };
-use ct_proto::{encode_frame, CgroupSample, Msg, ProcessSample, WireError};
+use ct_proto::{encode_frame, encoded_size, CgroupId, CgroupSample, Msg, ProcessSample, WireError};
 
 use crate::collector::{read_capped_into, read_up_to};
 
@@ -52,8 +52,11 @@ const MAX_PASSWD_BYTES: u64 = 4 * 1024 * 1024;
 /// Upper bound for the payload of an encoded process or cgroup list. Every client can
 /// hold one such frame while its socket is stalled, so this times the client limit must
 /// stay well below the daemon's `MemoryMax`.
-const MAX_SCAN_FRAME_BYTES: usize = 1024 * 1024;
-const _: () = assert!(crate::MAX_CLIENTS * MAX_SCAN_FRAME_BYTES <= 32 * 1024 * 1024);
+const MAX_SCAN_FRAME_BYTES: usize = 512 * 1024;
+const _: () = assert!(crate::MAX_CLIENTS * MAX_SCAN_FRAME_BYTES <= 16 * 1024 * 1024);
+
+/// Bytes reserved inside a scan frame for the message tag and list length.
+const FRAME_OVERHEAD_BYTES: usize = 16;
 
 /// Cgroup directory levels below the mount point that are scanned (as in Tier 0).
 const CGROUP_DEPTH: usize = 5;
@@ -414,59 +417,73 @@ fn read_cgroup_tick(roots: &Roots) -> Option<RawCgroupTick> {
     Some(tick.finish())
 }
 
-/// Encodes `items`; if they exceed [`MAX_SCAN_FRAME_BYTES`], keeps the busiest half until they
-/// fit, so an extreme node degrades the list instead of ending the session.
+/// Encodes `items` within `limit` payload bytes; if they exceed it, sorts busiest first
+/// and shares the budget max-min fairly between owners so the largest owner loses its
+/// least busy entries first. Returns the frame and the number of omitted entries.
 fn encode_capped<T>(
     mut items: Vec<T>,
+    limit: usize,
     wrap: fn(Vec<T>) -> Msg,
-    unwrap: fn(Msg) -> Vec<T>,
     busiest_first: fn(&T, &T) -> Ordering,
-) -> Option<Vec<u8>> {
-    let mut sorted = false;
-    loop {
-        let len = items.len();
-        let msg = wrap(items);
-        match encode_frame(&msg) {
-            // The frame is the payload behind its 4-byte length.
-            Ok(frame) if frame.len() <= 4 + MAX_SCAN_FRAME_BYTES => return Some(frame),
-            Ok(_) | Err(WireError::FrameTooLarge(_)) if len > 0 => {
-                items = unwrap(msg);
-                if !sorted {
-                    items.sort_by(busiest_first);
-                    sorted = true;
-                }
-                items.truncate(len / 2);
-            }
-            _ => return None,
+    owner: fn(&T) -> ScanOwner,
+    item_size: fn(&T) -> Result<usize, WireError>,
+) -> Option<(Vec<u8>, usize)> {
+    let total_len = items.len();
+    let item_budget = limit.saturating_sub(FRAME_OVERHEAD_BYTES);
+    let mut fits = true;
+    let mut sum = 0_usize;
+    for item in &items {
+        sum = sum.saturating_add(item_size(item).ok()?);
+        if sum > item_budget {
+            fits = false;
+            break;
         }
     }
+    if fits {
+        let frame = encode_frame(&wrap(items)).ok()?;
+        return (frame.len() <= 4 + limit).then_some((frame, 0));
+    }
+
+    items.sort_by(busiest_first);
+    let mut pool = Pool::new(item_budget);
+    let mut keep = vec![false; items.len()];
+    for (idx, (item, seq)) in items.iter().zip(0_u32..).enumerate() {
+        let cost = item_size(item).ok()?;
+        keep[idx] = true;
+        for dropped in pool.add(owner(item), seq, cost) {
+            keep[dropped as usize] = false;
+        }
+    }
+    let mut keep = keep.into_iter();
+    items.retain(|_| keep.next().unwrap_or(false));
+    let omitted = total_len - items.len();
+    let frame = encode_frame(&wrap(items)).ok()?;
+    (frame.len() <= 4 + limit).then_some((frame, omitted))
 }
 
 fn busier(a: (f64, u64), b: (f64, u64)) -> Ordering {
     b.0.total_cmp(&a.0).then(b.1.cmp(&a.1))
 }
 
-fn process_frame(samples: Vec<ProcessSample>) -> Option<Vec<u8>> {
+fn process_frame(samples: Vec<ProcessSample>) -> Option<(Vec<u8>, usize)> {
     encode_capped(
         samples,
+        MAX_SCAN_FRAME_BYTES,
         Msg::Processes,
-        |m| match m {
-            Msg::Processes(v) => v,
-            _ => Vec::new(),
-        },
         |a, b| busier((a.cpu_pct, a.mem_bytes), (b.cpu_pct, b.mem_bytes)),
+        |p| process_owner(p.uid, p.cgroup.as_ref().map(CgroupId::as_str)),
+        encoded_size,
     )
 }
 
-fn cgroup_frame(samples: Vec<CgroupSample>) -> Option<Vec<u8>> {
+fn cgroup_frame(samples: Vec<CgroupSample>) -> Option<(Vec<u8>, usize)> {
     encode_capped(
         samples,
+        MAX_SCAN_FRAME_BYTES,
         Msg::Cgroups,
-        |m| match m {
-            Msg::Cgroups(v) => v,
-            _ => Vec::new(),
-        },
         |a, b| busier((a.cpu_pct, a.mem_bytes), (b.cpu_pct, b.mem_bytes)),
+        |c| cgroup_owner(c.id.as_str()),
+        encoded_size,
     )
 }
 
@@ -538,7 +555,7 @@ impl Scanner for ProcessScanner {
         let snapshot = ready!(self.snapshot(shared_age(interval)));
         let source = Arc::clone(&self.source);
         let _one_at_a_time = lock(&source.work);
-        Poll::Ready(snapshot.and_then(|cur| process_frame(self.samples(&cur))))
+        Poll::Ready(snapshot.and_then(|cur| process_frame(self.samples(&cur)).map(|(f, _)| f)))
     }
 }
 
@@ -601,7 +618,7 @@ impl Scanner for CgroupScanner {
         let snapshot = ready!(self.snapshot(shared_age(interval)));
         let source = Arc::clone(&self.source);
         let _one_at_a_time = lock(&source.work);
-        Poll::Ready(snapshot.and_then(|cur| cgroup_frame(self.samples(&cur))))
+        Poll::Ready(snapshot.and_then(|cur| cgroup_frame(self.samples(&cur)).map(|(f, _)| f)))
     }
 }
 
@@ -952,31 +969,198 @@ mod tests {
         assert!(tick.clk_tck > 0 && tick.page_size >= 4096);
     }
 
+    fn decode_msg(frame: &[u8]) -> Msg {
+        let mut dec = FrameDecoder::new();
+        dec.push(frame);
+        dec.next_msg().expect("decode").expect("complete frame")
+    }
+
+    fn make_proc(
+        pid: u32,
+        uid: u32,
+        cpu_pct: f64,
+        mem_bytes: u64,
+        cgroup: Option<&str>,
+    ) -> ProcessSample {
+        ProcessSample {
+            pid,
+            ppid: 1,
+            uid,
+            user: format!("u{uid}"),
+            cpu_pct,
+            mem_bytes,
+            state: 'S',
+            command: "x".repeat(200),
+            cgroup: cgroup.map(CgroupId::new),
+        }
+    }
+
+    fn make_cgroup(id: &str, kind: CgroupKind, cpu_pct: f64, mem_bytes: u64) -> CgroupSample {
+        CgroupSample {
+            id: CgroupId::new(id),
+            kind,
+            name: "x".repeat(200),
+            runtime_id: None,
+            parent: None,
+            cpu_pct,
+            mem_bytes,
+            mem_anon_bytes: mem_bytes,
+            mem_file_bytes: 0,
+            io_read_bytes_per_sec: 0.0,
+            io_write_bytes_per_sec: 0.0,
+            pids: 1,
+            net: CgroupNet::Host,
+        }
+    }
+
     #[test]
     fn oversized_lists_are_cut_to_the_busiest_entries() {
-        let samples: Vec<ProcessSample> = (0..40_000_u32)
-            .map(|pid| ProcessSample {
-                pid,
-                ppid: 1,
-                uid: 0,
-                user: "root".to_owned(),
-                cpu_pct: f64::from(pid),
-                mem_bytes: 1,
-                state: 'S',
-                command: "x".repeat(200),
-                cgroup: None,
-            })
+        let samples: Vec<ProcessSample> = (0..10_000_u32)
+            .map(|pid| make_proc(pid, 0, f64::from(pid), 1, None))
             .collect();
-        let frame = process_frame(samples).expect("frame");
-        let mut dec = FrameDecoder::new();
-        dec.push(&frame);
-        let Ok(Some(Msg::Processes(kept))) = dec.next_msg() else {
+        let (frame, omitted) = process_frame(samples).expect("frame");
+        let Msg::Processes(kept) = decode_msg(&frame) else {
             panic!("expected Processes");
         };
-        assert!(!kept.is_empty() && kept.len() < 40_000);
-        assert_eq!(kept[0].pid, 39_999);
+        assert!(!kept.is_empty() && omitted > 0);
+        assert_eq!(kept.len() + omitted, 10_000);
+        assert_eq!(kept[0].pid, 9_999);
         // One stalled frame per client must fit well within `MemoryMax=64M`.
         assert!(frame.len() <= 4 + MAX_SCAN_FRAME_BYTES, "{}", frame.len());
+    }
+
+    #[test]
+    fn fair_process_frame_keeps_other_users_and_busiest_of_flooder() {
+        // One UID with 5000 busy processes and another with 5 idle ones.
+        let mut samples: Vec<ProcessSample> = (0..5_000_u32)
+            .map(|pid| make_proc(pid, 1000, f64::from(pid) + 1.0, u64::from(pid), None))
+            .collect();
+        for pid in 5_000..5_005_u32 {
+            samples.push(make_proc(pid, 1001, 0.0, 1, None));
+        }
+
+        let (frame, omitted) = process_frame(samples).expect("frame");
+        assert!(frame.len() <= 4 + MAX_SCAN_FRAME_BYTES, "{}", frame.len());
+        let Msg::Processes(kept) = decode_msg(&frame) else {
+            panic!("expected Processes");
+        };
+        assert_eq!(kept.len() + omitted, 5_005);
+        assert!(omitted > 0);
+
+        // All 5 idle processes of UID 1001 survive.
+        let other: Vec<u32> = kept
+            .iter()
+            .filter(|p| p.uid == 1001)
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(other, [5_000, 5_001, 5_002, 5_003, 5_004]);
+
+        // UID 1000 keeps its busiest processes (highest PIDs / CPU).
+        let flooder: Vec<u32> = kept
+            .iter()
+            .filter(|p| p.uid == 1000)
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(flooder.first(), Some(&4_999));
+        assert!(flooder.windows(2).all(|w| w[0] == w[1] + 1));
+    }
+
+    #[test]
+    fn fair_process_frame_shares_by_user_slice_and_container() {
+        // 3000 distinct subordinate UIDs in user-1000.slice and 3000 in an Incus container
+        // (including nested Docker), all busy; plus 5 idle processes of UID 1001.
+        let mut samples = Vec::with_capacity(6_005);
+        for i in 0..3_000_u32 {
+            samples.push(make_proc(
+                i,
+                100_000 + i,
+                f64::from(i) + 10.0,
+                100,
+                Some("/user.slice/user-1000.slice/user@1000.service/app.slice/job.scope"),
+            ));
+        }
+        for i in 0..3_000_u32 {
+            let cg = if i % 2 == 0 {
+                "/lxc.payload.app/system.slice/docker-0123456789abcdef.scope"
+            } else {
+                "/lxc.payload.app/user.slice/user-1001.slice/session-1.scope"
+            };
+            samples.push(make_proc(
+                3_000 + i,
+                200_000 + i,
+                f64::from(i) + 10.0,
+                100,
+                Some(cg),
+            ));
+        }
+        for i in 0..5_u32 {
+            samples.push(make_proc(
+                6_000 + i,
+                1001,
+                0.0,
+                1,
+                Some("/user.slice/user-1001.slice/session-1.scope"),
+            ));
+        }
+
+        let (frame, omitted) = process_frame(samples).expect("frame");
+        assert!(frame.len() <= 4 + MAX_SCAN_FRAME_BYTES, "{}", frame.len());
+        let Msg::Processes(kept) = decode_msg(&frame) else {
+            panic!("expected Processes");
+        };
+        assert_eq!(kept.len() + omitted, 6_005);
+        assert!(omitted > 3_000, "omitted={omitted}");
+
+        let host_user: Vec<u32> = kept
+            .iter()
+            .filter(|p| p.pid >= 6_000)
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(host_user, [6_000, 6_001, 6_002, 6_003, 6_004]);
+    }
+
+    #[test]
+    fn fair_cgroup_frame_keeps_other_owners_and_busiest_of_flooder() {
+        let mut samples = Vec::with_capacity(4_004);
+        for i in 0..4_000_u32 {
+            samples.push(make_cgroup(
+                &format!("/lxc.payload.big/system.slice/u{i:04}.service"),
+                CgroupKind::SystemdUnit,
+                f64::from(i) + 1.0,
+                u64::from(i),
+            ));
+        }
+        let small = [
+            ("/system.slice/small.service", CgroupKind::SystemdUnit),
+            (
+                "/user.slice/user-1001.slice/user@1001.service",
+                CgroupKind::SystemdUser,
+            ),
+            ("/docker/bbbbbbbbbbbbbbbb", CgroupKind::Docker),
+            ("/lxc.payload.other", CgroupKind::IncusLxc),
+        ];
+        for (id, kind) in small {
+            samples.push(make_cgroup(id, kind, 0.0, 1));
+        }
+
+        let (frame, omitted) = cgroup_frame(samples).expect("frame");
+        assert!(frame.len() <= 4 + MAX_SCAN_FRAME_BYTES, "{}", frame.len());
+        let Msg::Cgroups(kept) = decode_msg(&frame) else {
+            panic!("expected Cgroups");
+        };
+        assert_eq!(kept.len() + omitted, 4_004);
+        assert!(omitted > 0);
+
+        let kept_ids: HashSet<&str> = kept.iter().map(|c| c.id.as_str()).collect();
+        for (id, _) in small {
+            assert!(kept_ids.contains(id), "lost {id}");
+        }
+        // The flooding container keeps its busiest services (highest CPU).
+        assert_eq!(
+            kept[0].id.as_str(),
+            "/lxc.payload.big/system.slice/u3999.service"
+        );
+        assert!(!kept_ids.contains("/lxc.payload.big/system.slice/u0000.service"));
     }
 
     #[test]

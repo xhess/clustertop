@@ -165,6 +165,15 @@ impl std::fmt::Display for WireError {
 
 impl std::error::Error for WireError {}
 
+/// Encoded size in bytes of `value` in the wire format.
+///
+/// # Errors
+///
+/// Returns [`WireError::Encode`] if `value` cannot be serialized.
+pub fn encoded_size<T: Serialize + ?Sized>(value: &T) -> Result<usize, WireError> {
+    postcard::experimental::serialized_size(value).map_err(|e| WireError::Encode(e.to_string()))
+}
+
 /// Encodes `msg` as one frame (`u32` LE length + postcard payload).
 ///
 /// # Errors
@@ -764,5 +773,18 @@ mod tests {
     fn client_and_agent_messages_are_distinguished() {
         assert!(Msg::Hello(hello(1, 1)).is_client_msg());
         assert!(!Msg::Sample(sample()).is_client_msg());
+    }
+
+    #[test]
+    fn encoded_size_matches_encoded_frame_payload() {
+        for msg in [
+            Msg::Hello(hello(1, 1)),
+            Msg::Sample(sample()),
+            Msg::Processes(vec![]),
+            Msg::Cgroups(vec![]),
+        ] {
+            let frame = encode_frame(&msg).expect("encode");
+            assert_eq!(encoded_size(&msg).expect("size"), frame.len() - 4);
+        }
     }
 }
