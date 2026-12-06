@@ -175,7 +175,7 @@ Each step is one commit, passes `scripts/check.sh` and leaves a working program.
   Done 2026-11-30. Peak RSS with 32 clients and cgroup scans only, three fixtures: 135 to 138 MiB before, 17 to 36 MiB after with 32 distinct baselines; 62 to 124 MiB before, 20 to 41 MiB after with mixed intervals and stalled or slow readers (static musl, private namespace, no `MemoryMax`, socket buffers not counted; details in the issue).
 - [x] `fix(collect): share Tier 0 scan limits per user slice and container` (#0024): owner function, used by both Tier 0 buffers including the command line pool; public `Pool`; the limits in `README.md`. This changes what Tier 0 omits, and the release note must say so: `scripts/release.sh` builds `RELEASES.md` from commit subjects, so keep "Tier 0" in the subject.
 - [x] `fix(agent): share the scan frame limit between users` (#0024): new selection in `scan.rs`; 512 KiB frames. No wire change.
-- [ ] `fix(agent): bound the memory of a process scan` (#0024): 1 MiB builder budget, streamed PID names, compact baseline. No wire change.
+- [x] `fix(agent): bound the memory of a process scan` (#0024): 1 MiB builder budget, streamed PID names, compact baseline. No wire change.
 - [ ] `fix(agent): bound and share the cgroup scan` (#0024): directory budget, read order by owner. No wire change.
   After this step, run the full memory measurement ("Daemon memory") and note the result below.
 - [ ] `refactor(proto): handle messages by protocol version` (#0033): `Msg::versions()`, `FrameDecoder::set_protocol` (called by the client after the handshake), the check in `serve_connection`, golden loop. Still only version 1, no change for valid peers.

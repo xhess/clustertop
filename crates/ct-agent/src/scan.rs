@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use ct_collect::{
     cgroup_owner, diff_cgroups, diff_processes, process_owner, CgroupBaseline, CgroupTickBuilder,
-    Pool, ProcTickBuilder, RawCgroupTick, RawProcEntry, RawProcTick, ScanOwner,
+    Pool, ProcBaseline, ProcTickBuilder, RawCgroupTick, RawProcTick, ScanOwner,
 };
 use ct_proto::{encode_frame, encoded_size, CgroupId, CgroupSample, Msg, ProcessSample, WireError};
 
@@ -57,6 +57,9 @@ const _: () = assert!(crate::MAX_CLIENTS * MAX_SCAN_FRAME_BYTES <= 16 * 1024 * 1
 
 /// Bytes reserved inside a scan frame for the message tag and list length.
 const FRAME_OVERHEAD_BYTES: usize = 16;
+
+/// Upper bound for one process tick in memory (roughly 5 000 ordinary processes).
+const MAX_PROC_TICK_BYTES: usize = 1024 * 1024;
 
 /// Cgroup directory levels below the mount point that are scanned (as in Tier 0).
 const CGROUP_DEPTH: usize = 5;
@@ -176,7 +179,7 @@ impl<T> Shared<T> {
 #[derive(Debug)]
 pub(crate) struct ScanSource {
     roots: Roots,
-    processes: Shared<RawProcTick>,
+    processes: Shared<(RawProcTick, usize)>,
     cgroups: Shared<CgroupSnapshot>,
     /// Held for delta and encoding (CPU only), to bound peak memory.
     work: Mutex<()>,
@@ -232,19 +235,6 @@ fn parse_auxv(bytes: &[u8]) -> (u64, u64) {
     (clk_tck, page_size)
 }
 
-/// Process directory names in the order of the shell glob `/proc/[0-9]*`.
-fn pid_names(proc: &Path) -> Vec<String> {
-    let Ok(dir) = fs::read_dir(proc) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = dir
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.starts_with(|c: char| c.is_ascii_digit()))
-        .collect();
-    names.sort_unstable();
-    names
-}
-
 fn real_uid(status: &str) -> Option<u32> {
     status
         .lines()
@@ -267,12 +257,17 @@ fn read_passwd(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn read_proc_tick(roots: &Roots) -> Option<RawProcTick> {
+fn read_proc_tick(roots: &Roots) -> Option<(RawProcTick, usize)> {
+    read_proc_tick_with_budget(roots, MAX_PROC_TICK_BYTES)
+}
+
+fn read_proc_tick_with_budget(roots: &Roots, budget: usize) -> Option<(RawProcTick, usize)> {
     let mut buf = Vec::with_capacity(8 * 1024);
     read_capped_into(roots.proc.join("self/auxv"), &mut buf);
     let (clk_tck, page_size) = parse_auxv(&buf);
     read_capped_into(roots.proc.join("uptime"), &mut buf)?;
-    let mut tick = ProcTickBuilder::new(&String::from_utf8_lossy(&buf), clk_tck, page_size)?;
+    let mut tick = ProcTickBuilder::new(&String::from_utf8_lossy(&buf), clk_tck, page_size)?
+        .with_budget(budget);
     if let Some(passwd) = read_passwd(&roots.passwd) {
         tick.passwd(&String::from_utf8_lossy(&passwd));
     }
@@ -280,38 +275,50 @@ fn read_proc_tick(roots: &Roots) -> Option<RawProcTick> {
     let mut path = roots.proc.clone();
     let (mut stat, mut status, mut cgroup, mut cmdline) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for pid in pid_names(&roots.proc) {
-        path.push(&pid);
-        // A process may exit at any point; whatever is gone is simply left out.
-        let alive = read_capped_into(path.join("stat"), &mut stat).is_some()
-            && read_capped_into(path.join("status"), &mut status).is_some();
-        if alive {
-            if let Some(uid) = real_uid(&String::from_utf8_lossy(&status)) {
-                read_capped_into(path.join("cgroup"), &mut cgroup);
-                cmdline.clear();
-                if let Ok(file) = File::open(path.join("cmdline")) {
-                    // A failed read keeps what was read, like `head`.
-                    let _ = file.take(MAX_CMDLINE_BYTES).read_to_end(&mut cmdline);
-                }
-                for b in &mut cmdline {
-                    if *b == 0 {
-                        *b = b' ';
-                    }
-                }
-                let stat_text = String::from_utf8_lossy(&stat);
-                let cgroup_text = String::from_utf8_lossy(&cgroup);
-                tick.process(
-                    uid,
-                    &stat_text,
-                    &String::from_utf8_lossy(&cmdline),
-                    // Not `lines`, which would take a final CR off the name.
-                    cgroup_text.split('\n').find_map(|l| l.strip_prefix("0::")),
-                );
+    if let Ok(dir) = fs::read_dir(&roots.proc) {
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            if !name
+                .as_encoded_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+            {
+                continue;
             }
+            path.push(&name);
+            // A process may exit at any point; whatever is gone is simply left out.
+            let alive = read_capped_into(path.join("stat"), &mut stat).is_some()
+                && read_capped_into(path.join("status"), &mut status).is_some();
+            if alive {
+                if let Some(uid) = real_uid(&String::from_utf8_lossy(&status)) {
+                    read_capped_into(path.join("cgroup"), &mut cgroup);
+                    cmdline.clear();
+                    if let Ok(file) = File::open(path.join("cmdline")) {
+                        // A failed read keeps what was read, like `head`.
+                        let _ = file.take(MAX_CMDLINE_BYTES).read_to_end(&mut cmdline);
+                    }
+                    for b in &mut cmdline {
+                        if *b == 0 {
+                            *b = b' ';
+                        }
+                    }
+                    let stat_text = String::from_utf8_lossy(&stat);
+                    let cgroup_text = String::from_utf8_lossy(&cgroup);
+                    tick.process(
+                        uid,
+                        &stat_text,
+                        &String::from_utf8_lossy(&cmdline),
+                        // Not `lines`, which would take a final CR off the name.
+                        cgroup_text.split('\n').find_map(|l| l.strip_prefix("0::")),
+                    );
+                }
+            }
+            path.pop();
         }
-        path.pop();
     }
-    Some(tick.finish())
+    let (mut tick, omitted) = tick.finish_with_omitted();
+    tick.processes.sort_unstable_by_key(|p| p.pid);
+    Some((tick, omitted))
 }
 
 /// Cgroup directories up to [`CGROUP_DEPTH`], shallow levels first, each level sorted
@@ -487,36 +494,11 @@ fn cgroup_frame(samples: Vec<CgroupSample>) -> Option<(Vec<u8>, usize)> {
     )
 }
 
-/// The part of a process snapshot the next delta needs: no strings.
-fn counters(tick: &RawProcTick) -> RawProcTick {
-    RawProcTick {
-        uptime_secs: tick.uptime_secs,
-        clk_tck: tick.clk_tck,
-        page_size: tick.page_size,
-        processes: tick
-            .processes
-            .iter()
-            .map(|p| RawProcEntry {
-                pid: p.pid,
-                ppid: p.ppid,
-                uid: p.uid,
-                user: String::new(),
-                state: p.state,
-                cpu_ticks: p.cpu_ticks,
-                start_ticks: p.start_ticks,
-                mem_bytes: p.mem_bytes,
-                command: String::new(),
-                cgroup: None,
-            })
-            .collect(),
-    }
-}
-
 /// One client's process scan.
 #[derive(Debug)]
 pub(crate) struct ProcessScanner {
     source: Arc<ScanSource>,
-    prev: Option<RawProcTick>,
+    prev: Option<ProcBaseline>,
     waiting_since: Option<Instant>,
 }
 
@@ -530,7 +512,7 @@ impl ProcessScanner {
     }
 
     /// A snapshot at most `max_age` old, or newer than the start of this wait.
-    fn snapshot(&mut self, max_age: Duration) -> Poll<Option<Arc<RawProcTick>>> {
+    fn snapshot(&mut self, max_age: Duration) -> Poll<Option<Arc<(RawProcTick, usize)>>> {
         let since = *self.waiting_since.get_or_insert_with(Instant::now);
         let source = &self.source;
         let snapshot = ready!(source
@@ -542,8 +524,11 @@ impl ProcessScanner {
 
     /// Samples of `cur` against the previous run.
     fn samples(&mut self, cur: &RawProcTick) -> Vec<ProcessSample> {
-        let samples = diff_processes(self.prev.as_ref().unwrap_or(cur), cur);
-        self.prev = Some(counters(cur));
+        let samples = match &self.prev {
+            Some(prev) => prev.diff(cur),
+            None => diff_processes(cur, cur),
+        };
+        self.prev = Some(ProcBaseline::new(cur));
         samples
     }
 }
@@ -555,7 +540,7 @@ impl Scanner for ProcessScanner {
         let snapshot = ready!(self.snapshot(shared_age(interval)));
         let source = Arc::clone(&self.source);
         let _one_at_a_time = lock(&source.work);
-        Poll::Ready(snapshot.and_then(|cur| process_frame(self.samples(&cur)).map(|(f, _)| f)))
+        Poll::Ready(snapshot.and_then(|cur| process_frame(self.samples(&cur.0)).map(|(f, _)| f)))
     }
 }
 
@@ -717,7 +702,7 @@ mod tests {
             panic!("nobody else is scanning");
         };
         let snapshot = snapshot?;
-        Some(scan.samples(&snapshot))
+        Some(scan.samples(&snapshot.0))
     }
 
     fn cgroups(scan: &mut CgroupScanner) -> Option<Vec<CgroupSample>> {
@@ -760,10 +745,11 @@ mod tests {
         let first = processes(&mut scan).expect("first");
         assert_eq!(
             first.iter().map(|p| p.pid).collect::<Vec<_>>(),
-            [10, 9],
-            "glob order"
+            [9, 10],
+            "sorted by pid"
         );
-        let p = &first[0];
+        assert_eq!(first[0].command.len(), 256);
+        let p = &first[1];
         assert_eq!(p.user, "user-a");
         assert_eq!(p.command, "/usr/bin/app --flag");
         assert_eq!(p.mem_bytes, 3 * 4096);
@@ -771,16 +757,15 @@ mod tests {
             p.cgroup.as_ref().map(ct_proto::CgroupId::as_str),
             Some("/system.slice/app.service")
         );
-        assert_eq!(first[1].command.len(), 256);
         assert!(first.iter().all(|p| p.cpu_pct == 0.0));
 
         t.write("proc/uptime", b"102.00 0.00\n");
         t.process(10, 200, b"/usr/bin/app\0--flag\0");
         let second = processes(&mut scan).expect("second");
         // 100 ticks at 100 Hz over 2 s.
-        assert!((second[0].cpu_pct - 50.0).abs() < 1e-9, "{:?}", second[0]);
-        assert_eq!(second[0].command, "/usr/bin/app --flag");
-        assert_eq!(second[0].user, "user-a");
+        assert!((second[1].cpu_pct - 50.0).abs() < 1e-9, "{:?}", second[1]);
+        assert_eq!(second[1].command, "/usr/bin/app --flag");
+        assert_eq!(second[1].user, "user-a");
     }
 
     #[test]
@@ -965,8 +950,71 @@ mod tests {
         let p = procs.iter().find(|p| p.pid == me).expect("own pid");
         assert!(p.mem_bytes > 0);
         assert_ne!(p.command, "");
-        let tick = read_proc_tick(&Roots::default()).expect("tick");
+        let (tick, _) = read_proc_tick(&Roots::default()).expect("tick");
         assert!(tick.clk_tck > 0 && tick.page_size >= 4096);
+    }
+
+    #[test]
+    fn process_scan_over_budget_keeps_other_owners_and_computes_deltas() {
+        let t = Tree::new("proc-budget");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.write(
+            "proc/self/auxv",
+            &auxv(&[(AT_PAGESZ, 4096), (AT_CLKTCK, 100)]),
+        );
+        let write_proc = |pid: u32, uid: u32, utime: u64, cgroup: &str| {
+            let stat =
+                format!("{pid} (app) S 1 1 1 0 -1 0 0 0 0 0 {utime} 0 0 0 20 0 1 0 77 4096 3 0\n");
+            t.write(&format!("proc/{pid}/stat"), stat.as_bytes());
+            t.write(
+                &format!("proc/{pid}/status"),
+                format!("Name:\tapp\nUid:\t{uid}\t0\t0\t0\n").as_bytes(),
+            );
+            t.write(&format!("proc/{pid}/cmdline"), b"/usr/bin/app\0--flag\0");
+            t.write(
+                &format!("proc/{pid}/cgroup"),
+                format!("0::{cgroup}\n").as_bytes(),
+            );
+        };
+
+        // 150 subordinate UIDs inside user-1000.slice and 3 processes of UID 1001.
+        for i in 1..=150_u32 {
+            write_proc(
+                i,
+                100_000 + i,
+                10,
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/job.scope",
+            );
+        }
+        for pid in 201..=203_u32 {
+            write_proc(pid, 1001, 50, "/user.slice/user-1001.slice/session-1.scope");
+        }
+
+        let roots = t.roots();
+        let (first, omitted) = read_proc_tick_with_budget(&roots, 8 * 1024).expect("first");
+        assert_eq!(first.processes.len() + omitted, 153);
+        assert!(omitted > 100, "omitted={omitted}");
+        assert!(first.processes.windows(2).all(|w| w[0].pid < w[1].pid));
+        for pid in 201..=203_u32 {
+            assert!(
+                first.processes.iter().any(|p| p.pid == pid),
+                "lost uid 1001 pid {pid}"
+            );
+        }
+
+        let baseline = ProcBaseline::new(&first);
+        t.write("proc/uptime", b"102.00 0.00\n");
+        write_proc(
+            201,
+            1001,
+            150,
+            "/user.slice/user-1001.slice/session-1.scope",
+        );
+        let (second, _) = read_proc_tick_with_budget(&roots, 8 * 1024).expect("second");
+        let via_baseline = baseline.diff(&second);
+        assert_eq!(via_baseline, diff_processes(&first, &second));
+        let p201 = via_baseline.iter().find(|p| p.pid == 201).expect("pid 201");
+        assert!((p201.cpu_pct - 50.0).abs() < 1e-9, "{p201:?}");
     }
 
     fn decode_msg(frame: &[u8]) -> Msg {

@@ -6,6 +6,7 @@ use ct_proto::{CgroupId, ProcessSample, PROC_PROBE_SCRIPT_VERSION};
 
 use crate::cgroup_classify::canonical_cgroup_id;
 use crate::parser::{parse_uptime_str, ParseError};
+use crate::tick_buffer::{process_owner, Pool, ScanOwner};
 
 const DEFAULT_CLK_TCK: u64 = 100;
 const DEFAULT_PAGE_SIZE: u64 = 4096;
@@ -289,6 +290,21 @@ fn parse_stat_line(
     })
 }
 
+#[derive(Debug)]
+struct ProcBudget {
+    pool: Pool<ScanOwner>,
+    entries: HashMap<u32, (usize, RawProcEntry)>,
+    seq: usize,
+    omitted: usize,
+}
+
+fn entry_cost(entry: &RawProcEntry) -> usize {
+    size_of::<RawProcEntry>()
+        .saturating_add(entry.user.len())
+        .saturating_add(entry.command.len())
+        .saturating_add(entry.cgroup.as_ref().map_or(0, |c| c.as_str().len()))
+}
+
 /// Builds a [`RawProcTick`] from already separated per-process `/proc` contents.
 ///
 /// For collectors that read `/proc` themselves (the agent). It applies the same field
@@ -298,6 +314,7 @@ fn parse_stat_line(
 pub struct ProcTickBuilder {
     tick: RawProcTick,
     uid_map: HashMap<u32, String>,
+    budget: Option<ProcBudget>,
 }
 
 impl ProcTickBuilder {
@@ -314,7 +331,21 @@ impl ProcTickBuilder {
                 processes: Vec::new(),
             },
             uid_map: HashMap::new(),
+            budget: None,
         })
+    }
+
+    /// Bounds the memory held for parsed processes to `bytes`, shared max-min fairly
+    /// between owners (see [`process_owner`]). Call before [`ProcTickBuilder::process`].
+    #[must_use]
+    pub fn with_budget(mut self, bytes: usize) -> Self {
+        self.budget = Some(ProcBudget {
+            pool: Pool::new(bytes),
+            entries: HashMap::new(),
+            seq: 0,
+            omitted: 0,
+        });
+        self
     }
 
     /// Adds the contents of `/etc/passwd`; call before [`ProcTickBuilder::process`].
@@ -345,13 +376,91 @@ impl ProcTickBuilder {
         };
         apply_cmdline(&mut entry, cmdline.replace('\n', " "));
         entry.cgroup = cgroup.and_then(process_cgroup_id);
-        self.tick.processes.push(entry);
+        if let Some(budget) = &mut self.budget {
+            let pid = entry.pid;
+            if budget.entries.contains_key(&pid) {
+                return;
+            }
+            let cost = entry_cost(&entry);
+            let owner = process_owner(entry.uid, entry.cgroup.as_ref().map(CgroupId::as_str));
+            let seq = budget.seq;
+            budget.seq += 1;
+            budget.entries.insert(pid, (seq, entry));
+            for dropped in budget.pool.add(owner, pid, cost) {
+                if budget.entries.remove(&dropped).is_some() {
+                    budget.omitted += 1;
+                }
+            }
+        } else {
+            self.tick.processes.push(entry);
+        }
     }
 
     /// Returns the finished tick.
     #[must_use]
     pub fn finish(self) -> RawProcTick {
-        self.tick
+        self.finish_with_omitted().0
+    }
+
+    /// Returns the finished tick (survivors in arrival order) and the number of processes
+    /// dropped for exceeding the budget.
+    #[must_use]
+    pub fn finish_with_omitted(mut self) -> (RawProcTick, usize) {
+        if let Some(budget) = self.budget {
+            let mut entries: Vec<(usize, RawProcEntry)> = budget.entries.into_values().collect();
+            entries.sort_unstable_by_key(|(seq, _)| *seq);
+            self.tick.processes = entries.into_iter().map(|(_, e)| e).collect();
+            (self.tick, budget.omitted)
+        } else {
+            (self.tick, 0)
+        }
+    }
+}
+
+/// What the next process delta reads from one previous process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcBaselineEntry {
+    pid: u32,
+    start_ticks: u64,
+    cpu_ticks: u64,
+}
+
+/// The part of a [`RawProcTick`] that the next process delta reads: uptime, and per
+/// process only PID, start ticks and CPU ticks (no strings or metadata).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcBaseline {
+    uptime_secs: f64,
+    entries: Box<[ProcBaselineEntry]>,
+}
+
+impl ProcBaseline {
+    /// Builds a compact baseline from `tick`.
+    #[must_use]
+    pub fn new(tick: &RawProcTick) -> Self {
+        Self {
+            uptime_secs: tick.uptime_secs,
+            entries: tick
+                .processes
+                .iter()
+                .map(|p| ProcBaselineEntry {
+                    pid: p.pid,
+                    start_ticks: p.start_ticks,
+                    cpu_ticks: p.cpu_ticks,
+                })
+                .collect(),
+        }
+    }
+
+    /// Like [`diff_processes`], with this baseline as the previous tick.
+    #[must_use]
+    pub fn diff(&self, cur: &RawProcTick) -> Vec<ProcessSample> {
+        diff_against(
+            self.uptime_secs,
+            self.entries
+                .iter()
+                .map(|e| (e.pid, (e.start_ticks, e.cpu_ticks))),
+            cur,
+        )
     }
 }
 
@@ -361,8 +470,22 @@ impl ProcTickBuilder {
 /// comparison), node reboots (`cur.uptime_secs < prev.uptime_secs`), and non-positive `dt`.
 #[must_use]
 pub fn diff_processes(prev: &RawProcTick, cur: &RawProcTick) -> Vec<ProcessSample> {
-    let dt = cur.uptime_secs - prev.uptime_secs;
-    let valid_dt = cur.uptime_secs >= prev.uptime_secs && dt.is_finite() && dt > 0.0;
+    diff_against(
+        prev.uptime_secs,
+        prev.processes
+            .iter()
+            .map(|p| (p.pid, (p.start_ticks, p.cpu_ticks))),
+        cur,
+    )
+}
+
+fn diff_against(
+    prev_uptime_secs: f64,
+    prev: impl Iterator<Item = (u32, (u64, u64))>,
+    cur: &RawProcTick,
+) -> Vec<ProcessSample> {
+    let dt = cur.uptime_secs - prev_uptime_secs;
+    let valid_dt = cur.uptime_secs >= prev_uptime_secs && dt.is_finite() && dt > 0.0;
 
     #[allow(clippy::cast_precision_loss)]
     let denom = if valid_dt {
@@ -371,8 +494,8 @@ pub fn diff_processes(prev: &RawProcTick, cur: &RawProcTick) -> Vec<ProcessSampl
         0.0
     };
 
-    let prev_by_pid: HashMap<u32, &RawProcEntry> = if valid_dt {
-        prev.processes.iter().map(|p| (p.pid, p)).collect()
+    let prev_by_pid: HashMap<u32, (u64, u64)> = if valid_dt {
+        prev.collect()
     } else {
         HashMap::new()
     };
@@ -382,8 +505,8 @@ pub fn diff_processes(prev: &RawProcTick, cur: &RawProcTick) -> Vec<ProcessSampl
         .map(|p| {
             let cpu_pct = if valid_dt && denom > 0.0 {
                 match prev_by_pid.get(&p.pid) {
-                    Some(prev_p) if prev_p.start_ticks == p.start_ticks => {
-                        let d_ticks = p.cpu_ticks.saturating_sub(prev_p.cpu_ticks);
+                    Some(&(prev_start, prev_cpu)) if prev_start == p.start_ticks => {
+                        let d_ticks = p.cpu_ticks.saturating_sub(prev_cpu);
                         #[allow(clippy::cast_precision_loss)]
                         let pct = (d_ticks as f64 / denom) * 100.0;
                         if pct.is_finite() && pct >= 0.0 {
@@ -467,5 +590,85 @@ mod tests {
         );
         assert_eq!(b.finish().processes[0].command, "[a @E]");
         assert!(ProcTickBuilder::new("nonsense", 100, 4096).is_none());
+    }
+
+    #[test]
+    fn budgeted_builder_shares_by_owner_and_preserves_arrival_order() {
+        let stat =
+            |pid: u32| format!("{pid} (app) S 1 1 1 0 -1 0 0 0 0 0 5 5 0 0 20 0 1 0 100 4096 3 0");
+        let budget = 8 * 1024;
+        let mut b = ProcTickBuilder::new("10.0 0.0", 100, 4096)
+            .expect("uptime")
+            .with_budget(budget);
+        // 500 subordinate UIDs inside user-1000.slice.
+        for i in 1..=500_u32 {
+            b.process(
+                100_000 + i,
+                &stat(i),
+                &format!("/usr/bin/app --id {i}"),
+                Some("/user.slice/user-1000.slice/user@1000.service/app.slice/job.scope"),
+            );
+        }
+        // Another user's processes arrive after the flood.
+        for pid in 501..=505_u32 {
+            b.process(
+                1001,
+                &stat(pid),
+                &format!("/usr/bin/keep --id {pid}"),
+                Some("/user.slice/user-1001.slice/session-1.scope"),
+            );
+        }
+        let (tick, omitted) = b.finish_with_omitted();
+        assert_eq!(tick.processes.len() + omitted, 505);
+        assert!(omitted > 400, "omitted={omitted}");
+
+        let total_cost: usize = tick.processes.iter().map(entry_cost).sum();
+        assert!(total_cost <= budget, "total_cost={total_cost}");
+
+        // Arrival order is preserved.
+        assert!(tick.processes.windows(2).all(|w| w[0].pid < w[1].pid));
+        // All 5 processes of UID 1001 survive.
+        let kept_1001: Vec<u32> = tick
+            .processes
+            .iter()
+            .filter(|p| p.uid == 1001)
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(kept_1001, [501, 502, 503, 504, 505]);
+    }
+
+    #[test]
+    fn proc_baseline_matches_diff_processes() {
+        let make = |uptime: &str, procs: &[(u32, u64, u64)]| {
+            let mut b = ProcTickBuilder::new(uptime, 100, 4096).expect("uptime");
+            for &(pid, start, ticks) in procs {
+                let stat = format!(
+                    "{pid} (app) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {start} 4096 3 0"
+                );
+                b.process(
+                    1000,
+                    &stat,
+                    "/usr/bin/app",
+                    Some("/system.slice/app.service"),
+                );
+            }
+            b.finish()
+        };
+
+        // PID 1: normal delta; PID 2: reused (start_ticks changed); PID 3: exited; PID 4: new.
+        let prev = make("100.0", &[(1, 10, 50), (2, 10, 80), (3, 10, 20)]);
+        let cur = make("102.0", &[(1, 10, 150), (2, 99, 90), (4, 50, 10)]);
+        let baseline = ProcBaseline::new(&prev);
+        let diff = baseline.diff(&cur);
+        assert_eq!(diff, diff_processes(&prev, &cur));
+        assert!((diff[0].cpu_pct - 50.0).abs() < 1e-9);
+        assert_eq!(diff[1].cpu_pct, 0.0);
+        assert_eq!(diff[2].cpu_pct, 0.0);
+
+        // Reboot (cur uptime < prev uptime): all 0.
+        assert_eq!(
+            ProcBaseline::new(&cur).diff(&prev),
+            diff_processes(&cur, &prev)
+        );
     }
 }
