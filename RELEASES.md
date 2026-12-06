@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.12.0.3 (2026-12-06)
+
+### Fixes
+- fix(collect): share Tier 0 scan limits per user slice and container
+
 ## v2026.12.0.2 (2026-12-04)
 
 ### Features
