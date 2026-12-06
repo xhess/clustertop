@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.12.0.6 (2026-12-06)
+
+### Fixes
+- fix(agent): bound and share the cgroup scan
+
 ## v2026.12.0.5 (2026-12-06)
 
 ### Fixes
