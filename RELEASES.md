@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.12.0.5 (2026-12-06)
+
+### Fixes
+- fix(agent): bound the memory of a process scan
+
 ## v2026.12.0.4 (2026-12-06)
 
 ### Fixes
