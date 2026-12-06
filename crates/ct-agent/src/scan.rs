@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
@@ -29,8 +29,9 @@ use std::task::{ready, Poll};
 use std::time::{Duration, Instant};
 
 use ct_collect::{
-    cgroup_owner, diff_cgroups, diff_processes, process_owner, CgroupBaseline, CgroupTickBuilder,
-    Pool, ProcBaseline, ProcTickBuilder, RawCgroupTick, RawProcTick, ScanOwner,
+    canonical_cgroup_id, cgroup_owner, classify_cgroup, diff_cgroups, diff_processes,
+    process_owner, CgroupBaseline, CgroupTickBuilder, Pool, ProcBaseline, ProcTickBuilder,
+    RawCgroupTick, RawProcTick, ScanOwner,
 };
 use ct_proto::{encode_frame, encoded_size, CgroupId, CgroupSample, Msg, ProcessSample, WireError};
 
@@ -63,6 +64,11 @@ const MAX_PROC_TICK_BYTES: usize = 1024 * 1024;
 
 /// Cgroup directory levels below the mount point that are scanned (as in Tier 0).
 const CGROUP_DEPTH: usize = 5;
+
+/// Upper bound for the list of cgroup directory paths walked in one scan.
+const MAX_CGROUP_DIRS_BYTES: usize = 1024 * 1024;
+/// Per-directory bookkeeping overhead charged against [`MAX_CGROUP_DIRS_BYTES`].
+const CGROUP_DIR_OVERHEAD: usize = 64;
 
 /// Upper bound for one cgroup tick text; further cgroups are left out.
 const MAX_CGROUP_TICK_BYTES: usize = 4 * 1024 * 1024;
@@ -321,14 +327,31 @@ fn read_proc_tick_with_budget(roots: &Roots, budget: usize) -> Option<(RawProcTi
     Some((tick, omitted))
 }
 
-/// Cgroup directories up to [`CGROUP_DEPTH`], shallow levels first, each level sorted
-/// (the order of the Tier 0 globs). Hidden entries and symlinks are skipped.
-fn cgroup_dirs(root: &Path) -> Vec<Vec<OsString>> {
-    let mut found = Vec::new();
-    let mut level: Vec<Vec<OsString>> = vec![Vec::new()];
-    for _ in 0..CGROUP_DEPTH {
-        let mut next = Vec::new();
-        for parent in &level {
+fn rel_path(segs: &[OsString]) -> String {
+    segs.iter()
+        .map(|s| s.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn dir_cost(segs: &[OsString]) -> usize {
+    let bytes: usize = segs.iter().map(|s| s.as_encoded_bytes().len() + 1).sum();
+    bytes.saturating_add(CGROUP_DIR_OVERHEAD)
+}
+
+/// Cgroup directories up to [`CGROUP_DEPTH`], bounded to `dir_budget` bytes shared
+/// max-min fairly between owners (see [`cgroup_owner`]). Descends only into surviving
+/// directories; returns survivors shallow-first and sorted per level, plus the count of
+/// dropped classified directories (slices and monitor cgroups are not counted).
+fn cgroup_dirs(root: &Path, dir_budget: usize) -> (Vec<Vec<OsString>>, usize) {
+    let mut pool = Pool::new(dir_budget);
+    let mut entries: HashMap<u32, (usize, Vec<OsString>)> = HashMap::new();
+    let mut next_id = 0_u32;
+    let mut omitted = 0_usize;
+
+    let mut parents: Vec<Vec<OsString>> = vec![Vec::new()];
+    for depth in 0..CGROUP_DEPTH {
+        for parent in &parents {
             let path = parent.iter().fold(root.to_path_buf(), |p, s| p.join(s));
             let Ok(dir) = fs::read_dir(path) else {
                 continue;
@@ -340,22 +363,41 @@ fn cgroup_dirs(root: &Path) -> Vec<Vec<OsString>> {
                 {
                     let mut child = parent.clone();
                     child.push(name);
-                    next.push(child);
+                    let rel = rel_path(&child);
+                    let owner = cgroup_owner(&rel);
+                    let cost = dir_cost(&child);
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1);
+                    entries.insert(id, (depth, child));
+                    for dropped in pool.add(owner, id, cost) {
+                        if let Some((_, segs)) = entries.remove(&dropped) {
+                            if classify_cgroup(&rel_path(&segs)).is_some() {
+                                omitted += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
-        next.sort_by_cached_key(|segs| {
-            OsString::from_vec(
-                segs.iter()
-                    .map(|s| s.as_encoded_bytes())
-                    .collect::<Vec<_>>()
-                    .join(&b'/'),
-            )
-        });
-        found.extend_from_slice(&next);
-        level = next;
+        if depth + 1 < CGROUP_DEPTH {
+            parents = entries
+                .values()
+                .filter(|(d, _)| *d == depth)
+                .map(|(_, segs)| segs.clone())
+                .collect();
+        }
     }
-    found
+
+    let mut dirs: Vec<(usize, Vec<OsString>)> = entries.into_values().collect();
+    dirs.sort_by_cached_key(|(depth, segs)| {
+        let joined = segs
+            .iter()
+            .map(|s| s.as_encoded_bytes())
+            .collect::<Vec<_>>()
+            .join(&b'/');
+        (*depth, OsString::from_vec(joined))
+    });
+    (dirs.into_iter().map(|(_, segs)| segs).collect(), omitted)
 }
 
 fn netns(roots: &Roots, pid: u32) -> Option<String> {
@@ -372,7 +414,15 @@ fn read_text<'a>(path: &Path, buf: &'a mut Vec<u8>, total: &mut usize) -> Option
 
 /// Reads the node's cgroup state. The parsed form is built directly, so that no name or
 /// content can act as framing.
-fn read_cgroup_tick(roots: &Roots) -> Option<RawCgroupTick> {
+fn read_cgroup_tick(roots: &Roots) -> Option<(RawCgroupTick, usize)> {
+    read_cgroup_tick_with_budgets(roots, MAX_CGROUP_DIRS_BYTES, MAX_CGROUP_TICK_BYTES)
+}
+
+fn read_cgroup_tick_with_budgets(
+    roots: &Roots,
+    dir_budget: usize,
+    read_budget: usize,
+) -> Option<(RawCgroupTick, usize)> {
     let mut buf = Vec::with_capacity(8 * 1024);
     read_capped_into(roots.proc.join("uptime"), &mut buf)?;
     let mut tick = CgroupTickBuilder::new(&String::from_utf8_lossy(&buf))?;
@@ -388,40 +438,74 @@ fn read_cgroup_tick(roots: &Roots) -> Option<RawCgroupTick> {
         tick.host_net(&text);
     }
 
+    let (dirs, mut omitted) = cgroup_dirs(&roots.cgroup, dir_budget);
+    let mut by_owner: HashMap<ScanOwner, VecDeque<(usize, Vec<OsString>, String)>> = HashMap::new();
+    for (order_idx, segs) in dirs.into_iter().enumerate() {
+        let rel = rel_path(&segs);
+        let owner = cgroup_owner(&rel);
+        by_owner
+            .entry(owner)
+            .or_default()
+            .push_back((order_idx, segs, rel));
+    }
+    let mut by_bytes: BTreeSet<(usize, ScanOwner)> =
+        by_owner.keys().cloned().map(|owner| (0, owner)).collect();
+
     let mut seen_pids = HashSet::new();
-    for segs in cgroup_dirs(&roots.cgroup) {
-        if total >= MAX_CGROUP_TICK_BYTES {
+    let mut order_by_id: HashMap<CgroupId, usize> = HashMap::new();
+    while total < read_budget {
+        let Some((owner_bytes, owner)) = by_bytes.pop_first() else {
             break;
-        }
-        let dir = segs.iter().fold(roots.cgroup.clone(), |p, s| p.join(s));
-        if !dir.join("cpu.stat").is_file() {
+        };
+        let Some(queue) = by_owner.get_mut(&owner) else {
             continue;
-        }
-        let first_pid = read_capped_into(dir.join("cgroup.procs"), &mut buf).and_then(|()| {
-            let end = buf.iter().position(|&b| b == b'\n')?;
-            std::str::from_utf8(&buf[..end]).ok()?.parse::<u32>().ok()
-        });
-        if let Some(pid) = first_pid.filter(|&pid| seen_pids.insert(pid)) {
-            if host_ns.is_some() {
-                if let Some(ns) = netns(roots, pid) {
-                    tick.netns(pid, &ns);
+        };
+        let Some((order_idx, segs, rel)) = queue.pop_front() else {
+            continue;
+        };
+        let before = total;
+        let dir = segs.iter().fold(roots.cgroup.clone(), |p, s| p.join(s));
+        if dir.join("cpu.stat").is_file() {
+            let first_pid = read_capped_into(dir.join("cgroup.procs"), &mut buf).and_then(|()| {
+                let end = buf.iter().position(|&b| b == b'\n')?;
+                std::str::from_utf8(&buf[..end]).ok()?.parse::<u32>().ok()
+            });
+            if let Some(pid) = first_pid.filter(|&pid| seen_pids.insert(pid)) {
+                if host_ns.is_some() {
+                    if let Some(ns) = netns(roots, pid) {
+                        tick.netns(pid, &ns);
+                    }
+                }
+                let path = roots.proc.join(format!("{pid}/net/dev"));
+                if let Some(text) = read_text(&path, &mut buf, &mut total) {
+                    tick.pid_net(pid, &text);
                 }
             }
-            let path = roots.proc.join(format!("{pid}/net/dev"));
-            if let Some(text) = read_text(&path, &mut buf, &mut total) {
-                tick.pid_net(pid, &text);
+            order_by_id.insert(canonical_cgroup_id(&rel), order_idx);
+            for file in CGROUP_FILES {
+                if let Some(text) = read_text(&dir.join(file), &mut buf, &mut total) {
+                    total += rel.len() + file.len();
+                    tick.cgroup_file(&rel, file, &text);
+                }
             }
         }
-        let rel: Vec<_> = segs.iter().map(|s| s.to_string_lossy()).collect();
-        let rel = rel.join("/");
-        for file in CGROUP_FILES {
-            if let Some(text) = read_text(&dir.join(file), &mut buf, &mut total) {
-                total += rel.len() + file.len();
-                tick.cgroup_file(&rel, file, &text);
+        let spent = total - before;
+        if !queue.is_empty() {
+            by_bytes.insert((owner_bytes.saturating_add(spent), owner));
+        }
+    }
+    for queue in by_owner.into_values() {
+        for (_, _, rel) in queue {
+            if classify_cgroup(&rel).is_some() {
+                omitted += 1;
             }
         }
     }
-    Some(tick.finish())
+
+    let mut tick = tick.finish();
+    tick.cgroups
+        .sort_unstable_by_key(|c| order_by_id.get(&c.id).copied().unwrap_or(usize::MAX));
+    Some((tick, omitted))
 }
 
 /// Encodes `items` within `limit` payload bytes; if they exceed it, sorts busiest first
@@ -548,13 +632,19 @@ impl Scanner for ProcessScanner {
 #[derive(Debug)]
 struct CgroupSnapshot {
     tick: RawCgroupTick,
+    #[allow(dead_code)] // Reported in protocol 2.
+    omitted: usize,
     baseline: Arc<CgroupBaseline>,
 }
 
 fn take_cgroup_snapshot(roots: &Roots) -> Option<CgroupSnapshot> {
-    let tick = read_cgroup_tick(roots)?;
+    let (tick, omitted) = read_cgroup_tick(roots)?;
     let baseline = Arc::new(CgroupBaseline::new(&tick));
-    Some(CgroupSnapshot { tick, baseline })
+    Some(CgroupSnapshot {
+        tick,
+        omitted,
+        baseline,
+    })
 }
 
 /// One client's cgroup scan.
@@ -1015,6 +1105,79 @@ mod tests {
         assert_eq!(via_baseline, diff_processes(&first, &second));
         let p201 = via_baseline.iter().find(|p| p.pid == 201).expect("pid 201");
         assert!((p201.cpu_pct - 50.0).abs() < 1e-9, "{p201:?}");
+    }
+
+    #[test]
+    fn cgroup_dir_and_read_budgets_share_between_owners_and_ignore_slices() {
+        fn depth_key(id: &str) -> (usize, &str) {
+            (id.matches('/').count(), id)
+        }
+
+        let t = Tree::new("cg-budgets");
+        t.write("proc/uptime", b"100.00 0.00\n");
+
+        // Large shallow subtree under one container, including unclassified slices and a monitor.
+        t.cgroup("lxc.payload.big", None, 1);
+        t.cgroup("lxc.monitor.big", None, 1);
+        for i in 0..80_u32 {
+            t.cgroup(&format!("lxc.payload.big/u{i:03}.service"), None, 1);
+        }
+        for i in 0..30_u32 {
+            t.cgroup(&format!("lxc.payload.big/s{i:03}.slice"), None, 1);
+        }
+        // Small other owners at depth 1 and 2.
+        let other_owners = [
+            "system.slice/small.service",
+            "user.slice/user-1001.slice/user@1001.service",
+            "docker/bbbbbbbbbbbbbbbb",
+        ];
+        for rel in other_owners {
+            t.cgroup(rel, None, 1);
+        }
+        // Total classified: lxc.payload.big (1) + 80 u*.service + 3 other_owners = 84.
+        let total_classified = 84;
+        let roots = t.roots();
+
+        // 1) Directory budget tight, read budget large.
+        let (tick_dir, omitted_dir) =
+            read_cgroup_tick_with_budgets(&roots, 4 * 1024, MAX_CGROUP_TICK_BYTES).expect("dir");
+        let kept_dir: Vec<&str> = tick_dir.cgroups.iter().map(|c| c.id.as_str()).collect();
+        let classified_dir = kept_dir
+            .iter()
+            .filter(|id| classify_cgroup(id).is_some())
+            .count();
+        assert_eq!(classified_dir + omitted_dir, total_classified);
+        assert!(omitted_dir > 20, "omitted_dir={omitted_dir}");
+        for rel in other_owners {
+            assert!(
+                kept_dir.contains(&format!("/{rel}").as_str()),
+                "dir budget lost {rel}"
+            );
+        }
+        // Output stays in shallow-first directory order.
+        assert!(kept_dir
+            .windows(2)
+            .all(|w| depth_key(w[0]) <= depth_key(w[1])));
+
+        // 2) Directory budget large, read budget tight.
+        let (tick_read, omitted_read) =
+            read_cgroup_tick_with_budgets(&roots, MAX_CGROUP_DIRS_BYTES, 6 * 1024).expect("read");
+        let kept_read: Vec<&str> = tick_read.cgroups.iter().map(|c| c.id.as_str()).collect();
+        let classified_read = kept_read
+            .iter()
+            .filter(|id| classify_cgroup(id).is_some())
+            .count();
+        assert_eq!(classified_read + omitted_read, total_classified);
+        assert!(omitted_read > 20, "omitted_read={omitted_read}");
+        for rel in other_owners {
+            assert!(
+                kept_read.contains(&format!("/{rel}").as_str()),
+                "read budget lost {rel}"
+            );
+        }
+        assert!(kept_read
+            .windows(2)
+            .all(|w| depth_key(w[0]) <= depth_key(w[1])));
     }
 
     fn decode_msg(frame: &[u8]) -> Msg {
