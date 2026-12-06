@@ -2835,12 +2835,13 @@ fn cgroup_io_total(cg: &CgroupSample) -> f64 {
     r + w
 }
 
-fn format_cgroup_net(kind: CgroupKind, net: &CgroupNet) -> String {
+fn format_cgroup_net(kind: CgroupKind, net: &CgroupNet, no_rate: bool) -> String {
     match net {
         CgroupNet::Host => "host".to_owned(),
         // Only container rows are expected to have a network namespace of their own.
         CgroupNet::Unreadable if is_container_kind(kind) => "n/a".to_owned(),
         CgroupNet::Unreadable => "-".to_owned(),
+        CgroupNet::Isolated { .. } if no_rate => ui::NO_RATE.to_owned(),
         CgroupNet::Isolated {
             rx_bytes_per_sec,
             tx_bytes_per_sec,
@@ -3277,20 +3278,32 @@ fn render_container_row_line<'a>(
     let sel_bg = tc(theme.border, truecolor);
 
     let cg = row.cg;
+    let no_rate = state
+        .nodes
+        .get(row.node)
+        .is_some_and(|v| v.cgroups_no_rates.contains(&cg.id));
     let cpu_pct = if cg.cpu_pct.is_finite() {
         cg.cpu_pct.clamp(0.0, 9999.9)
     } else {
         0.0
     };
-    let cpu_s = ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6);
+    let cpu_s = if no_rate {
+        ui::fit_right(ui::NO_RATE, 6)
+    } else {
+        ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6)
+    };
     let key: (&NodeId, &CgroupId) = (row.node, &cg.id);
     let spark_s = format_sparkline(state.cgroup_history.get(&key as &dyn CgroupKey), spark_w);
     let mem_s = ui::fit_right(&ui::bytes(cg.mem_bytes), 9);
-    let io_s = ui::fit_right(
-        &ui::rate_pair(cg.io_read_bytes_per_sec, cg.io_write_bytes_per_sec),
-        RATE_PAIR_W,
-    );
-    let net_s = ui::fit_right(&format_cgroup_net(cg.kind, &cg.net), RATE_PAIR_W);
+    let io_s = if no_rate {
+        ui::fit_right(ui::NO_RATE, RATE_PAIR_W)
+    } else {
+        ui::fit_right(
+            &ui::rate_pair(cg.io_read_bytes_per_sec, cg.io_write_bytes_per_sec),
+            RATE_PAIR_W,
+        )
+    };
+    let net_s = ui::fit_right(&format_cgroup_net(cg.kind, &cg.net, no_rate), RATE_PAIR_W);
     let pids_s = format!("{:>5}", cg.pids);
     let display_name: Cow<'_, str> = if row.indent.is_empty() {
         Cow::Borrowed(cg.name.as_str())
@@ -3301,7 +3314,17 @@ fn render_container_row_line<'a>(
     let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
 
     let node_color = state.node_color(row.node, row.node_idx);
-    let cpu_color = theme.gradient_color(cpu_pct.min(100.0), truecolor);
+    let cpu_style = if no_rate {
+        muted_style
+    } else {
+        Style::default().fg(theme.gradient_color(cpu_pct.min(100.0), truecolor))
+    };
+    let io_style = if no_rate { muted_style } else { fg_style };
+    let net_style = if no_rate && matches!(cg.net, CgroupNet::Isolated { .. }) {
+        muted_style
+    } else {
+        fg_style
+    };
 
     let apply_sel = |style: Style| {
         if is_selected {
@@ -3318,18 +3341,15 @@ fn render_container_row_line<'a>(
         ),
         Span::styled(format!("{kind_s} "), apply_sel(muted_style)),
         Span::styled(format!("{name_s} "), apply_sel(fg_style)),
-        Span::styled(
-            format!("{cpu_s} "),
-            apply_sel(Style::default().fg(cpu_color)),
-        ),
+        Span::styled(format!("{cpu_s} "), apply_sel(cpu_style)),
         Span::styled(
             format!("{spark_s} "),
             apply_sel(Style::default().fg(tc(theme.cpu_line, truecolor))),
         ),
-        Span::styled(
-            format!("{mem_s} {io_s} {net_s} {pids_s}"),
-            apply_sel(fg_style),
-        ),
+        Span::styled(format!("{mem_s} "), apply_sel(fg_style)),
+        Span::styled(format!("{io_s} "), apply_sel(io_style)),
+        Span::styled(format!("{net_s} "), apply_sel(net_style)),
+        Span::styled(pids_s, apply_sel(fg_style)),
     ])
 }
 
@@ -3500,12 +3520,20 @@ fn render_side_container_row_line<'a>(
     skin: &Skin<'_>,
 ) -> Line<'a> {
     let cg = row.cg;
+    let no_rate = state
+        .nodes
+        .get(row.node)
+        .is_some_and(|v| v.cgroups_no_rates.contains(&cg.id));
     let cpu_pct = if cg.cpu_pct.is_finite() {
         cg.cpu_pct.clamp(0.0, 9999.9)
     } else {
         0.0
     };
-    let cpu_s = ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6);
+    let cpu_s = if no_rate {
+        ui::fit_right(ui::NO_RATE, 6)
+    } else {
+        ui::fit_right(&ui::pct_unbounded(cg.cpu_pct), 6)
+    };
     let mem_s = ui::fit_right(&ui::bytes(cg.mem_bytes), 9);
     let display_name: Cow<'_, str> = if row.indent.is_empty() {
         Cow::Borrowed(cg.name.as_str())
@@ -3514,9 +3542,13 @@ fn render_side_container_row_line<'a>(
     };
     let name_s = ui::fit(&display_name, name_w);
     let kind_s = format!("{:<6}", cgroup_kind_label(cg.kind));
-    let cpu_color = state
-        .theme
-        .gradient_color(cpu_pct.min(100.0), state.truecolor);
+    let cpu_style = if no_rate {
+        skin.muted()
+    } else {
+        Style::default().fg(state
+            .theme
+            .gradient_color(cpu_pct.min(100.0), state.truecolor))
+    };
 
     let mut spans = Vec::with_capacity(5);
     if show_node_col {
@@ -3528,10 +3560,7 @@ fn render_side_container_row_line<'a>(
     }
     spans.push(Span::styled(format!("{kind_s} "), skin.muted()));
     spans.push(Span::styled(format!("{name_s} "), skin.fg()));
-    spans.push(Span::styled(
-        format!("{cpu_s} "),
-        Style::default().fg(cpu_color),
-    ));
+    spans.push(Span::styled(format!("{cpu_s} "), cpu_style));
     spans.push(Span::styled(mem_s, skin.fg()));
     Line::from(spans)
 }

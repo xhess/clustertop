@@ -33,7 +33,7 @@ use ct_collect::{
     process_owner, CgroupBaseline, CgroupTickBuilder, Pool, ProcBaseline, ProcTickBuilder,
     RawCgroupTick, RawProcTick, ScanOwner,
 };
-use ct_proto::{encode_frame, encoded_size, CgroupId, CgroupSample, Msg, ProcessSample, WireError};
+use ct_proto::{encode_frame, encoded_size, CgroupId, CgroupSample, Msg, ProcessSample};
 
 use crate::collector::{read_capped_into, read_up_to};
 
@@ -56,8 +56,10 @@ const MAX_PASSWD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SCAN_FRAME_BYTES: usize = 512 * 1024;
 const _: () = assert!(crate::MAX_CLIENTS * MAX_SCAN_FRAME_BYTES <= 16 * 1024 * 1024);
 
-/// Bytes reserved inside a scan frame for the message tag and list length.
-const FRAME_OVERHEAD_BYTES: usize = 16;
+/// Bytes reserved inside a scan frame for the message tag, counts and list lengths.
+const FRAME_OVERHEAD_BYTES: usize = 24;
+/// Worst-case varint bytes reserved per flagged index in `CgroupList::no_rates`.
+const NO_RATE_INDEX_BYTES: usize = 5;
 
 /// Upper bound for one process tick in memory (roughly 5 000 ordinary processes).
 const MAX_PROC_TICK_BYTES: usize = 1024 * 1024;
@@ -508,38 +510,35 @@ fn read_cgroup_tick_with_budgets(
     Some((tick, omitted))
 }
 
-/// Encodes `items` within `limit` payload bytes; if they exceed it, sorts busiest first
-/// and shares the budget max-min fairly between owners so the largest owner loses its
-/// least busy entries first. Returns the frame and the number of omitted entries.
-fn encode_capped<T>(
+/// Selects entries within `budget` bytes; if they exceed it, sorts busiest first and
+/// shares `budget` max-min fairly between owners so the largest owner loses its least
+/// busy entries first. Returns `(survivors, omitted)`.
+fn select_capped<T>(
     mut items: Vec<T>,
-    limit: usize,
-    wrap: fn(Vec<T>) -> Msg,
+    budget: usize,
     busiest_first: fn(&T, &T) -> Ordering,
     owner: fn(&T) -> ScanOwner,
-    item_size: fn(&T) -> Result<usize, WireError>,
-) -> Option<(Vec<u8>, usize)> {
+    mut item_cost: impl FnMut(&T) -> Option<usize>,
+) -> Option<(Vec<T>, usize)> {
     let total_len = items.len();
-    let item_budget = limit.saturating_sub(FRAME_OVERHEAD_BYTES);
     let mut fits = true;
     let mut sum = 0_usize;
     for item in &items {
-        sum = sum.saturating_add(item_size(item).ok()?);
-        if sum > item_budget {
+        sum = sum.saturating_add(item_cost(item)?);
+        if sum > budget {
             fits = false;
             break;
         }
     }
     if fits {
-        let frame = encode_frame(&wrap(items)).ok()?;
-        return (frame.len() <= 4 + limit).then_some((frame, 0));
+        return Some((items, 0));
     }
 
     items.sort_by(busiest_first);
-    let mut pool = Pool::new(item_budget);
+    let mut pool = Pool::new(budget);
     let mut keep = vec![false; items.len()];
     for (idx, (item, seq)) in items.iter().zip(0_u32..).enumerate() {
-        let cost = item_size(item).ok()?;
+        let cost = item_cost(item)?;
         keep[idx] = true;
         for dropped in pool.add(owner(item), seq, cost) {
             keep[dropped as usize] = false;
@@ -548,48 +547,95 @@ fn encode_capped<T>(
     let mut keep = keep.into_iter();
     items.retain(|_| keep.next().unwrap_or(false));
     let omitted = total_len - items.len();
-    let frame = encode_frame(&wrap(items)).ok()?;
-    (frame.len() <= 4 + limit).then_some((frame, omitted))
+    Some((items, omitted))
 }
 
 fn busier(a: (f64, u64), b: (f64, u64)) -> Ordering {
     b.0.total_cmp(&a.0).then(b.1.cmp(&a.1))
 }
 
-fn process_frame(samples: Vec<ProcessSample>) -> Option<(Vec<u8>, usize)> {
-    encode_capped(
+fn process_frame(
+    samples: Vec<ProcessSample>,
+    scan_omitted: usize,
+    proto: u32,
+) -> Option<(Vec<u8>, usize)> {
+    let budget = MAX_SCAN_FRAME_BYTES.saturating_sub(FRAME_OVERHEAD_BYTES);
+    let (kept, frame_omitted) = select_capped(
         samples,
-        MAX_SCAN_FRAME_BYTES,
-        Msg::Processes,
+        budget,
         |a, b| busier((a.cpu_pct, a.mem_bytes), (b.cpu_pct, b.mem_bytes)),
         |p| process_owner(p.uid, p.cgroup.as_ref().map(CgroupId::as_str)),
-        encoded_size,
-    )
+        |p| encoded_size(p).ok(),
+    )?;
+    let total_omitted = scan_omitted.saturating_add(frame_omitted);
+    let msg = if proto >= 2 {
+        Msg::ProcessList {
+            processes: kept,
+            omitted: u32::try_from(total_omitted).unwrap_or(u32::MAX),
+        }
+    } else {
+        Msg::Processes(kept)
+    };
+    let frame = encode_frame(&msg).ok()?;
+    (frame.len() <= 4 + MAX_SCAN_FRAME_BYTES).then_some((frame, total_omitted))
 }
 
-fn cgroup_frame(samples: Vec<CgroupSample>) -> Option<(Vec<u8>, usize)> {
-    encode_capped(
+fn cgroup_frame(
+    samples: Vec<CgroupSample>,
+    no_rate_ids: &HashSet<CgroupId>,
+    scan_omitted: usize,
+    proto: u32,
+) -> Option<(Vec<u8>, usize)> {
+    let budget = MAX_SCAN_FRAME_BYTES.saturating_sub(FRAME_OVERHEAD_BYTES);
+    let (kept, frame_omitted) = select_capped(
         samples,
-        MAX_SCAN_FRAME_BYTES,
-        Msg::Cgroups,
+        budget,
         |a, b| busier((a.cpu_pct, a.mem_bytes), (b.cpu_pct, b.mem_bytes)),
         |c| cgroup_owner(c.id.as_str()),
-        encoded_size,
-    )
+        |c| {
+            let base = encoded_size(c).ok()?;
+            let flag = if proto >= 2 && no_rate_ids.contains(&c.id) {
+                NO_RATE_INDEX_BYTES
+            } else {
+                0
+            };
+            Some(base.saturating_add(flag))
+        },
+    )?;
+    let total_omitted = scan_omitted.saturating_add(frame_omitted);
+    let msg = if proto >= 2 {
+        let no_rates = kept
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| no_rate_ids.contains(&c.id))
+            .filter_map(|(i, _)| u32::try_from(i).ok())
+            .collect();
+        Msg::CgroupList {
+            cgroups: kept,
+            omitted: u32::try_from(total_omitted).unwrap_or(u32::MAX),
+            no_rates,
+        }
+    } else {
+        Msg::Cgroups(kept)
+    };
+    let frame = encode_frame(&msg).ok()?;
+    (frame.len() <= 4 + MAX_SCAN_FRAME_BYTES).then_some((frame, total_omitted))
 }
 
 /// One client's process scan.
 #[derive(Debug)]
 pub(crate) struct ProcessScanner {
     source: Arc<ScanSource>,
+    proto: u32,
     prev: Option<ProcBaseline>,
     waiting_since: Option<Instant>,
 }
 
 impl ProcessScanner {
-    pub(crate) fn new(source: Arc<ScanSource>) -> Self {
+    pub(crate) fn new(source: Arc<ScanSource>, proto: u32) -> Self {
         Self {
             source,
+            proto,
             prev: None,
             waiting_since: None,
         }
@@ -624,7 +670,11 @@ impl Scanner for ProcessScanner {
         let snapshot = ready!(self.snapshot(shared_age(interval)));
         let source = Arc::clone(&self.source);
         let _one_at_a_time = lock(&source.work);
-        Poll::Ready(snapshot.and_then(|cur| process_frame(self.samples(&cur.0)).map(|(f, _)| f)))
+        Poll::Ready(
+            snapshot.and_then(|cur| {
+                process_frame(self.samples(&cur.0), cur.1, self.proto).map(|(f, _)| f)
+            }),
+        )
     }
 }
 
@@ -632,7 +682,6 @@ impl Scanner for ProcessScanner {
 #[derive(Debug)]
 struct CgroupSnapshot {
     tick: RawCgroupTick,
-    #[allow(dead_code)] // Reported in protocol 2.
     omitted: usize,
     baseline: Arc<CgroupBaseline>,
 }
@@ -651,14 +700,16 @@ fn take_cgroup_snapshot(roots: &Roots) -> Option<CgroupSnapshot> {
 #[derive(Debug)]
 pub(crate) struct CgroupScanner {
     source: Arc<ScanSource>,
+    proto: u32,
     prev: Option<Arc<CgroupBaseline>>,
     waiting_since: Option<Instant>,
 }
 
 impl CgroupScanner {
-    pub(crate) fn new(source: Arc<ScanSource>) -> Self {
+    pub(crate) fn new(source: Arc<ScanSource>, proto: u32) -> Self {
         Self {
             source,
+            proto,
             prev: None,
             waiting_since: None,
         }
@@ -675,14 +726,14 @@ impl CgroupScanner {
         Poll::Ready(snapshot)
     }
 
-    /// Samples of `cur` against the previous run.
-    fn samples(&mut self, cur: &CgroupSnapshot) -> Vec<CgroupSample> {
-        let samples = match &self.prev {
+    /// Samples of `cur` against the previous run, plus IDs without previous values.
+    fn samples(&mut self, cur: &CgroupSnapshot) -> (Vec<CgroupSample>, HashSet<CgroupId>) {
+        let result = match &self.prev {
             Some(prev) => prev.diff(&cur.tick),
-            None => diff_cgroups(&cur.tick, &cur.tick),
+            None => (diff_cgroups(&cur.tick, &cur.tick), HashSet::new()),
         };
         self.prev = Some(Arc::clone(&cur.baseline));
-        samples
+        result
     }
 }
 
@@ -693,7 +744,10 @@ impl Scanner for CgroupScanner {
         let snapshot = ready!(self.snapshot(shared_age(interval)));
         let source = Arc::clone(&self.source);
         let _one_at_a_time = lock(&source.work);
-        Poll::Ready(snapshot.and_then(|cur| cgroup_frame(self.samples(&cur)).map(|(f, _)| f)))
+        Poll::Ready(snapshot.and_then(|cur| {
+            let (samples, no_rates) = self.samples(&cur);
+            cgroup_frame(samples, &no_rates, cur.omitted, self.proto).map(|(f, _)| f)
+        }))
     }
 }
 
@@ -800,7 +854,7 @@ mod tests {
             panic!("nobody else is scanning");
         };
         let snapshot = snapshot?;
-        Some(scan.samples(&snapshot))
+        Some(scan.samples(&snapshot).0)
     }
 
     fn auxv(pairs: &[(usize, usize)]) -> Vec<u8> {
@@ -831,7 +885,7 @@ mod tests {
         // Exited between readdir and read: no stat file.
         fs::create_dir_all(t.0.join("proc/11")).expect("empty pid dir");
 
-        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(t.roots())));
+        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(t.roots())), 2);
         let first = processes(&mut scan).expect("first");
         assert_eq!(
             first.iter().map(|p| p.pid).collect::<Vec<_>>(),
@@ -875,7 +929,7 @@ mod tests {
 
         let roots = t.roots();
         assert!(roots.has_cgroups());
-        let mut scan = CgroupScanner::new(Arc::new(ScanSource::new(roots)));
+        let mut scan = CgroupScanner::new(Arc::new(ScanSource::new(roots)), 2);
         let first = cgroups(&mut scan).expect("first");
         let ids: Vec<&str> = first.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
@@ -920,7 +974,7 @@ mod tests {
             t.cgroup(&format!("system.slice/{name}"), None, 7);
         }
 
-        let mut scan = CgroupScanner::new(Arc::new(ScanSource::new(t.roots())));
+        let mut scan = CgroupScanner::new(Arc::new(ScanSource::new(t.roots())), 2);
         let Poll::Ready(Some(snapshot)) = scan.snapshot(Duration::ZERO) else {
             panic!("no snapshot");
         };
@@ -945,7 +999,7 @@ mod tests {
         t.write("proc/10/cgroup", b"0::/system.slice/x.service\r\n");
         let source = Arc::new(ScanSource::new(t.roots()));
 
-        let mut scan = CgroupScanner::new(Arc::clone(&source));
+        let mut scan = CgroupScanner::new(Arc::clone(&source), 2);
         let Poll::Ready(Some(snapshot)) = scan.snapshot(Duration::ZERO) else {
             panic!("no snapshot");
         };
@@ -969,7 +1023,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let mut procs = ProcessScanner::new(source);
+        let mut procs = ProcessScanner::new(source, 2);
         let samples = processes(&mut procs).expect("processes");
         assert_eq!(
             samples[0].cgroup.as_ref().map(ct_proto::CgroupId::as_str),
@@ -984,8 +1038,8 @@ mod tests {
         t.process(10, 100, b"app");
         let source = Arc::new(ScanSource::new(t.roots()));
         let minute = Duration::from_secs(60);
-        let mut a = ProcessScanner::new(Arc::clone(&source));
-        let mut b = ProcessScanner::new(Arc::clone(&source));
+        let mut a = ProcessScanner::new(Arc::clone(&source), 2);
+        let mut b = ProcessScanner::new(Arc::clone(&source), 2);
         processes_within(&mut a, minute).expect("a");
         t.process(11, 0, b"later");
         let seen = processes_within(&mut b, minute).expect("b");
@@ -1008,8 +1062,8 @@ mod tests {
         t.write("proc/uptime", b"100.00 0.00\n");
         t.cgroup("system.slice/app.service", None, 7);
         let source = Arc::new(ScanSource::new(t.roots()));
-        let mut a = CgroupScanner::new(Arc::clone(&source));
-        let mut b = CgroupScanner::new(source);
+        let mut a = CgroupScanner::new(Arc::clone(&source), 2);
+        let mut b = CgroupScanner::new(source, 2);
         for scan in [&mut a, &mut b] {
             let Poll::Ready(Some(snapshot)) = scan.snapshot(Duration::from_secs(60)) else {
                 panic!("no snapshot");
@@ -1028,14 +1082,14 @@ mod tests {
         let roots = t.roots();
         assert!(!roots.has_processes());
         assert!(!roots.has_cgroups());
-        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(roots)));
+        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(roots)), 2);
         assert_eq!(scan.frame(Duration::from_secs(1)), Poll::Ready(None));
     }
 
     #[test]
     fn local_proc_yields_this_process() {
         let me = std::process::id();
-        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(Roots::default())));
+        let mut scan = ProcessScanner::new(Arc::new(ScanSource::new(Roots::default())), 2);
         let procs = processes(&mut scan).expect("scan");
         let p = procs.iter().find(|p| p.pid == me).expect("own pid");
         assert!(p.mem_bytes > 0);
@@ -1229,11 +1283,16 @@ mod tests {
         let samples: Vec<ProcessSample> = (0..10_000_u32)
             .map(|pid| make_proc(pid, 0, f64::from(pid), 1, None))
             .collect();
-        let (frame, omitted) = process_frame(samples).expect("frame");
-        let Msg::Processes(kept) = decode_msg(&frame) else {
-            panic!("expected Processes");
+        let (frame, omitted) = process_frame(samples, 0, 2).expect("frame");
+        let Msg::ProcessList {
+            processes: kept,
+            omitted: wire_omitted,
+        } = decode_msg(&frame)
+        else {
+            panic!("expected ProcessList");
         };
         assert!(!kept.is_empty() && omitted > 0);
+        assert_eq!(wire_omitted as usize, omitted);
         assert_eq!(kept.len() + omitted, 10_000);
         assert_eq!(kept[0].pid, 9_999);
         // One stalled frame per client must fit well within `MemoryMax=64M`.
@@ -1250,13 +1309,18 @@ mod tests {
             samples.push(make_proc(pid, 1001, 0.0, 1, None));
         }
 
-        let (frame, omitted) = process_frame(samples).expect("frame");
+        let (frame, omitted) = process_frame(samples, 7, 2).expect("frame");
         assert!(frame.len() <= 4 + MAX_SCAN_FRAME_BYTES, "{}", frame.len());
-        let Msg::Processes(kept) = decode_msg(&frame) else {
-            panic!("expected Processes");
+        let Msg::ProcessList {
+            processes: kept,
+            omitted: wire_omitted,
+        } = decode_msg(&frame)
+        else {
+            panic!("expected ProcessList");
         };
-        assert_eq!(kept.len() + omitted, 5_005);
-        assert!(omitted > 0);
+        assert_eq!(wire_omitted as usize, omitted);
+        assert_eq!(kept.len() + (omitted - 7), 5_005);
+        assert!(omitted > 7);
 
         // All 5 idle processes of UID 1001 survive.
         let other: Vec<u32> = kept
@@ -1314,10 +1378,13 @@ mod tests {
             ));
         }
 
-        let (frame, omitted) = process_frame(samples).expect("frame");
+        let (frame, omitted) = process_frame(samples, 0, 2).expect("frame");
         assert!(frame.len() <= 4 + MAX_SCAN_FRAME_BYTES, "{}", frame.len());
-        let Msg::Processes(kept) = decode_msg(&frame) else {
-            panic!("expected Processes");
+        let Msg::ProcessList {
+            processes: kept, ..
+        } = decode_msg(&frame)
+        else {
+            panic!("expected ProcessList");
         };
         assert_eq!(kept.len() + omitted, 6_005);
         assert!(omitted > 3_000, "omitted={omitted}");
@@ -1353,14 +1420,27 @@ mod tests {
         for (id, kind) in small {
             samples.push(make_cgroup(id, kind, 0.0, 1));
         }
+        let no_rate_ids: HashSet<CgroupId> = [
+            CgroupId::new("/system.slice/small.service"),
+            CgroupId::new("/lxc.payload.big/system.slice/u3999.service"),
+            CgroupId::new("/lxc.payload.big/system.slice/u0000.service"),
+        ]
+        .into_iter()
+        .collect();
 
-        let (frame, omitted) = cgroup_frame(samples).expect("frame");
+        let (frame, omitted) = cgroup_frame(samples, &no_rate_ids, 9, 2).expect("frame");
         assert!(frame.len() <= 4 + MAX_SCAN_FRAME_BYTES, "{}", frame.len());
-        let Msg::Cgroups(kept) = decode_msg(&frame) else {
-            panic!("expected Cgroups");
+        let Msg::CgroupList {
+            cgroups: kept,
+            omitted: wire_omitted,
+            no_rates,
+        } = decode_msg(&frame)
+        else {
+            panic!("expected CgroupList");
         };
-        assert_eq!(kept.len() + omitted, 4_004);
-        assert!(omitted > 0);
+        assert_eq!(wire_omitted as usize, omitted);
+        assert_eq!(kept.len() + (omitted - 9), 4_004);
+        assert!(omitted > 9);
 
         let kept_ids: HashSet<&str> = kept.iter().map(|c| c.id.as_str()).collect();
         for (id, _) in small {
@@ -1372,6 +1452,63 @@ mod tests {
             "/lxc.payload.big/system.slice/u3999.service"
         );
         assert!(!kept_ids.contains("/lxc.payload.big/system.slice/u0000.service"));
+
+        // `no_rates` is ascending and names exactly the surviving flagged rows after the sort.
+        assert!(no_rates.windows(2).all(|w| w[0] < w[1]));
+        let flagged_ids: HashSet<&str> = no_rates
+            .iter()
+            .map(|&i| kept[i as usize].id.as_str())
+            .collect();
+        assert_eq!(
+            flagged_ids,
+            HashSet::from([
+                "/lxc.payload.big/system.slice/u3999.service",
+                "/system.slice/small.service",
+            ])
+        );
+    }
+
+    #[test]
+    fn v1_scanners_build_v1_variants_even_when_entries_were_omitted() {
+        let procs = vec![make_proc(1, 1000, 1.0, 100, None)];
+        let (p_frame, p_omitted) = process_frame(procs, 5, 1).expect("v1 proc frame");
+        assert_eq!(p_omitted, 5);
+        let mut dec = FrameDecoder::new();
+        dec.set_protocol(1);
+        dec.push(&p_frame);
+        assert!(matches!(dec.next_msg(), Ok(Some(Msg::Processes(_)))));
+
+        let cgs = vec![make_cgroup(
+            "/system.slice/a.service",
+            CgroupKind::SystemdUnit,
+            0.0,
+            100,
+        )];
+        let no_rates = HashSet::from([CgroupId::new("/system.slice/a.service")]);
+        let (c_frame, c_omitted) = cgroup_frame(cgs, &no_rates, 3, 1).expect("v1 cg frame");
+        assert_eq!(c_omitted, 3);
+        dec.push(&c_frame);
+        assert!(matches!(dec.next_msg(), Ok(Some(Msg::Cgroups(_)))));
+    }
+
+    #[test]
+    fn first_cgroup_scan_flags_no_rows_without_rates() {
+        let t = Tree::new("first-cg-scan");
+        t.write("proc/uptime", b"100.00 0.00\n");
+        t.cgroup("system.slice/a.service", None, 10);
+        let source = Arc::new(ScanSource::new(t.roots()));
+        let mut scan = CgroupScanner::new(source, 2);
+        let Poll::Ready(Some(frame)) = scan.frame(Duration::from_secs(1)) else {
+            panic!("expected frame");
+        };
+        let Msg::CgroupList {
+            cgroups, no_rates, ..
+        } = decode_msg(&frame)
+        else {
+            panic!("expected CgroupList");
+        };
+        assert_eq!(cgroups.len(), 1);
+        assert_eq!(no_rates, Vec::<u32>::new());
     }
 
     #[test]
@@ -1386,7 +1523,7 @@ mod tests {
             format!("{filler}user-a:x:1000:1000::/:/bin/sh\n").as_bytes(),
         );
         let source = Arc::new(ScanSource::new(t.roots()));
-        let mut scan = ProcessScanner::new(Arc::clone(&source));
+        let mut scan = ProcessScanner::new(Arc::clone(&source), 2);
         assert_eq!(processes(&mut scan).expect("scan")[0].user, "user-a");
 
         // The limit falls right after the uid field of an unfinished line.
@@ -1412,18 +1549,18 @@ mod tests {
         assert!(made.expect("mkfifo").success());
 
         let source = Arc::new(ScanSource::new(t.roots()));
-        let mut stuck = ProcessScanner::new(Arc::clone(&source));
+        let mut stuck = ProcessScanner::new(Arc::clone(&source), 2);
         let stuck = std::thread::spawn(move || stuck.frame(Duration::from_secs(1)));
         while !lock(&source.processes.0).scanning {
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut others: Vec<ProcessScanner> = (0..31)
-            .map(|_| ProcessScanner::new(Arc::clone(&source)))
+            .map(|_| ProcessScanner::new(Arc::clone(&source), 2))
             .collect();
         for other in &mut others {
             assert_eq!(other.frame(Duration::from_secs(1)), Poll::Pending);
         }
-        let mut cgroups = CgroupScanner::new(Arc::clone(&source));
+        let mut cgroups = CgroupScanner::new(Arc::clone(&source), 2);
         assert!(matches!(
             cgroups.frame(Duration::from_secs(1)),
             Poll::Ready(Some(_))

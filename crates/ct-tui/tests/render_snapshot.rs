@@ -1227,6 +1227,7 @@ fn sample_cgroups_state() -> TuiState {
                 ),
             ],
             omitted: 0,
+            no_rates: Vec::new(),
         });
         state.apply_event(NodeEvent::Cgroups {
             node: NodeId::new("node-b"),
@@ -1259,7 +1260,10 @@ fn sample_cgroups_state() -> TuiState {
                         ifaces: Vec::new(),
                     },
                 ),
-            ], omitted: 0, });
+            ],
+            omitted: 0,
+            no_rates: Vec::new(),
+        });
     }
 
     state
@@ -1563,6 +1567,7 @@ fn containers_tab_page_up_and_page_down_navigation() {
         node: NodeId::new("node-a"),
         cgroups,
         omitted: 0,
+        no_rates: Vec::new(),
     });
     // Switch to Containers tab (index 2 for 1 node).
     state.handle_key(KeyEvent::from(KeyCode::Char('3')));
@@ -1609,6 +1614,7 @@ fn containers_selection_follows_container_across_resort() {
         node: NodeId::new("node-a"),
         cgroups,
         omitted: 0,
+        no_rates: Vec::new(),
     });
     state.handle_key(KeyEvent::from(KeyCode::Char('3')));
     state.handle_key(KeyEvent::from(KeyCode::Down));
@@ -2196,6 +2202,7 @@ fn containers_children_render_directly_under_their_parent_with_branch_glyphs() {
             ),
         ],
         omitted: 0,
+        no_rates: Vec::new(),
     });
     state.select_tab(state.containers_tab_index());
     let screen = render_to_string(&state, 140, 20);
@@ -2231,6 +2238,7 @@ fn non_container_rows_without_net_data_show_dash_not_na() {
             CgroupNet::Unreadable,
         )],
         omitted: 0,
+        no_rates: Vec::new(),
     });
     state.select_tab(state.containers_tab_index());
     let screen = render_to_string(&state, 140, 12);
@@ -2757,6 +2765,7 @@ fn overview_side_pane_containers_layout_kind_filter_and_tiny_sizes() {
         node: NodeId::new("node-a"),
         cgroups: side_pane_sample_cgroups(),
         omitted: 0,
+        no_rates: Vec::new(),
     });
 
     let buf_cg = render_to_buffer(&state, 120, 36);
@@ -2828,6 +2837,7 @@ fn overview_side_pane_toggles_watch_channels_and_clears_caches() {
             ct_proto::CgroupNet::Host,
         )],
         omitted: 0,
+        no_rates: Vec::new(),
     });
 
     // `p` while Containers side pane is active enables proc watch, stops cgroup watch, and blocks `v`.
@@ -2888,6 +2898,7 @@ fn containers_tab_title_says_how_many_cgroups_a_scan_omitted() {
             node: NodeId::new(node),
             cgroups: side_pane_sample_cgroups(),
             omitted,
+            no_rates: Vec::new(),
         });
     }
     let screen = render_to_string(&state, 140, 30);
@@ -2923,21 +2934,21 @@ fn agent_release_renders_on_overview_and_node_tab_and_marks_differences() {
             .find(|l| l.contains(id) && l.contains("agent "))
             .unwrap_or_else(|| panic!("no agent row for {id}:\n{overview}"))
     };
-    assert!(row("node-a").contains("agent 2.0.0 p1"), "{overview}");
+    assert!(row("node-a").contains("agent 2.0.0 p2"), "{overview}");
     assert!(!row("node-a").contains("≠client"), "{overview}");
     assert!(
-        row("node-b").contains("agent 1.9.0 p1 ≠client"),
+        row("node-b").contains("agent 1.9.0 p2 ≠client"),
         "{overview}"
     );
 
     state.select_tab(1);
     let tab = render_to_string(&state, 140, 30);
-    assert!(tab.contains("agent 2.0.0 p1"), "{tab}");
+    assert!(tab.contains("agent 2.0.0 p2"), "{tab}");
 
     // A difference stays visible on a narrow terminal.
     state.select_tab(2);
     let narrow = render_to_string(&state, 100, 30);
-    assert!(narrow.contains("agent 1.9.0 p1 ≠client"), "{narrow}");
+    assert!(narrow.contains("agent 1.9.0 p2 ≠client"), "{narrow}");
 }
 
 #[test]
@@ -3030,7 +3041,7 @@ fn matching_agent_is_visible_and_leaves_the_header_alone() {
         for width in 100..=190 {
             let screen = render_to_string(&with, width, 30);
             assert!(
-                screen.contains("agent 2026.11.19 p1"),
+                screen.contains("agent 2026.11.19 p2"),
                 "tab {tab} width {width}:\n{screen}"
             );
             assert!(header(&screen).contains(&load), "{width}:\n{screen}");
@@ -3257,11 +3268,13 @@ fn mouse_containers_sort_select_header_ignore_and_wheel() {
         node: NodeId::new("node-a"),
         cgroups: vec![make_cg("alpha", 40.0, 256), make_cg("beta", 15.0, 512)],
         omitted: 0,
+        no_rates: Vec::new(),
     });
     state.apply_event(NodeEvent::Cgroups {
         node: NodeId::new("node-b"),
         cgroups: vec![make_cg("gamma", 25.0, 128)],
         omitted: 0,
+        no_rates: Vec::new(),
     });
 
     let buf = render_to_buffer(&state, 120, 24);
@@ -3422,6 +3435,7 @@ fn mouse_tab_click_clears_filter_and_side_panes_handle_headers_and_wheel() {
             },
         ],
         omitted: 0,
+        no_rates: Vec::new(),
     });
     let buf = render_to_buffer(&state, 120, 30);
     let (name_x, name_y) = find_text_in_buffer(&buf, "NAME").expect("side Containers NAME header");
@@ -3477,6 +3491,7 @@ fn mouse_containers_kind_sort_header_and_toggle() {
             },
         ],
         omitted: 0,
+        no_rates: Vec::new(),
     });
     let buf = render_to_buffer(&state, 120, 24);
     let (kind_x, kind_y) = find_text_in_buffer(&buf, "KIND").expect("KIND header");
@@ -3568,5 +3583,111 @@ fn mouse_overview_panel_title_toggles_and_node_clicks() {
     assert_eq!(
         state.active_tab, 1,
         "clicking Net per-node stripe jumps to node-a tab"
+    );
+}
+
+#[test]
+fn cgroup_rows_without_rates_show_placeholder_and_sort_as_zero() {
+    let mut state = two_node_state(true);
+    state.select_tab(state.containers_tab_index());
+    let event = NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: vec![
+            make_cgroup_sample(
+                "/lxc.payload.busy",
+                ct_proto::CgroupKind::IncusLxc,
+                "busy",
+                None,
+                None,
+                25.0,
+                64,
+                (1024.0, 0.0),
+                10,
+                ct_proto::CgroupNet::Isolated {
+                    rx_bytes_per_sec: 2048.0,
+                    tx_bytes_per_sec: 0.0,
+                    ifaces: vec![],
+                },
+            ),
+            make_cgroup_sample(
+                "/lxc.payload.no-rate-iso",
+                ct_proto::CgroupKind::IncusLxc,
+                "no-rate-iso",
+                None,
+                None,
+                0.0,
+                32,
+                (0.0, 0.0),
+                5,
+                ct_proto::CgroupNet::Isolated {
+                    rx_bytes_per_sec: 0.0,
+                    tx_bytes_per_sec: 0.0,
+                    ifaces: vec![],
+                },
+            ),
+            make_cgroup_sample(
+                "/system.slice/no-rate-host.service",
+                ct_proto::CgroupKind::SystemdUnit,
+                "no-rate-host.service",
+                None,
+                None,
+                0.0,
+                16,
+                (0.0, 0.0),
+                2,
+                ct_proto::CgroupNet::Host,
+            ),
+        ],
+        omitted: 0,
+        // Includes an out-of-bounds index (99) which must be ignored.
+        no_rates: vec![1, 2, 99],
+    };
+    state.apply_event(event.clone());
+
+    let screen = render_to_string(&state, 140, 24);
+    let busy_line = screen
+        .lines()
+        .find(|l| l.contains("busy"))
+        .expect("busy row");
+    let iso_line = screen
+        .lines()
+        .find(|l| l.contains("no-rate-iso"))
+        .expect("no-rate-iso row");
+    let host_line = screen
+        .lines()
+        .find(|l| l.contains("no-rate-host.service"))
+        .expect("no-rate-host row");
+
+    assert!(busy_line.contains("25.0%"), "{busy_line}");
+    assert!(!busy_line.contains('—'), "{busy_line}");
+
+    // Isolated no-rate row shows `—` for CPU, IO, and NET (3 occurrences), never 0.0% or 0B/0B/s.
+    assert_eq!(iso_line.matches('—').count(), 3, "{iso_line}");
+    assert!(
+        !iso_line.contains("0.0%") && !iso_line.contains("0B/0B/s"),
+        "{iso_line}"
+    );
+
+    // Host-network no-rate row shows `—` for CPU and IO (2 occurrences) and keeps `host` for NET.
+    assert_eq!(host_line.matches('—').count(), 2, "{host_line}");
+    assert!(host_line.contains("host"), "{host_line}");
+    assert!(
+        !host_line.contains("0.0%") && !host_line.contains("0B/0B/s"),
+        "{host_line}"
+    );
+
+    // Overview side pane also shows `—` for CPU% on no-rate rows.
+    state.select_tab(0);
+    state.cycle_side_pane(); // Processes
+    state.cycle_side_pane(); // Containers
+    state.apply_event(event);
+    let side = render_to_string(&state, 140, 24);
+    let side_iso = side
+        .lines()
+        .find(|l| l.contains("no-rate-iso"))
+        .expect("side no-rate-iso");
+    assert!(
+        side_iso.contains('—') && !side_iso.contains("0.0%"),
+        "{side_iso}"
     );
 }

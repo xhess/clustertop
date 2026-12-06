@@ -256,6 +256,7 @@ fn state(node_count: usize, theme: Theme) -> TuiState {
                 node: id.clone(),
                 cgroups: node_cgroups(tick),
                 omitted: 0,
+                no_rates: vec![],
             });
         }
     }
@@ -513,4 +514,33 @@ fn snapshots_agents() {
         st.select_tab(2);
         snap("agents_node_b_tab", &st, w, h);
     }
+}
+
+#[test]
+fn snapshots_containers_no_rates() {
+    let mut st = state(1, Theme::btop_default());
+    let mut cgs = node_cgroups(2);
+    // Flag the Docker isolated container (index 1) and systemd unit (index 2) as having no rates.
+    for idx in [1usize, 2] {
+        cgs[idx].cpu_pct = 0.0;
+        cgs[idx].io_read_bytes_per_sec = 0.0;
+        cgs[idx].io_write_bytes_per_sec = 0.0;
+        if let CgroupNet::Isolated {
+            rx_bytes_per_sec,
+            tx_bytes_per_sec,
+            ..
+        } = &mut cgs[idx].net
+        {
+            *rx_bytes_per_sec = 0.0;
+            *tx_bytes_per_sec = 0.0;
+        }
+    }
+    st.apply_event(NodeEvent::Cgroups {
+        node: NodeId::new("node-a"),
+        cgroups: cgs,
+        omitted: 5,
+        no_rates: vec![1, 2],
+    });
+    view_containers(&mut st);
+    snap("containers_no_rates", &st, 100, 30);
 }

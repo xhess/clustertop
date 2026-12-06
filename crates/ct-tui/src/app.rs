@@ -407,6 +407,8 @@ pub struct NodeView {
     pub processes_omitted: usize,
     /// Cgroups the latest scan left out of `cgroups`.
     pub cgroups_omitted: usize,
+    /// Cgroups in `cgroups` whose rates are unknown (no previous values).
+    pub cgroups_no_rates: HashSet<CgroupId>,
     /// Reason an agent tier fell back to Tier 0 (e.g. protocol version mismatch).
     pub tier_fallback: Option<FallbackReason>,
     /// Agent of the current connection; `None` on Tier 0 and while not connected.
@@ -425,6 +427,7 @@ impl NodeView {
             cgroups: Vec::new(),
             processes_omitted: 0,
             cgroups_omitted: 0,
+            cgroups_no_rates: HashSet::new(),
             tier_fallback: None,
             agent: None,
         }
@@ -903,6 +906,7 @@ impl TuiState {
             for view in self.nodes.values_mut() {
                 view.cgroups.clear();
                 view.cgroups_omitted = 0;
+                view.cgroups_no_rates.clear();
             }
             self.cgroup_history.clear();
         }
@@ -1336,11 +1340,12 @@ impl TuiState {
                 node,
                 cgroups,
                 omitted,
+                no_rates,
             } => {
                 if let Some(view) = self.nodes.get_mut(&node) {
                     view.cgroups_omitted = omitted;
                 }
-                self.apply_cgroups_event(&node, cgroups)
+                self.apply_cgroups_event(&node, cgroups, &no_rates)
             }
             NodeEvent::AgentConnected { node, agent } => {
                 self.apply_connection_info(&node, |view| {
@@ -1375,14 +1380,26 @@ impl TuiState {
         }
     }
 
-    fn apply_cgroups_event(&mut self, node: &NodeId, cgroups: Vec<CgroupSample>) -> EventImpact {
+    fn apply_cgroups_event(
+        &mut self,
+        node: &NodeId,
+        cgroups: Vec<CgroupSample>,
+        no_rates: &[u32],
+    ) -> EventImpact {
         let visible = self.is_cgroups_visible(node);
         let Some(view) = self.nodes.get_mut(node) else {
             return EventImpact::default();
         };
         let initial_fill = view.cgroups.is_empty() && !cgroups.is_empty();
         let active_ids: HashSet<&CgroupId> = cgroups.iter().map(|c| &c.id).collect();
+        let flagged: HashSet<CgroupId> = no_rates
+            .iter()
+            .filter_map(|&idx| cgroups.get(idx as usize).map(|c| c.id.clone()))
+            .collect();
         for cg in &cgroups {
+            if flagged.contains(&cg.id) {
+                continue;
+            }
             let cpu = if cg.cpu_pct.is_finite() && cg.cpu_pct >= 0.0 {
                 cg.cpu_pct
             } else {
@@ -1402,8 +1419,9 @@ impl TuiState {
             hist.push_back(cpu);
         }
         self.cgroup_history
-            .retain(|(n, id), _| n != node || active_ids.contains(id));
+            .retain(|(n, id), _| n != node || (active_ids.contains(id) && !flagged.contains(id)));
         view.cgroups = cgroups;
+        view.cgroups_no_rates = flagged;
         EventImpact {
             dirty: visible,
             urgent: visible && initial_fill,
@@ -2707,6 +2725,7 @@ mod tests {
                 pids: 1,
             }],
             omitted: 0,
+            no_rates: Vec::new(),
         }));
         assert!(!state.cgroup_history.is_empty());
 
@@ -2737,6 +2756,7 @@ mod tests {
             node: node_a.clone(),
             cgroups: Vec::new(),
             omitted: 0,
+            no_rates: Vec::new(),
         }));
 
         // Back to Overview with side pane: dirty tracks active side pane and node tab.
@@ -2751,6 +2771,7 @@ mod tests {
             node: node_a.clone(),
             cgroups: Vec::new(),
             omitted: 0,
+            no_rates: Vec::new(),
         }));
 
         state.select_tab(1); // node-a tab: node-b processes are not dirty
@@ -2771,6 +2792,7 @@ mod tests {
             node: node_a,
             cgroups: Vec::new(),
             omitted: 0,
+            no_rates: Vec::new(),
         }));
     }
 

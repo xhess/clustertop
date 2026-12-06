@@ -3,8 +3,8 @@ source: crates/ct-tui/tests/view_snapshots.rs
 ---
  [All] ■ node-a ■ node-b  Containers   Config  │ 2/2 up                           clustertop v2.0.0
 ╭─┐Nodes┌──────────────────────────────────────────────────────────────────────────────────────────╮
-│■ node-a UP (Tier1) agent 2.0.0 p1         up 3d 4h 15m   load 1.25 0.90 0.50  6.12.0-fixture     │
-│■ node-b UP (Tier1) agent 1.9.0 p1 ≠client up 3d 4h 17m   load 2.25 0.90 0.50  6.12.0-fixture     │
+│■ node-a UP (Tier1) agent 2.0.0 p2         up 3d 4h 15m   load 1.25 0.90 0.50  6.12.0-fixture     │
+│■ node-b UP (Tier1) agent 1.9.0 p2 ≠client up 3d 4h 17m   load 2.25 0.90 0.50  6.12.0-fixture     │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─┐CPU [stacked]┌──────────────────────────────────────────────────────────────────────────────────╮
 │total 7.9/16c  ■ node-a 5.4c (45.3%)  ■ node-b 2.5c (62.0%)                                       │

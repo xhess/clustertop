@@ -47,7 +47,7 @@ macro_rules! wire_enums {
 }
 
 wire_enums! {
-    Msg { Hello, Welcome, Reject, Subscribe, Sample, Processes, Cgroups }
+    Msg { Hello, Welcome, Reject, Subscribe, Sample, Processes, Cgroups, ProcessList, CgroupList }
     RejectReason { NoCommonVersion, UnexpectedMessage, InvalidSubscribe, TooManyClients }
     CgroupKind { IncusLxc, Docker, Podman, Nspawn, Kubernetes, SystemdUnit, SystemdUser }
     CgroupNet { Host, Unreadable, Isolated }
@@ -287,6 +287,36 @@ fn samples() -> Vec<(&'static str, Msg)> {
         ("processes_empty", Msg::Processes(vec![])),
         ("cgroups", Msg::Cgroups(cgroups())),
         ("cgroups_empty", Msg::Cgroups(vec![])),
+        (
+            "process_list",
+            Msg::ProcessList {
+                processes: processes(),
+                omitted: 12,
+            },
+        ),
+        (
+            "process_list_empty",
+            Msg::ProcessList {
+                processes: vec![],
+                omitted: 0,
+            },
+        ),
+        (
+            "cgroup_list",
+            Msg::CgroupList {
+                cgroups: cgroups(),
+                omitted: 34,
+                no_rates: vec![1, 4],
+            },
+        ),
+        (
+            "cgroup_list_empty",
+            Msg::CgroupList {
+                cgroups: vec![],
+                omitted: 0,
+                no_rates: vec![],
+            },
+        ),
     ]
 }
 

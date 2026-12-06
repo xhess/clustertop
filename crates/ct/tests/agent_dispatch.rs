@@ -236,6 +236,7 @@ async fn fallback_matrix() {
     let welcome_ok = frames_file("welcome_ok.bin", &[welcome(1)]);
     let welcome_future = frames_file("welcome_future.bin", &[welcome(9)]);
     let reject_new = frames_file("reject_new.bin", &[no_common(5, 6)]);
+    let reject_too_new_3 = frames_file("reject_too_new_3.bin", &[no_common(3, 3)]);
     let reject_old = frames_file("reject_old.bin", &[no_common(0, 0)]);
     let reject_full = frames_file(
         "reject_full.bin",
@@ -269,6 +270,11 @@ async fn fallback_matrix() {
         (
             "agent min above client max",
             serve("CTAGENT 2 6", &reject_new),
+            Some(FallbackReason::AgentTooNew),
+        ),
+        (
+            "agent too new",
+            serve("CTAGENT 1 3", &reject_too_new_3),
             Some(FallbackReason::AgentTooNew),
         ),
         (
@@ -568,5 +574,174 @@ async fn session_announces_the_agent_before_up_and_only_for_agent_connections() 
         .expect("up in time");
         handle.abort();
         assert_eq!(announced, want, "{script}");
+    }
+}
+
+fn welcome_with_scans(proto: u32) -> Msg {
+    Msg::Welcome(Welcome {
+        proto,
+        agent_version: "fake".to_owned(),
+        caps: AgentCaps {
+            processes: true,
+            cgroups: true,
+            privileged: false,
+        },
+    })
+}
+
+#[tokio::test]
+async fn protocol_1_and_2_scan_events() {
+    use clustertop::scan_route::ScanHub;
+    use clustertop::session::{ManagedNodeSpec, SessionManager};
+    use ct_proto::{CgroupId, CgroupKind, CgroupNet, CgroupSample, ProcessSample};
+    use tokio::sync::watch;
+
+    let sample_proc = || ProcessSample {
+        pid: 42,
+        ppid: 1,
+        uid: 1000,
+        user: "u".to_owned(),
+        cpu_pct: 1.0,
+        mem_bytes: 1024,
+        state: 'S',
+        command: "app".to_owned(),
+        cgroup: None,
+    };
+    let sample_cg = || CgroupSample {
+        id: CgroupId::new("/system.slice/app.service"),
+        kind: CgroupKind::SystemdUnit,
+        name: "app.service".to_owned(),
+        runtime_id: None,
+        parent: None,
+        cpu_pct: 0.0,
+        mem_bytes: 1024,
+        mem_anon_bytes: 512,
+        mem_file_bytes: 512,
+        io_read_bytes_per_sec: 0.0,
+        io_write_bytes_per_sec: 0.0,
+        pids: 1,
+        net: CgroupNet::Host,
+    };
+
+    let run_scans = |script: String| async move {
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_ptx, prx) = watch::channel(true);
+        let (_ctx, crx) = watch::channel(true);
+        let mut manager = SessionManager::with_scan_hub(ScanHub::new(prx, crx));
+        let transport = fake(&script);
+        let spec = ManagedNodeSpec {
+            id: node(),
+            host: "localhost".to_owned(),
+            interval_secs: 0.2,
+            tier: NodeTier::Tier1,
+        };
+        manager.reconcile(&[spec], move |_| transport.clone(), &tx);
+        let (mut got_p, mut got_c) = (None, None);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while got_p.is_none() || got_c.is_none() {
+                match rx.recv().await {
+                    Some(NodeEvent::Processes { omitted, .. }) => got_p = Some(omitted),
+                    Some(NodeEvent::Cgroups {
+                        omitted, no_rates, ..
+                    }) => got_c = Some((omitted, no_rates)),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("scan events");
+        manager.reconcile(&[], |_| fake(""), &tx);
+        (got_p, got_c)
+    };
+
+    // 1) New client + old (v1) agent: v1 lists arrive with omitted=0 and empty no_rates.
+    let v1_file = frames_file(
+        "proto_v1_scans.bin",
+        &[
+            welcome_with_scans(1),
+            Msg::Processes(vec![sample_proc()]),
+            Msg::Cgroups(vec![sample_cg()]),
+        ],
+    );
+    let v1_script = format!(
+        "printf 'CTAGENT 1 1\\n'; cat '{}'; exec sleep 30",
+        v1_file.display()
+    );
+    assert_eq!(run_scans(v1_script).await, (Some(0), Some((0, vec![]))));
+
+    // 2) New client + new (v2) agent: omitted and filtered no_rates arrive in NodeEvent.
+    let v2_file = frames_file(
+        "proto_v2_scans.bin",
+        &[
+            welcome_with_scans(2),
+            Msg::ProcessList {
+                processes: vec![sample_proc()],
+                omitted: 7,
+            },
+            Msg::CgroupList {
+                cgroups: vec![sample_cg()],
+                omitted: 9,
+                no_rates: vec![0, 99],
+            },
+        ],
+    );
+    let v2_script = format!(
+        "printf 'CTAGENT 1 2\\n'; cat '{}'; exec sleep 30",
+        v2_file.display()
+    );
+    assert_eq!(run_scans(v2_script).await, (Some(7), Some((9, vec![0]))));
+}
+
+#[tokio::test]
+async fn protocol_version_mismatch_on_wire_ends_session() {
+    let v2_on_v1 = frames_file(
+        "mismatch_v2_on_v1.bin",
+        &[
+            welcome_with_scans(1),
+            Msg::ProcessList {
+                processes: vec![],
+                omitted: 0,
+            },
+        ],
+    );
+    let v1_on_v2 = frames_file(
+        "mismatch_v1_on_v2.bin",
+        &[welcome_with_scans(2), Msg::Processes(vec![])],
+    );
+    for (label, line, file) in [
+        ("v2 on v1", "CTAGENT 1 1", &v2_on_v1),
+        ("v1 on v2", "CTAGENT 1 2", &v1_on_v2),
+    ] {
+        let script = format!(
+            "printf '{line}\\n'; cat '{}'; exec sleep 30",
+            file.display()
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let handle = tokio::spawn(run_node_session(
+            node(),
+            fake(&script),
+            cfg(NodeTier::Tier1),
+            tx,
+        ));
+        let down = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = rx.recv().await {
+                if let NodeEvent::StateChanged {
+                    state: NodeState::Down { reason, .. },
+                    ..
+                } = ev
+                {
+                    return Some(reason);
+                }
+            }
+            None
+        })
+        .await
+        .expect(label);
+        handle.abort();
+        assert!(
+            matches!(down, Some(DownReason::Other(ref s)) if s.contains("not valid in protocol version")),
+            "{label}: expected protocol decode error, got {down:?}"
+        );
     }
 }

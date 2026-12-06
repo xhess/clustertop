@@ -1,7 +1,7 @@
 //! Pure Tier 0 cgroup v2 probe parser and delta computation.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ct_proto::{CgroupId, CgroupNet, CgroupSample, NetIfaceRaw, CGROUP_PROBE_SCRIPT_VERSION};
 
@@ -604,9 +604,11 @@ impl CgroupBaseline {
         }
     }
 
-    /// Like [`diff_cgroups`], with this baseline as the previous tick.
+    /// Like [`diff_cgroups`], with this baseline as the previous tick. Also returns the
+    /// IDs of classified cgroups that had no previous values (including newly created
+    /// cgroups), whose rates are unknown and reported as zero.
     #[must_use]
-    pub fn diff(&self, cur: &RawCgroupTick) -> Vec<CgroupSample> {
+    pub fn diff(&self, cur: &RawCgroupTick) -> (Vec<CgroupSample>, HashSet<CgroupId>) {
         let prev = self.entries.iter().map(|e| {
             let previous = Previous {
                 cpu_usage_usec: e.cpu_usage_usec,
@@ -616,7 +618,9 @@ impl CgroupBaseline {
             };
             (e.id.as_str(), previous)
         });
-        diff_against(self.uptime_secs, prev, cur)
+        let mut no_rates = HashSet::new();
+        let samples = diff_against(self.uptime_secs, prev, cur, Some(&mut no_rates));
+        (samples, no_rates)
     }
 }
 
@@ -631,13 +635,14 @@ pub fn diff_cgroups(prev: &RawCgroupTick, cur: &RawCgroupTick) -> Vec<CgroupSamp
         .cgroups
         .iter()
         .map(|e| (e.id.as_str(), Previous::of(prev, e)));
-    diff_against(prev.uptime_secs, entries, cur)
+    diff_against(prev.uptime_secs, entries, cur, None)
 }
 
 fn diff_against<'a>(
     prev_uptime_secs: f64,
     prev: impl Iterator<Item = (&'a str, Previous<'a>)>,
     cur: &RawCgroupTick,
+    mut no_rates: Option<&mut HashSet<CgroupId>>,
 ) -> Vec<CgroupSample> {
     let dt = cur.uptime_secs - prev_uptime_secs;
     let valid_dt = cur.uptime_secs >= prev_uptime_secs && dt.is_finite() && dt > 0.0;
@@ -674,7 +679,12 @@ fn diff_against<'a>(
                         rate(prev_e.io_wbytes, cur_entry.io_wbytes, dt),
                     )
                 }
-                _ => (0.0, 0.0, 0.0),
+                _ => {
+                    if let Some(missing) = no_rates.as_deref_mut() {
+                        missing.insert(cur_entry.id.clone());
+                    }
+                    (0.0, 0.0, 0.0)
+                }
             };
 
             let net =
@@ -847,11 +857,13 @@ mod tests {
     fn a_baseline_gives_the_rates_of_the_full_tick() {
         let (prev, cur) = (mixed(100, 1000), mixed(102, 5000));
         let baseline = CgroupBaseline::new(&prev);
-        assert_eq!(baseline.diff(&cur), diff_cgroups(&prev, &cur));
-        assert!(baseline.diff(&cur).iter().all(|s| s.cpu_pct > 0.0));
+        let (samples, no_rates) = baseline.diff(&cur);
+        assert_eq!(samples, diff_cgroups(&prev, &cur));
+        assert!(no_rates.is_empty());
+        assert!(samples.iter().all(|s| s.cpu_pct > 0.0));
         // A reboot resets the rates in both.
         assert_eq!(
-            CgroupBaseline::new(&cur).diff(&prev),
+            CgroupBaseline::new(&cur).diff(&prev).0,
             diff_cgroups(&cur, &prev)
         );
     }
@@ -878,11 +890,12 @@ mod tests {
             } => rx_bytes_per_sec,
             ref net => panic!("{net:?}"),
         };
-        let first = CgroupBaseline::new(&host).diff(&own);
+        let (first, no_rates) = CgroupBaseline::new(&host).diff(&own);
+        assert!(no_rates.is_empty());
         assert!(rx(&first).abs() < f64::EPSILON, "{first:?}");
         assert!(first[0].cpu_pct > 0.0, "{first:?}");
 
-        let next = CgroupBaseline::new(&own).diff(&tick(104, "net:[2]", 9000));
+        let (next, _) = CgroupBaseline::new(&own).diff(&tick(104, "net:[2]", 9000));
         assert!(rx(&next) > 0.0, "{next:?}");
     }
 
@@ -942,14 +955,17 @@ mod tests {
         assert!(bytes <= MAX_BASELINE_BYTES, "{bytes}");
         assert!(bytes > MAX_BASELINE_BYTES / 2, "{bytes}");
 
-        let (bounded, full) = (baseline.diff(&cur), diff_cgroups(&prev, &cur));
+        let ((bounded, no_rates), full) = (baseline.diff(&cur), diff_cgroups(&prev, &cur));
         assert_eq!(bounded.len(), full.len());
         let same = bounded.iter().zip(&full).filter(|(b, f)| b == f).count();
         assert_eq!(same, baseline.entries.len());
+        assert_eq!(no_rates.len(), full.len() - baseline.entries.len());
         // The other owner is not displaced, although it comes last.
         assert_eq!(bounded.last(), full.last());
-        // The rest shows zero rates.
+        assert!(!no_rates.contains(&bounded.last().expect("last").id));
+        // The rest shows zero rates and is flagged in `no_rates`.
         for (b, _) in bounded.iter().zip(&full).filter(|(b, f)| b != f) {
+            assert!(no_rates.contains(&b.id), "missing from no_rates: {}", b.id);
             assert!(b.cpu_pct == 0.0 && b.io_read_bytes_per_sec == 0.0, "{b:?}");
             let CgroupNet::Isolated {
                 rx_bytes_per_sec, ..

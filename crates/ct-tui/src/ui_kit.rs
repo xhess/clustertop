@@ -237,6 +237,10 @@ pub fn rate(bytes_per_sec: f64) -> String {
     format!("{}/s", rate_value(bytes_per_sec))
 }
 
+/// Placeholder for a rate cell whose previous counters are unknown (e.g. a cgroup
+/// outside the agent's baseline bound).
+pub const NO_RATE: &str = "—";
+
 /// Formats two throughputs (read/write or rx/tx) with a single trailing `/s`: `1.5MiB/0B/s`.
 #[must_use]
 pub fn rate_pair(first: f64, second: f64) -> String {

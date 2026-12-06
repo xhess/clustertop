@@ -1,0 +1,33 @@
+---
+source: crates/ct-tui/tests/view_snapshots.rs
+---
+  All  ■ node-a [Containers]  Config  │ UP (Tier0) │ up 3d 4h 15m │ load 1.25 / 0.90 / 0.50 │ 6.12.…
+╭─┐Containers (3, 5 omitted) [grp:none] [cpu↓]┌────────────────────────────────────────────────────╮
+│NODE   KIND   NAME               CPU% HIST           MEM            IO R/W         NET RX/TX  PIDS│
+│node-a incus  web-01            45.0%     ▃▆██  256.0MiB   1.0KiB/2.5MiB/s   4.0KiB/2.0MiB/s    24│
+│node-a docker └─ api-proxy-wi…      —            64.0MiB                 —               n/a     8│
+│node-a unit   ssh.service           —             8.0MiB                 —              host     3│
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ q quit  ? help  Tab/1-9 tabs  g grp  s sort  r rev  / filter  ↑↓/PgUpDn sel  Enter procs  t theme

@@ -110,6 +110,7 @@ fn scans(st: &mut TuiState, suffix: &str) {
             },
         }],
         omitted: 0,
+        no_rates: vec![],
     });
 }
 

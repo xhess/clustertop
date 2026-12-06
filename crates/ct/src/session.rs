@@ -425,6 +425,13 @@ struct AgentSession<'a> {
     tx: &'a mpsc::Sender<NodeEvent>,
 }
 
+#[derive(Clone, Default)]
+struct AgentCgroups {
+    cgroups: Vec<CgroupSample>,
+    omitted: usize,
+    no_rates: Vec<u32>,
+}
+
 /// Serves a handshaken agent until the connection ends.
 ///
 /// Container names are resolved beside the read loop, so a slow `docker ps` never
@@ -439,7 +446,7 @@ async fn run_connected_agent<T: Transport>(
     link: Option<&mut ScanLink>,
     name_cache: &mut RuntimeNameCache,
 ) -> Option<DownReason> {
-    let (cgroups_tx, cgroups_rx) = watch::channel(Vec::new());
+    let (cgroups_tx, cgroups_rx) = watch::channel(AgentCgroups::default());
     let visible_rx = link.as_ref().map(|l| l.cgroups_visible());
     tokio::select! {
         reason = stream_agent(session, agent, attempt, link, &cgroups_tx) => reason,
@@ -452,12 +459,17 @@ async fn run_connected_agent<T: Transport>(
 async fn forward_agent_cgroups<T: Transport>(
     session: AgentSession<'_>,
     transport: &T,
-    mut cgroups_rx: watch::Receiver<Vec<CgroupSample>>,
+    mut cgroups_rx: watch::Receiver<AgentCgroups>,
     visible_rx: Option<watch::Receiver<bool>>,
     name_cache: &mut RuntimeNameCache,
 ) {
     while cgroups_rx.changed().await.is_ok() {
-        let mut cgroups = cgroups_rx.borrow_and_update().clone();
+        let AgentCgroups {
+            mut cgroups,
+            omitted,
+            mut no_rates,
+        } = cgroups_rx.borrow_and_update().clone();
+        no_rates.retain(|&idx| (idx as usize) < cgroups.len());
         name_cache
             .maybe_refresh_and_enrich(session.node, transport, &mut cgroups)
             .await;
@@ -467,7 +479,8 @@ async fn forward_agent_cgroups<T: Transport>(
         let event = NodeEvent::Cgroups {
             node: session.node.clone(),
             cgroups,
-            omitted: 0,
+            omitted,
+            no_rates,
         };
         if session.tx.send(event).await.is_err() {
             break;
@@ -518,14 +531,53 @@ async fn send_processes(
     tx: &mpsc::Sender<NodeEvent>,
     node: &NodeId,
     processes: Vec<ProcessSample>,
+    omitted: usize,
 ) -> bool {
     tx.send(NodeEvent::Processes {
         node: node.clone(),
         processes,
-        omitted: 0,
+        omitted,
     })
     .await
     .is_ok()
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "transient unpacked wire message, one per received frame"
+)]
+enum AgentMsg {
+    Sample(NodeSample),
+    Processes(Vec<ProcessSample>, usize),
+    Cgroups(AgentCgroups),
+    Reject(ct_proto::Reject),
+    Ignore,
+}
+
+impl From<Msg> for AgentMsg {
+    fn from(msg: Msg) -> Self {
+        match msg {
+            Msg::Sample(s) => Self::Sample(s),
+            Msg::Processes(p) => Self::Processes(p, 0),
+            Msg::ProcessList { processes, omitted } => Self::Processes(processes, omitted as usize),
+            Msg::Cgroups(cgroups) => Self::Cgroups(AgentCgroups {
+                cgroups,
+                omitted: 0,
+                no_rates: Vec::new(),
+            }),
+            Msg::CgroupList {
+                cgroups,
+                omitted,
+                no_rates,
+            } => Self::Cgroups(AgentCgroups {
+                cgroups,
+                omitted: omitted as usize,
+                no_rates,
+            }),
+            Msg::Reject(r) => Self::Reject(r),
+            Msg::Hello(_) | Msg::Welcome(_) | Msg::Subscribe(_) => Self::Ignore,
+        }
+    }
 }
 
 /// The read loop of [`run_connected_agent`]; re-subscribes when views are toggled.
@@ -534,7 +586,7 @@ async fn stream_agent(
     mut agent: SpawnedAgent,
     attempt: &mut u32,
     mut link: Option<&mut ScanLink>,
-    cgroups_tx: &watch::Sender<Vec<CgroupSample>>,
+    cgroups_tx: &watch::Sender<AgentCgroups>,
 ) -> Option<DownReason> {
     let AgentSession {
         node,
@@ -594,8 +646,23 @@ async fn stream_agent(
             Ok(None) => return Some(classify_agent_exit(agent.finish().await)),
             Err(err) => return Some(DownReason::Other(err.to_string())),
         };
-        match msg {
-            Msg::Sample(sample) => {
+        match AgentMsg::from(msg) {
+            // A scan frame can still be in flight after its view was hidden.
+            AgentMsg::Processes(processes, omitted) => {
+                last_data_at = Instant::now();
+                let visible = link.as_deref().is_some_and(ScanLink::processes_visible);
+                if caps.processes && visible && !send_processes(tx, node, processes, omitted).await
+                {
+                    return None;
+                }
+            }
+            AgentMsg::Cgroups(batch) => {
+                last_data_at = Instant::now();
+                if caps.cgroups && subscribed.cgroups {
+                    cgroups_tx.send_replace(batch);
+                }
+            }
+            AgentMsg::Sample(sample) => {
                 // Set again above while scans stay subscribed.
                 scan_grace = false;
                 *attempt = 0;
@@ -611,21 +678,7 @@ async fn stream_agent(
                     return None;
                 }
             }
-            // A scan frame can still be in flight after its view was hidden.
-            Msg::Processes(processes) => {
-                last_data_at = Instant::now();
-                let visible = link.as_deref().is_some_and(ScanLink::processes_visible);
-                if caps.processes && visible && !send_processes(tx, node, processes).await {
-                    return None;
-                }
-            }
-            Msg::Cgroups(cgroups) => {
-                last_data_at = Instant::now();
-                if caps.cgroups && subscribed.cgroups {
-                    cgroups_tx.send_replace(cgroups);
-                }
-            }
-            Msg::Reject(reject) => {
+            AgentMsg::Reject(reject) => {
                 let _ = agent.kill_and_finish().await;
                 return Some(DownReason::ProbeError(format!(
                     "agent ended the session: {:?}",
@@ -633,7 +686,7 @@ async fn stream_agent(
                 )));
             }
             // Handshake messages are not valid mid-stream: ignore them.
-            Msg::Hello(_) | Msg::Welcome(_) | Msg::Subscribe(_) => {}
+            AgentMsg::Ignore => {}
         }
     }
 }
@@ -1568,6 +1621,7 @@ async fn run_connected_cgroup_probe<T: Transport>(
                     node: node.clone(),
                     cgroups,
                     omitted,
+                    no_rates: Vec::new(),
                 })
                 .await
                 .is_err()

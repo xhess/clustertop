@@ -179,13 +179,14 @@ Each step is one commit, passes `scripts/check.sh` and leaves a working program.
 - [x] `fix(agent): bound and share the cgroup scan` (#0024): directory budget, read order by owner. No wire change.
   Done 2026-12-06. Measured static musl `agent --serve` in a `systemd-run --user` unit (`MemoryMax=64M`, `TasksMax=40`) over a bind-mounted fixture (6 000 processes, 2 000 isolated cgroups × 10 interfaces), 32 clients, both scans, distinct intervals 1.0–5.25 s, 25 s: `memory.peak` 34.94 MiB (`VmHWM` 30.9 MiB) with 18 fast / 7 trickling / 7 stalled clients, and 42.25 MiB (`VmHWM` 34.8 MiB) with 16 trickling / 16 stalled clients (`oom 0`, `oom_kill 0`, target ≤ 56 MiB). Separately verified the service's `SystemCallFilter` (`@system-service`, `~@privileged @resources open_by_handle_at name_to_handle_at`) on host `/proc` and `/sys/fs/cgroup` (`memory.peak` 3.57 MiB).
 - [x] `refactor(proto): handle messages by protocol version` (#0033): `Msg::versions()`, `FrameDecoder::set_protocol` (called by the client after the handshake), the check in `serve_connection`, golden loop. Still only version 1, no change for valid peers.
-- [ ] `feat(proto): report omitted scan entries with protocol 2` (#0024, #0033), in one commit because a partial bump would be a released half format:
+- [x] `feat(proto): report omitted scan entries with protocol 2` (#0024, #0033), in one commit because a partial bump would be a released half format:
   - `ct-proto`: variants (`CgroupList` with `no_rates`), version constants, new samples, `wire-v2.txt`.
   - `ct-agent`: variant by negotiated version; counts from all three stages; `no_rates` from the baseline delta.
   - `clustertop`: handle the new variants.
   - `ct-tui`: show rows without rates differently from idle ones (through `ui_kit`).
   - Tests and snapshots that expect `p1` for a current agent (`ct-tui` `view_snapshots` and `render_snapshot.rs`).
   - Docs: `docs/versioning.md` (replace the "#0033" sentence, add "Later changes", the retention rule, one golden file per supported version), `README.md` (omitted count, rows without rates, `p2` example).
+  Done 2026-12-06. Real-binary cross-version interop tested against tag `v2026.12.0.6`: both old-client ↔ new-agent and new-client ↔ old-agent negotiated protocol 1 (`--once --json`, with `differs_from_client: true` on new client ↔ old agent) and streamed v1 `Sample`, `Processes`, and `Cgroups` over `agent --stdio` without errors.
 - [ ] `doc(issues): close 0024 and 0033`: move both, fix plan links, update `docs/roadmap.md`.
 
 Until the release of the `feat(proto)` step, `wire-v2.txt` may still be deleted and recreated; afterwards it is frozen.

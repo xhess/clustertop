@@ -306,3 +306,67 @@ fn eof_before_hello_is_a_clean_exit() {
     let out = run(vec![], Duration::from_millis(0));
     assert_eq!(out.len(), 0);
 }
+
+#[test]
+fn v2_message_on_v1_session_is_rejected() {
+    let out = run(
+        vec![
+            hello(1, 1),
+            Msg::ProcessList {
+                processes: vec![],
+                omitted: 0,
+            },
+        ],
+        Duration::from_millis(100),
+    );
+    assert!(matches!(&out[0], Msg::Welcome(w) if w.proto == 1));
+    assert!(matches!(
+        &out[1],
+        Msg::Reject(r) if r.reason == RejectReason::UnexpectedMessage
+    ));
+    assert_eq!(out.len(), 2);
+}
+
+#[test]
+fn hello_3_3_gets_no_common_version_1_to_2() {
+    let out = run(vec![hello(3, 3)], Duration::from_millis(100));
+    assert_eq!(out.len(), 1);
+    assert!(matches!(
+        &out[0],
+        Msg::Reject(r)
+            if r.reason == RejectReason::NoCommonVersion {
+                agent_min: 1,
+                agent_max: 2,
+            }
+    ));
+}
+
+#[test]
+fn protocol_2_streams_v2_scan_lists() {
+    let mut input = ScriptInput::new(
+        vec![hello(1, 2), subscribe_scans(200, true, true)],
+        Duration::from_millis(900),
+    );
+    let mut raw = Vec::new();
+    serve_connection(&mut input, &mut raw, &AgentInfo::current(false)).expect("serve");
+    let mut dec = FrameDecoder::new();
+    dec.push(&raw);
+    let Some(Msg::Welcome(w)) = dec.next_msg().expect("welcome") else {
+        panic!("expected Welcome");
+    };
+    assert_eq!(w.proto, 2);
+    dec.set_protocol(2);
+    let mut procs = 0;
+    let mut cgroups = 0;
+    while let Some(msg) = dec.next_msg().expect("decode v2") {
+        match msg {
+            Msg::ProcessList { .. } => procs += 1,
+            Msg::CgroupList { .. } => cgroups += 1,
+            _ => {}
+        }
+    }
+    assert!(procs >= 1, "expected ProcessList");
+    if AgentInfo::current(false).caps.cgroups {
+        assert!(cgroups >= 1, "expected CgroupList");
+    }
+}

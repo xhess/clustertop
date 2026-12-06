@@ -1,7 +1,7 @@
 ---
 source: crates/ct-tui/tests/view_snapshots.rs
 ---
-  All  ■ node-a [node-b]  Containers   Config  │ UP (Tier1) │ agent 1.9.0 p1 ≠client │ up 3d 4h 17m…
+  All  ■ node-a [node-b]  Containers   Config  │ UP (Tier1) │ agent 1.9.0 p2 ≠client │ up 3d 4h 17m…
 ╭─┐CPU┌────────────────────────────────────────────────────────────────────────────────────────────╮
 │total 62.0%  ■ user 31.0%  ■ nice  4.5%  ■ sys 15.5%  ■ iowait  0.0%  ■ irq  2.5%  ■ steal  1.2%  │
 │100%                                                                                              │

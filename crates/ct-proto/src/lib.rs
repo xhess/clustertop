@@ -668,7 +668,7 @@ pub enum NodeEvent {
         node: NodeId,
         /// Active processes on the node.
         processes: Vec<ProcessSample>,
-        /// Processes left out because the list was too big (Tier 0 only).
+        /// Processes left out because the scan or frame exceeded its limit.
         #[serde(default)]
         omitted: usize,
     },
@@ -678,9 +678,12 @@ pub enum NodeEvent {
         node: NodeId,
         /// Classified cgroups on the node.
         cgroups: Vec<CgroupSample>,
-        /// Cgroup directories left out because the list was too big (Tier 0 only).
+        /// Cgroups left out because the scan or frame exceeded its limit.
         #[serde(default)]
         omitted: usize,
+        /// Indices into `cgroups` whose rates are unknown (no previous values).
+        #[serde(default)]
+        no_rates: Vec<u32>,
     },
     /// Agent tier fallback occurred (e.g. protocol version mismatch); cleared on recovery.
     TierFallback {
@@ -941,6 +944,7 @@ mod tests {
                 },
             ],
             omitted: 0,
+            no_rates: vec![1],
         };
         let json = serde_json::to_string(&ev).expect("serialize NodeEvent::Cgroups");
         let back: NodeEvent = serde_json::from_str(&json).expect("deserialize NodeEvent::Cgroups");

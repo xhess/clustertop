@@ -127,7 +127,6 @@ fn update_scan<S: Scanner>(
 
 /// Everything one client is subscribed to.
 struct Stream {
-    #[allow(dead_code)] // Used by protocol 2 scanners.
     proto: u32,
     interval_ms: Option<u64>,
     collector: LocalCollector,
@@ -160,17 +159,18 @@ impl Stream {
             self.next_sample = Some(Instant::now());
         }
         let new_interval = changed.then_some(every_ms);
+        let proto = self.proto;
         update_scan(
             &mut self.processes,
             sub.scans.processes && caps.processes,
             new_interval,
-            || ProcessScanner::new(ScanSource::local()),
+            || ProcessScanner::new(ScanSource::local(), proto),
         );
         update_scan(
             &mut self.cgroups,
             sub.scans.cgroups && caps.cgroups,
             new_interval,
-            || CgroupScanner::new(ScanSource::local()),
+            || CgroupScanner::new(ScanSource::local(), proto),
         );
     }
 

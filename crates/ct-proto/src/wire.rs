@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CgroupSample, NodeSample, ProcessSample, Tier};
 
 /// Highest wire protocol version this build speaks (ADR 0009).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Lowest wire protocol version this build still decodes (ADR 0009).
 pub const PROTOCOL_MIN_VERSION: u32 = 1;
@@ -130,10 +130,26 @@ pub enum Msg {
     Subscribe(Subscribe),
     /// Agent -> client: node metrics with deltas already computed.
     Sample(NodeSample),
-    /// Agent -> client: process snapshot.
+    /// Agent -> client: process snapshot (protocol 1).
     Processes(Vec<ProcessSample>),
-    /// Agent -> client: cgroup snapshot.
+    /// Agent -> client: cgroup snapshot (protocol 1).
     Cgroups(Vec<CgroupSample>),
+    /// Agent -> client: process snapshot with omitted count (protocol 2+).
+    ProcessList {
+        /// Kept process samples.
+        processes: Vec<ProcessSample>,
+        /// Processes left out by scan or frame limits.
+        omitted: u32,
+    },
+    /// Agent -> client: cgroup snapshot with omitted count and no-rate flags (protocol 2+).
+    CgroupList {
+        /// Kept cgroup samples.
+        cgroups: Vec<CgroupSample>,
+        /// Cgroups left out by scan or frame limits.
+        omitted: u32,
+        /// Ascending indices into `cgroups` whose rates are unknown (no previous values).
+        no_rates: Vec<u32>,
+    },
 }
 
 impl Msg {
@@ -153,6 +169,7 @@ impl Msg {
             | Self::Subscribe(_)
             | Self::Sample(_) => 1..=u32::MAX,
             Self::Processes(_) | Self::Cgroups(_) => 1..=1,
+            Self::ProcessList { .. } | Self::CgroupList { .. } => 2..=u32::MAX,
         }
     }
 }
