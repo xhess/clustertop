@@ -400,6 +400,7 @@ async fn handshake(
         Ok(Ok(Some(msg))) => msg,
     };
     let welcome = check_handshake_reply(&reply, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION)?;
+    agent.set_protocol(welcome.proto);
     agent
         .write_msg(&Msg::Subscribe(Subscribe {
             interval_ms: interval_ms(interval_secs),

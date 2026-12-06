@@ -126,8 +126,9 @@ fn update_scan<S: Scanner>(
 }
 
 /// Everything one client is subscribed to.
-#[derive(Default)]
 struct Stream {
+    #[allow(dead_code)] // Used by protocol 2 scanners.
+    proto: u32,
     interval_ms: Option<u64>,
     collector: LocalCollector,
     next_sample: Option<Instant>,
@@ -136,6 +137,17 @@ struct Stream {
 }
 
 impl Stream {
+    fn new(proto: u32) -> Self {
+        Self {
+            proto,
+            interval_ms: None,
+            collector: LocalCollector::default(),
+            next_sample: None,
+            processes: None,
+            cgroups: None,
+        }
+    }
+
     /// Applies a (re-)subscription. The sample baseline is only discarded when the
     /// interval changes, so switching scans does not interrupt the samples. Scans the
     /// agent did not announce are ignored.
@@ -361,13 +373,16 @@ pub fn serve_connection_with_timeout<I: Input, W: Write>(
         PROTOCOL_MIN_VERSION,
         PROTOCOL_VERSION,
     );
-    let accepted = matches!(answer, Msg::Welcome(_));
+    let proto = match &answer {
+        Msg::Welcome(w) => Some(w.proto),
+        _ => None,
+    };
     send(out, &answer)?;
-    if !accepted {
+    let Some(proto) = proto else {
         return Ok(());
-    }
+    };
 
-    let mut stream = Stream::default();
+    let mut stream = Stream::new(proto);
 
     loop {
         // Never zero: `Input::recv` must get a chance to read even when work is overdue.
@@ -377,6 +392,9 @@ pub fn serve_connection_with_timeout<I: Input, W: Write>(
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1));
         match input.recv(wait)? {
+            Recv::Msg(msg) if !msg.versions().contains(&proto) => {
+                return reject(out, RejectReason::UnexpectedMessage);
+            }
             Recv::Msg(Msg::Subscribe(sub)) => {
                 if !sub.is_valid() {
                     return reject(out, RejectReason::InvalidSubscribe);

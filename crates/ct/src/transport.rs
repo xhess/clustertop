@@ -179,6 +179,11 @@ impl SpawnedAgent {
         ))
     }
 
+    /// Pins the decoder to the negotiated protocol version after the handshake.
+    pub fn set_protocol(&mut self, proto: u32) {
+        self.decoder.set_protocol(proto);
+    }
+
     /// Reads the next protocol message, or `None` on EOF. Cancel-safe.
     ///
     /// # Errors

@@ -8,6 +8,8 @@
 //! This module is pure (no I/O): [`encode_frame`] builds bytes and [`FrameDecoder`]
 //! consumes them incrementally, so it works with blocking and async readers alike.
 
+use std::ops::RangeInclusive;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{CgroupSample, NodeSample, ProcessSample, Tier};
@@ -140,6 +142,19 @@ impl Msg {
     pub const fn is_client_msg(&self) -> bool {
         matches!(self, Self::Hello(_) | Self::Subscribe(_))
     }
+
+    /// Protocol versions in which this message variant is valid.
+    #[must_use]
+    pub const fn versions(&self) -> RangeInclusive<u32> {
+        match self {
+            Self::Hello(_)
+            | Self::Welcome(_)
+            | Self::Reject(_)
+            | Self::Subscribe(_)
+            | Self::Sample(_) => 1..=u32::MAX,
+            Self::Processes(_) | Self::Cgroups(_) => 1..=1,
+        }
+    }
 }
 
 /// Wire encoding or decoding failure.
@@ -196,6 +211,7 @@ pub fn encode_frame(msg: &Msg) -> Result<Vec<u8>, WireError> {
 pub struct FrameDecoder {
     buf: Vec<u8>,
     max_frame_bytes: usize,
+    protocol: Option<u32>,
 }
 
 impl Default for FrameDecoder {
@@ -217,7 +233,17 @@ impl FrameDecoder {
         Self {
             buf: Vec::new(),
             max_frame_bytes,
+            protocol: None,
         }
+    }
+
+    /// Restricts decoding to messages valid in protocol version `proto`.
+    ///
+    /// Before this is called every message is accepted (for the handshake). Afterwards,
+    /// [`next_msg`](Self::next_msg) returns [`WireError::Decode`] for any message whose
+    /// [`Msg::versions`] does not contain `proto`, including frames already buffered.
+    pub const fn set_protocol(&mut self, proto: u32) {
+        self.protocol = Some(proto);
     }
 
     /// Appends received bytes.
@@ -251,6 +277,13 @@ impl FrameDecoder {
         let msg = postcard::from_bytes::<Msg>(&self.buf[4..4 + len])
             .map_err(|e| WireError::Decode(e.to_string()))?;
         self.buf.drain(..4 + len);
+        if let Some(proto) = self.protocol {
+            if !msg.versions().contains(&proto) {
+                return Err(WireError::Decode(format!(
+                    "message not valid in protocol version {proto}"
+                )));
+            }
+        }
         Ok(Some(msg))
     }
 }
@@ -786,5 +819,42 @@ mod tests {
             let frame = encode_frame(&msg).expect("encode");
             assert_eq!(encoded_size(&msg).expect("size"), frame.len() - 4);
         }
+    }
+
+    #[test]
+    fn msg_versions_and_decoder_protocol_check() {
+        assert!(Msg::Hello(hello(1, 1)).versions().contains(&1));
+        assert!(Msg::Hello(hello(1, 1)).versions().contains(&2));
+        assert!(Msg::Sample(sample()).versions().contains(&2));
+        assert!(Msg::Processes(vec![]).versions().contains(&1));
+        assert!(!Msg::Processes(vec![]).versions().contains(&2));
+        assert!(Msg::Cgroups(vec![]).versions().contains(&1));
+        assert!(!Msg::Cgroups(vec![]).versions().contains(&2));
+
+        // Before set_protocol: handshake and buffered frames are accepted.
+        let mut dec = FrameDecoder::new();
+        dec.push(
+            &encode_frame(&Msg::Welcome(Welcome {
+                proto: 2,
+                agent_version: "a".to_owned(),
+                caps: AgentCaps::default(),
+            }))
+            .expect("welcome"),
+        );
+        // Push a v1-only frame into the same buffer before set_protocol(2).
+        dec.push(&encode_frame(&Msg::Processes(vec![])).expect("procs"));
+
+        assert!(matches!(dec.next_msg(), Ok(Some(Msg::Welcome(_)))));
+        dec.set_protocol(2);
+        // The already-buffered v1-only frame is rejected under protocol 2.
+        assert!(matches!(dec.next_msg(), Err(WireError::Decode(_))));
+
+        // Under protocol 1, v1 messages are accepted.
+        let mut dec1 = FrameDecoder::new();
+        dec1.set_protocol(1);
+        dec1.push(&encode_frame(&Msg::Processes(vec![])).expect("procs"));
+        dec1.push(&encode_frame(&Msg::Cgroups(vec![])).expect("cgroups"));
+        assert_eq!(dec1.next_msg(), Ok(Some(Msg::Processes(vec![]))));
+        assert_eq!(dec1.next_msg(), Ok(Some(Msg::Cgroups(vec![]))));
     }
 }
