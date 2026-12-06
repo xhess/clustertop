@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.12.0.7 (2026-12-06)
+
+### Features
+- feat(proto): report omitted scan entries with protocol 2
+
 ## v2026.12.0.6 (2026-12-06)
 
 ### Fixes
