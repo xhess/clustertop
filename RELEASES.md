@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.12.0.4 (2026-12-06)
+
+### Fixes
+- fix(agent): share the scan frame limit between users
+
 ## v2026.12.0.3 (2026-12-06)
 
 ### Fixes
