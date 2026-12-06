@@ -1,5 +1,5 @@
 # Plan 0024: Fair and visible agent scan limits, protocol 2
-Issues: [0036](../closed/0036-agent-cgroup-baselines-exceed-memory.md) (first, independent), [0024](../0024-agent-scan-limits-silent.md), [0033](../0033-support-two-protocol-versions.md) · ADRs: 0003, 0007, 0009
+Issues: [0036](../closed/0036-agent-cgroup-baselines-exceed-memory.md) (first, independent), [0024](../closed/0024-agent-scan-limits-silent.md), [0033](../closed/0033-support-two-protocol-versions.md) · ADRs: 0003, 0007, 0009
 
 ## Goal
 Agent scans have bounded memory, share their limits fairly and tell the client how much they left out and which rows have no rates. This is the first protocol version bump, so both sides learn to speak versions 1 and 2.
@@ -187,7 +187,7 @@ Each step is one commit, passes `scripts/check.sh` and leaves a working program.
   - Tests and snapshots that expect `p1` for a current agent (`ct-tui` `view_snapshots` and `render_snapshot.rs`).
   - Docs: `docs/versioning.md` (replace the "#0033" sentence, add "Later changes", the retention rule, one golden file per supported version), `README.md` (omitted count, rows without rates, `p2` example).
   Done 2026-12-06. Real-binary cross-version interop tested against tag `v2026.12.0.6`: both old-client ↔ new-agent and new-client ↔ old-agent negotiated protocol 1 (`--once --json`, with `differs_from_client: true` on new client ↔ old agent) and streamed v1 `Sample`, `Processes`, and `Cgroups` over `agent --stdio` without errors.
-- [ ] `doc(issues): close 0024 and 0033`: move both, fix plan links, update `docs/roadmap.md`.
+- [x] `doc(issues): close 0024 and 0033`: move both, fix plan links, update `docs/roadmap.md`.
 
 Until the release of the `feat(proto)` step, `wire-v2.txt` may still be deleted and recreated; afterwards it is frozen.
 
