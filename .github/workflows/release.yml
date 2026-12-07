@@ -1,0 +1,76 @@
+# Build the packages of a tag and attach them to a draft release (ADR 0014).
+# The maintainer publishes the draft by hand.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag, e.g. v2026.12.0.8"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  TAG: ${{ inputs.tag || github.ref_name }}
+  MAINTAINER: "xHeSs <xhess@die-hessens.de>"
+  # The repository uses SHA-256 object ids, so it is fetched with plain git.
+  CHECKOUT: |
+    git init -q --object-format=sha256 .
+    git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+    auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+    git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin '+refs/tags/*:refs/tags/*' "$GITHUB_SHA"
+    git checkout -q --detach "$GITHUB_SHA"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: bash -euc "$CHECKOUT"
+      - run: .github/ci/setup-ubuntu.sh package
+      - name: Build tarball, .deb and Arch recipe
+        run: scripts/package.sh --arch x86_64 --maintainer "$MAINTAINER" --out dist "$TAG"
+      - name: Test the .deb packages on Debian
+        run: >
+          docker run --rm -v "$PWD:/src:ro" debian:13
+          /src/.github/ci/test-deb.sh /src/dist "${TAG#v}"
+      - name: Build and test the Arch packages
+        run: >
+          docker run --rm -v "$PWD:/src" archlinux:base-devel
+          /src/.github/ci/build-arch.sh /src/dist/arch
+      - name: Collect the release files
+        run: |
+          mkdir assets
+          cp dist/*.tar.gz dist/*.deb dist/arch/*.pkg.tar.zst assets/
+          (cd assets && sha256sum -- * > ../SHA256SUMS) && mv SHA256SUMS assets/
+          .github/ci/release-notes.sh "$TAG" > notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            assets
+            notes.md
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft
+          --title "$TAG" --notes-file notes.md assets/*

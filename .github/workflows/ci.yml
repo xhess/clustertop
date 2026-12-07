@@ -1,0 +1,68 @@
+# Checks on every push and pull request; advisories also weekly (ADR 0014).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  MSRV: "1.85"
+  # The repository uses SHA-256 object ids, so it is fetched with plain git.
+  CHECKOUT: |
+    git init -q --object-format=sha256 .
+    git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+    auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+    git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin '+refs/tags/*:refs/tags/*' "$GITHUB_SHA"
+    git checkout -q --detach "$GITHUB_SHA"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: bash -euc "$CHECKOUT"
+      - run: .github/ci/setup-ubuntu.sh check
+      - run: cargo fetch --locked
+      - run: scripts/check.sh
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: bash -euc "$CHECKOUT"
+      - run: rustup toolchain install "$MSRV" --profile minimal
+      - run: cargo "+$MSRV" build --workspace --all-targets --locked
+
+  advisories:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: bash -euc "$CHECKOUT"
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - run: cargo install --locked cargo-deny@0.22.2
+      - run: cargo deny check advisories
+
+  ansible:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: bash -euc "$CHECKOUT"
+      - run: pipx install yamllint && pipx install --include-deps ansible-lint
+      - run: yamllint ansible
+      - run: cd ansible && ansible-lint

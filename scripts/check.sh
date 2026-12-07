@@ -45,7 +45,7 @@ else
 fi
 
 echo "==> sh syntax check"
-for f in scripts/*.sh .githooks/*; do
+for f in scripts/*.sh .githooks/* .github/ci/*.sh; do
     [ -f "$f" ] || continue
     check_sh_syntax "$f"
 done
@@ -60,7 +60,7 @@ fi
 
 if command -v shellcheck >/dev/null 2>&1; then
     echo "==> shellcheck"
-    for f in scripts/*.sh .githooks/*; do
+    for f in scripts/*.sh .githooks/* .github/ci/*.sh; do
         [ -f "$f" ] || continue
         shellcheck "$f"
     done
