@@ -1,4 +1,5 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: clustertop
+Source: https://github.com/xhess/clustertop
 Copyright: Copyright (c) 2026 xHeSs and clustertop contributors; MIT OR Apache-2.0
 License: MIT OR Apache-2.0

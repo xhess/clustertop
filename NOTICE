@@ -2,7 +2,7 @@ clustertop (ct)
 Copyright (c) 2026 xHeSs and clustertop contributors
 
 Original project: clustertop by xHeSs
-Source: <PROJECT-URL-TBD>
+Source: https://github.com/xhess/clustertop
 
 Licensed under either of the Apache License, Version 2.0 (LICENSE-APACHE)
 or the MIT license (LICENSE-MIT), at your option.
@@ -10,3 +10,10 @@ or the MIT license (LICENSE-MIT), at your option.
 If you redistribute this software or a derivative work, please keep this
 NOTICE file (Apache-2.0 section 4(d)) and the copyright notice (MIT), so the
 original source stays attributed.
+
+Colour themes use values from these MIT-licensed palettes:
+Nord, Copyright (c) 2016-present Sven Greb
+Gruvbox by morhetz
+Dracula, Copyright (c) 2023 Dracula Theme
+Catppuccin, Copyright (c) 2021 Catppuccin
+One Dark, Copyright (c) 2016 GitHub Inc.

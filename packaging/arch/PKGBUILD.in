@@ -7,6 +7,7 @@ pkgver=@PKGVER@
 pkgrel=1
 pkgdesc='Read-only multi-node btop-like TUI over SSH'
 arch=('x86_64' 'aarch64')
+url='https://github.com/xhess/clustertop'
 license=('MIT OR Apache-2.0')
 # glibc and libgcc: namcap wants the dependencies of split packages listed here too.
 makedepends=('cargo' 'rust-src' 'python' 'glibc' 'libgcc')

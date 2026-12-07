@@ -10,6 +10,7 @@ version = "2026.12.7"
 publish = false
 license = "MIT OR Apache-2.0"
 authors = ["xHeSs"]
+repository = "https://github.com/xhess/clustertop"
 description = "Read-only multi-node btop-like TUI over SSH"
 
 [workspace.lints.rust]
