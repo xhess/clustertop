@@ -88,7 +88,19 @@ impl<'a> Skin<'a> {
     /// Highlight style for a selected table row.
     #[must_use]
     pub fn selected(&self) -> Style {
-        self.fg()
+        self.on_selected(self.fg())
+    }
+
+    /// Puts a cell of any colour on the selection highlight. Muted text becomes plain
+    /// foreground: some themes use one colour for muted text and the highlight.
+    #[must_use]
+    pub fn on_selected(&self, style: Style) -> Style {
+        let style = if style.fg == self.muted().fg {
+            style.fg(self.color(self.theme.fg))
+        } else {
+            style
+        };
+        style
             .bg(self.color(self.theme.border))
             .add_modifier(Modifier::BOLD)
     }

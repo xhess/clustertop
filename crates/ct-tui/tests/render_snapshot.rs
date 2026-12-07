@@ -3691,3 +3691,33 @@ fn cgroup_rows_without_rates_show_placeholder_and_sort_as_zero() {
         "{side_iso}"
     );
 }
+
+#[test]
+fn selected_container_row_stays_readable_in_every_builtin_theme() {
+    for name in [
+        "btop-default",
+        "nord",
+        "gruvbox",
+        "dracula",
+        "catppuccin-mocha",
+    ] {
+        for truecolor in [true, false] {
+            let mut state = sample_cgroups_state();
+            state.theme = Theme::builtin(name).expect("builtin theme");
+            state.truecolor = truecolor;
+            state.select_tab(state.containers_tab_index());
+            let buf = render_to_buffer(&state, 120, 24);
+            let selected_bg = state.theme.border.to_terminal_color(truecolor);
+            let selected: Vec<_> = buf
+                .content()
+                .iter()
+                .filter(|c| c.bg == selected_bg && c.symbol() != " ")
+                .collect();
+            assert!(!selected.is_empty(), "{name}: no selected row");
+            assert!(
+                selected.iter().all(|c| c.fg != c.bg),
+                "{name} (truecolor {truecolor}): text vanishes on the selected row"
+            );
+        }
+    }
+}

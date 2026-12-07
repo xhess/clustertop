@@ -3275,7 +3275,6 @@ fn render_container_row_line<'a>(
     let truecolor = state.truecolor;
     let muted_style = Style::default().fg(tc(theme.muted, truecolor));
     let fg_style = Style::default().fg(tc(theme.fg, truecolor));
-    let sel_bg = tc(theme.border, truecolor);
 
     let cg = row.cg;
     let no_rate = state
@@ -3328,7 +3327,7 @@ fn render_container_row_line<'a>(
 
     let apply_sel = |style: Style| {
         if is_selected {
-            style.bg(sel_bg).add_modifier(Modifier::BOLD)
+            Skin::new(theme, truecolor).on_selected(style)
         } else {
             style
         }
@@ -3775,12 +3774,11 @@ fn render_config_node_list(frame: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             0
         };
-        let sel_bg = tc(theme.border, truecolor);
         for (idx, node) in snap.nodes.iter().enumerate().skip(scroll).take(max_rows) {
             let is_sel = idx == selected;
             let apply_sel = |s: Style| {
                 if is_sel {
-                    s.bg(sel_bg).add_modifier(Modifier::BOLD)
+                    Skin::new(theme, truecolor).on_selected(s)
                 } else {
                     s
                 }
@@ -3843,7 +3841,6 @@ fn render_add_node_modal(
         .add_modifier(Modifier::BOLD);
     let fg_style = Style::default().fg(tc(theme.fg, truecolor));
     let muted_style = Style::default().fg(tc(theme.muted, truecolor));
-    let sel_bg = tc(theme.border, truecolor);
 
     let filtered = state.config_ui.filtered_suggestions(&modal.filter);
     let total_rows = filtered.len() + 1;
@@ -3866,7 +3863,7 @@ fn render_add_node_modal(
             let is_sel = row_idx == selected;
             let apply_sel = |s: Style| {
                 if is_sel {
-                    s.bg(sel_bg).add_modifier(Modifier::BOLD)
+                    Skin::new(theme, truecolor).on_selected(s)
                 } else {
                     s
                 }
