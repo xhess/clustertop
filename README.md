@@ -4,7 +4,7 @@ A btop-style terminal UI that shows **several Linux machines at once**: combined
 
 Inspired by [btop](https://github.com/aristocratos/btop). Not affiliated with or endorsed by the btop project.
 
-> **Status: early.** The TUI, the SSH probe (Tier 0) and the agent (Tier 1 and 2) are implemented and covered by tests, but the agent, the systemd setup and the packages are not yet tested on real remote nodes. No binaries or packages are published yet; build from source. See [`RELEASES.md`](RELEASES.md) and [`issues/`](issues).
+> **Status: early.** The TUI, the SSH probe (Tier 0) and the agent (Tier 1 and 2) are implemented and covered by tests, but the agent and the systemd setup are not yet tested on real remote nodes. See [`RELEASES.md`](RELEASES.md) and [`issues/`](issues).
 
 ## Screenshots
 
@@ -36,9 +36,25 @@ The screenshots show synthetic demo data.
 - Headless mode: `--once` (optionally `--json`) for scripts.
 - Linux only, cgroup v2 first. Live only: for history use Prometheus/Grafana.
 
+## Install
+
+[Releases](https://github.com/xhess/clustertop/releases/latest) carry packages for x86_64 Linux. Only the machine you watch from needs clustertop; it uses the system `ssh` client.
+
+| Download | Install |
+|---|---|
+| `clustertop_<version>_amd64.deb` | `sudo apt install ./clustertop_*_amd64.deb` |
+| `clustertop-<version>-x86_64.pkg.tar.zst` (Arch) | `sudo pacman -U clustertop-[0-9]*.pkg.tar.zst` |
+| `clustertop-<version>-x86_64-linux.tar.gz` (static binary) | unpack and run `usr/bin/clustertop` |
+
+The `clustertop-ct-alias` packages are optional and add `ct` as a short command. `sha256sum -c SHA256SUMS --ignore-missing` checks a download.
+
 ## Quick start
 
-Needs Rust 1.85 or newer and the system `ssh` client.
+```sh
+clustertop -n node-a,node-b,node-c
+```
+
+To build from source instead (Rust 1.85 or newer):
 
 ```sh
 cargo build --release

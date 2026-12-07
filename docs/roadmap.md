@@ -10,8 +10,8 @@ flowchart LR
   M3 --> M4["M4 agent tiers + packaging<br/>0006 + 0007 + 0005/0009"]
 ```
 
-## Order of open issues (proposal, 2026-12-06)
-1. Before publishing: 0034. Low priority: 0027, 0035.
+## Order of open issues (proposal, 2026-12-07)
+1. Left over from publishing: 0034 (with 0030). Low priority: 0027, 0035.
 
 Manual tests by the maintainer: 0002, 0006.
 
