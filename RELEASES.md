@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.12.0.10 (2026-12-07)
+
+### Fixes
+- fix(packaging): fetch all locked crates before collecting licenses
+
 ## v2026.12.0.9 (2026-12-07)
 
 ### Fixes
