@@ -1,5 +1,10 @@
 # Releases
 
+## v2026.12.0.8 (2026-12-07)
+
+### Fixes
+- fix(tui): keep muted text readable on the selected row
+
 ## v2026.12.0.7 (2026-12-06)
 
 ### Features
