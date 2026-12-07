@@ -172,6 +172,8 @@ for arch in $build; do
       eval ": \"\${$var:=rust-lld}\""
       eval "export $var"
     fi
+    # All of the lockfile for this target: the license script reads the metadata offline.
+    cargo fetch --locked --target "$target"
     cargo build --locked --release --target "$target" -p clustertop
   )
   bin=$CARGO_TARGET_DIR/$target/release/clustertop
