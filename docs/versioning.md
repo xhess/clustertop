@@ -35,6 +35,17 @@ scripts/release.sh --yes         # writes Cargo.toml/Cargo.lock/RELEASES.md, com
 
 The release script never pushes. Each tag has an entry in `RELEASES.md` (newest first).
 
+## Publishing on GitHub
+
+A tag alone publishes nothing. To build the packages of a tag (ADR 0015):
+
+```
+scripts/publish.sh [vX]               # commits "chore(publish): vX" (default: newest tag)
+git push github main --follow-tags    # the publish commit must be the newest one pushed
+```
+
+The workflow creates a draft release, which the maintainer publishes by hand. Its notes hold the `RELEASES.md` entries since the last published release.
+
 ## Protocol version
 
 `ct-proto` defines integer bounds `PROTOCOL_MIN_VERSION..=PROTOCOL_VERSION`. Handshake: client sends its supported `[min, max]`, agent replies with the highest common version; on mismatch the client falls back to a lower tier. Both sides enforce the negotiated version (`Msg::versions()`, `FrameDecoder::set_protocol` on the client, and `serve_connection` on the agent). The Tier 0 probe has its own integer script version (first output line). Keep at least the previous protocol version decodable for one release month (ADR 0009).
