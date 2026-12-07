@@ -1,5 +1,11 @@
 # Releases
 
+## v2026.12.0.9 (2026-12-07)
+
+### Fixes
+- fix(session): do not wait for grandchildren of a killed probe
+- fix(deps): build with Rust 1.85 again and update serde_json
+
 ## v2026.12.0.8 (2026-12-07)
 
 ### Fixes
