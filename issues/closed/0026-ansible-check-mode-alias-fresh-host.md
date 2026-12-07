@@ -11,7 +11,7 @@ With `clustertop_alias: true`, `ansible-playbook --check` fails on a host that h
 ## Notes
 Fix: "Create the ct alias" sets `force` only in check mode, so the missing link target is accepted there; the assert before it still decides what may exist at `/usr/bin/ct`. A real run is unchanged.
 
-Verified 2026-11-30 with the role of the working tree and the x86_64 tarball of `v2026.11.0.20`, on throwaway Debian 13 and Arch containers without network, run from a controller with ansible-core 2.22.0 over the Incus connection plugin (as root, without become):
+Verified 2026-11-30 with the role of the working tree and the x86_64 tarball of `v2026.11.0.20`, on throwaway Debian 13 and Arch containers without network, run from a controller with ansible-core 2.22.0 (as root, without become):
 - Before the fix, check mode with the alias on a fresh host fails as described.
 - Check mode with the alias succeeds on a fresh host and on a host installed without the alias, reports the link as changed and changes nothing. On a host with the alias it reports no change.
 - A foreign `/usr/bin/ct` is refused and left as it was: in check mode on a fresh host (file, symlink, dangling symlink, directory), in check mode and in a real run on an installed host (file, symlink).

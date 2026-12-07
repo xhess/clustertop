@@ -1,78 +1,119 @@
-# clustertop (`ct`)
+# clustertop
 
-A btop-style terminal UI that shows **several Linux machines at once** instead of just the local one.
-Combined CPU/memory/disk/network graphs, a merged process table and a per-container view, all read-only, all over SSH.
+A btop-style terminal UI that shows **several Linux machines at once**: combined CPU, memory, disk and network graphs, a merged process table and a per-container view. It is read-only, keeps no history and needs nothing on the remote side but SSH, `sh` and `/proc`. An optional agent gives more detail where you choose to install it.
 
-> Status: **skeleton / pre-alpha**. Nothing is implemented yet. See [`ADR/`](ADR) for the decisions and [`issues/`](issues) for the work.
+Inspired by [btop](https://github.com/aristocratos/btop). Not affiliated with or endorsed by the btop project.
 
-## Goals
+> **Status: early.** The TUI, the SSH probe (Tier 0) and the agent (Tier 1 and 2) are implemented and covered by tests, but the agent, the systemd setup and the packages are not yet tested on real remote nodes. No binaries or packages are published yet; build from source. See [`RELEASES.md`](RELEASES.md) and [`issues/`](issues).
 
-- Combined view of N nodes; stacked CPU chart (total cores, e.g. 4+4+8 = 16) or normalized per node; selectable.
-- Single-node tab: CPU chart stacked by mode (user, nice, sys, iowait, irq, steal); stack height = total + iowait, and agents without a mode breakdown show `n/a` for the modes they cannot split.
-- Tabs: *All nodes*, one tab per node, *Containers*, *Config*.
-- Container/cgroup grouping for Incus/LXC, Docker, Podman, systemd-nspawn, systemd units. CPU, RAM, IO, net per container.
-- Generic: works on any set of common Linux distros, no knowledge of any particular setup.
-- Read-only. Live only (history is a non-goal: use Prometheus/Grafana).
-- Node list is configurable in the TUI (add/remove/enable/disable); hints from `~/.ssh/config` and `known_hosts`.
+## Screenshots
 
-## Backend tiers (see ADR 0003)
+The screenshots show synthetic demo data.
 
-| Tier | Remote needs | Mechanism |
+![All nodes](docs/screenshots/overview.png)
+*All nodes, default theme*
+
+![Single node](docs/screenshots/node.png)
+*Single node tab, nord theme*
+
+![Processes](docs/screenshots/processes.png)
+*Merged process table, gruvbox theme*
+
+![Containers](docs/screenshots/containers.png)
+*Containers tab, dracula theme*
+
+![All nodes, normalized](docs/screenshots/overview-catppuccin.png)
+*All nodes with normalized CPU, catppuccin-mocha theme*
+
+## Features
+
+- **All nodes** tab: CPU stacked by node (e.g. 4+4+8 = 16 cores) or normalized per node, memory, disk and network (summed or per node).
+- **One tab per node**: CPU stacked by mode (user, nice, sys, iowait, irq, steal), per-core bars, memory, load.
+- **Merged process table** across nodes with sort, filter, top-N per node and a per-node process tree.
+- **Containers** tab: cgroup grouping for Incus/LXC, Docker, Podman, systemd-nspawn and systemd units, with CPU, RAM, IO and network per container.
+- **Config** tab: add, edit, enable, disable and reorder nodes, with suggestions from `~/.ssh/config` and `known_hosts`.
+- Five built-in themes (`btop-default`, `nord`, `gruvbox`, `dracula`, `catppuccin-mocha`) plus custom themes in the config; mouse support.
+- Headless mode: `--once` (optionally `--json`) for scripts.
+- Linux only, cgroup v2 first. Live only: for history use Prometheus/Grafana.
+
+## Quick start
+
+Needs Rust 1.85 or newer and the system `ssh` client.
+
+```sh
+cargo build --release
+./target/release/clustertop -n node-a,node-b,node-c
+```
+
+Node names are hostnames or aliases from `~/.ssh/config` (ProxyJump and ssh-agent work as usual); `localhost` is read locally without SSH.
+
+| Option | Meaning |
+|---|---|
+| `-n, --nodes <a,b,...>` | nodes to show (comma-separated or repeated) |
+| `-c, --config <NAME_OR_PATH>` | config profile in the config dir, or a path to a file |
+| `--interval <SECONDS>` | sampling interval |
+| `--theme <NAME>` | color theme |
+| `--once [--json]` | collect one sample per node, print it and exit |
+| `--clean` | ignore the saved config and do not save |
+| `--reset` | ignore the saved config and overwrite it on save |
+
+The config lives in `$XDG_CONFIG_HOME/clustertop/config.toml` (default `~/.config/clustertop/config.toml`) and is edited in the Config tab (`W` saves config and view layout). A man page is in [`packaging/man/clustertop.1`](packaging/man/clustertop.1). The binary is `clustertop`; packages may add `ct` as a short alias.
+
+For a static musl binary, packages (tarball, .deb, Arch PKGBUILD) and an optional Ansible role, see [`packaging/README.md`](packaging/README.md) and [`ansible/README.md`](ansible/README.md).
+
+## How it connects
+
+clustertop picks the best tier per node automatically in one SSH round trip and falls back to Tier 0 if no compatible agent is found.
+
+| Tier | Remote needs | How |
 |---|---|---|
-| 0 | `sh`, `/proc`, GNU or busybox tools | embedded probe script streamed via `ssh -T` |
-| 1 | `clustertop` in `$PATH` | `ssh node` runs `clustertop agent --auto` (`agent --stdio` serves the same protocol directly) |
-| 2 | `clustertop` + systemd units | read-only daemon (user `clustertop`) on a unix socket for group `clustertop` (ADR 0007), bridged by `clustertop agent --connect` |
+| 0 | `sh`, `/proc`, GNU or busybox tools | a probe script streamed over `ssh -T`; nothing is written to the remote disk |
+| 1 | `clustertop` in `$PATH` | `ssh` runs `clustertop agent --auto` |
+| 2 | `clustertop` + systemd units | a read-only daemon on a unix socket, reached via `clustertop agent --connect` |
 
-The TUI auto-detects the best tier per node in one ssh round trip (`CTAGENT <tier> <proto>` or `CTNEEDPROBE`, falling back to Tier 0 on a missing, refusing or incompatible agent). Root SSH users get full visibility already with Tier 1. On Tier 1 and 2, process and container scans run over the same connection and only while their view is visible; Tier 0 nodes use a separate ssh session per scan. When a scan or frame exceeds its budget, the panel title shows how many entries were omitted (protocol 2 agents and Tier 0; protocol 1 agents truncate silently). To bound its memory, an agent keeps previous cgroup values of about 256 KiB per client. With short ids that is several hundred containers with their own network, or roughly 2000 cgroups on the host network; longer ids or more interfaces mean fewer. Cgroups beyond that have no rates: protocol 2 flags them so the TUI shows `—` instead of `0` for CPU, IO and isolated network rates (sorting treats them as `0`); protocol 1 agents and Tier 0 show `0`.
+Tier 2 lets a non-root SSH user see all processes. Details on tiers, scan budgets, fairness between users and containers, and agent version display: [`docs/internals.md`](docs/internals.md).
 
-Process and container scan budgets are shared max-min fairly between owners so one user or container cannot displace others. Entries under `user.slice/user-<uid>.slice` count toward that UID, entries under a container cgroup count toward the outermost container, and everything else counts by UID (processes) or the path up to the first non-slice (cgroups). Known limits of this rule: hosts without `systemd-logind` have no user slices and hosts without cgroup v2 have no cgroups to group by, so subordinate UIDs count separately there; subordinate UIDs used outside user slices and containers (for example in a service or batch job without a logind session) also count separately; and anyone allowed to create containers (such as restricted Incus/LXD projects or Kubernetes pods) can create multiple owners without root-equivalent rights.
+## Optional: Tier 2 agent setup (per node)
 
-For a node served by an agent, the TUI and `--once` show the agent release and negotiated protocol (`agent 2026.12.6 p2`, in `--once --json` the `agent` object, `null` otherwise). `≠client` (`differs_from_client`) marks a release or protocol other than the client's. On a single node's view a matching agent is on the CPU panel border; a differing one follows the state in the header.
-
-### Tier 2 setup (optional, per node)
-
-Units live in [`packaging/systemd/`](packaging/systemd). Install `clustertop` as `/usr/bin/clustertop`, then:
+Install `clustertop` as `/usr/bin/clustertop`, then, with the units from [`packaging/systemd/`](packaging/systemd):
 
 ```sh
 install -m 644 packaging/systemd/sysusers.d/clustertop.conf /usr/lib/sysusers.d/
 install -m 644 packaging/systemd/clustertop-agent.socket packaging/systemd/clustertop-agent.service /etc/systemd/system/
 systemd-sysusers
 systemctl enable --now clustertop-agent.socket
-usermod -aG clustertop <ssh-user>      # group membership = may read all process metadata (ADR 0007)
+usermod -aG clustertop <ssh-user>   # may read all process metadata (ADR 0007)
 ```
 
-After copying newer units, run `systemctl daemon-reload`. Before removing them, run `systemctl disable --now clustertop-agent.socket`, which also stops the daemon and removes the socket file.
-
-The daemon runs as user `clustertop` with only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`, serves a closed read-only protocol on `/run/clustertop/agent.sock` (mode 0660, group `clustertop`), has no network listener and exits after 60 s without clients.
-
-The binary is installed as `clustertop`; `ct` is an optional symlink (ADR 0008).
-
-## Language / layout
-
-Rust, static musl binary. Cargo workspace in [`crates/`](crates): `ct-proto`, `ct-collect`, `ct-agent`, `ct-tui`, `clustertop` (binary, in `crates/ct`).
-
-## Project conventions
-
-- Docs: [`AGENTS.md`](AGENTS.md) (contributors and AI agents), [`ADR/`](ADR) (decisions), [`docs/`](docs).
-- Issues are plain markdown: `issues/` (open), `issues/closed/`, `issues/plans/`. See [`issues/README.md`](issues/README.md).
-- Commits use prefixes `feat|fix|doc|chore|refactor|test|ci|perf|style`, enforced by `.githooks/commit-msg` (run `scripts/install-hooks.sh` once).
-- Versions: `vYYYY.MM.major.minor` git tags, see [`docs/versioning.md`](docs/versioning.md). Releases tracked in [`RELEASES.md`](RELEASES.md), cut with `scripts/release.sh`.
-- Packaging (musl tarball, .deb, Arch PKGBUILD, [`packaging/`](packaging/README.md)) and Ansible deployment ([`ansible/`](ansible)) live outside the program core (ADR 0008).
+The daemon runs as user `clustertop` with only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`, has no network listener and exits after 60 s without clients. Updating and removing the units: [`docs/internals.md`](docs/internals.md#tier-2-daemon-details).
 
 ## Keys
+
 | Key | Action |
-|-----|--------|
-| `q` | quit |
-| `?` / `h` | help overlay |
-| `1`..`9`, `Tab`, arrows | switch tabs |
-| `c` | toggle CPU stacked / normalized |
+|---|---|
+| `q`, `Ctrl-C` | quit |
+| `?`, `h` | help overlay |
+| `Tab`, `←` `→`, `1`..`9` | switch tabs |
+| `c` | CPU stacked / normalized |
+| `n` | network summed / per node |
+| `v` | cycle side pane (off / processes / containers) |
+| `p` | merged process table |
+| `s`, `r` | cycle / reverse sort |
+| `l`, `b` | processes: top-N per node, basename |
+| `/` | filter (Enter applies, Esc clears) |
+| `T`, `x` | per-node process tree, kernel threads in it |
+| `f`, `g`, `↑` `↓`, `Enter`, `PgUp` `PgDn` | containers: filter by kind, group, select, show processes, page |
+| `Space`, `J` `K`, `a` `e` `g` `d` `s` | Config tab: toggle, reorder, add / edit / global / delete / save |
 | `t` | cycle theme |
-| `p` | toggle merged process table |
-| `s` / `r` | cycle / reverse process sort |
-| `/` | filter processes (Enter accepts, Esc clears) |
-| `T` | toggle per-node process tree |
-| `x` | show/hide kernel threads in the process tree (hidden by default) |
-| `g`, `↑↓`, `Enter` | Containers tab: group, select, drill down to processes |
+| `W` | save config and view layout |
+
+## Documentation and contributing
+
+- [`AGENTS.md`](AGENTS.md): rules for contributors and AI assistants (generic, read-only, Linux only, no history).
+- [`ADR/`](ADR): design decisions. [`docs/`](docs): internals, testing, versioning, roadmap.
+- [`issues/`](issues): plain-markdown issue tracker, see [`issues/README.md`](issues/README.md).
+- Build and check: `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace`. Commit messages follow `type(scope): subject`; run `scripts/install-hooks.sh` once per clone.
+- Versions are `vYYYY.MM.major.minor` tags ([`docs/versioning.md`](docs/versioning.md)), listed in [`RELEASES.md`](RELEASES.md).
 
 ## License
 
