@@ -2,7 +2,7 @@
 - Status: closed
 - Type: chore
 - Opened: 2026-11-23
-- Closed: 2026-11-23 (commits 4165791 refactor, 66d2173 and the PIDS-column fix, 0b8542f snapshots)
+- Closed: 2026-11-23 (commits 976aeaf refactor, da10ed5 and the PIDS-column fix, df6ebe1 snapshots)
 - Plan: [plans/0011-shared-ui-style-layer.md](../plans/0011-shared-ui-style-layer.md)
 - ADR: [0010](../../ADR/0010-shared-ui-style-layer.md)
 ## Description

@@ -24,4 +24,4 @@ CPU and network braille charts still jump and reshape historical spikes on every
 
 ## Notes
 
-- Existing tests used exact synthetic `interval_secs` and exact `k * bucket_ms` timestamps, which masked both the `bucket_ms` jitter and boundary-straddling bugs introduced in `f1cc1f9` / `52221b9`.
+- Existing tests used exact synthetic `interval_secs` and exact `k * bucket_ms` timestamps, which masked both the `bucket_ms` jitter and boundary-straddling bugs introduced in `5853afb` / `2b5c975`.
