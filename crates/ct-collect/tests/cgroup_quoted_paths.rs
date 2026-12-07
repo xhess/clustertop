@@ -128,20 +128,23 @@ fn probe_lists_cgroups_with_unusual_names() {
         let output = child.wait_with_output().expect("wait sh");
         assert!(output.status.success());
 
-        // `head` runs in the C locale whatever the session locale is.
-        assert!(
-            output
-                .stdout
-                .split(|&b| b == b'\n')
-                .filter(|line| line.starts_with(b"==> "))
-                .all(<[u8]>::is_ascii),
-            "LC_ALL={locale}"
-        );
+        // Where `head` quotes (not in older coreutils, such as 9.4), it runs in the C locale
+        // whatever the session locale is, so its headers are ASCII.
+        let headers: Vec<&[u8]> = output
+            .stdout
+            .split(|&b| b == b'\n')
+            .filter(|line| line.starts_with(b"==> "))
+            .collect();
+        if headers.iter().any(|line| line.starts_with(b"==> '")) {
+            assert!(
+                headers.iter().all(|line| line.is_ascii()),
+                "LC_ALL={locale}"
+            );
+        }
 
-        // The temp root needs no escaping, so it appears literally even in quoted headers.
-        let text = String::from_utf8(output.stdout)
-            .expect("utf-8 output")
-            .replace(root_str, "/sys/fs/cgroup");
+        // Decoded lossily, as the client does. The temp root needs no escaping, so it appears
+        // literally even in quoted headers.
+        let text = String::from_utf8_lossy(&output.stdout).replace(root_str, "/sys/fs/cgroup");
         let tick = parse_cgroup_tick(&text).expect("parse");
         let mut got = ids(&tick);
         got.sort_unstable();
