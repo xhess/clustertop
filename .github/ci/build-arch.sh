@@ -4,6 +4,9 @@
 # Usage: build-arch.sh DIR
 set -eu
 
+# The container image does not unpack /usr/share/doc, where Arch's Rust keeps the license
+# texts that THIRD-PARTY-LICENSES needs.
+sed -i '/^NoExtract.*usr\/share\/doc\//d' /etc/pacman.conf
 pacman -Syu --noconfirm --needed base-devel rust rust-src python
 useradd -m build
 cp -r "$1" /home/build/recipe
