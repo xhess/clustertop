@@ -2,6 +2,7 @@
 
 use std::io;
 use std::process::Stdio;
+use std::time::Duration;
 
 use ct_collect::PROBE_SCRIPT;
 use ct_proto::{encode_frame, FrameDecoder, Msg, NodeId};
@@ -14,6 +15,17 @@ pub const MAX_STDERR_BYTES: usize = 4096;
 
 /// Longest stdout line accepted from a probe; its `head` calls cap each file at 64 KiB.
 pub const MAX_LINE_BYTES: usize = 512 * 1024;
+
+/// How long the stderr of a killed child is awaited. A grandchild, such as the probe's
+/// `sleep` under dash, outlives the shell and keeps the pipe open.
+const KILLED_STDERR_WAIT: Duration = Duration::from_millis(500);
+
+async fn killed_stderr_tail(task: &mut JoinHandle<String>) -> String {
+    match tokio::time::timeout(KILLED_STDERR_WAIT, task).await {
+        Ok(Ok(tail)) => tail,
+        _ => String::new(),
+    }
+}
 
 /// Exit status and captured stderr tail of a completed probe process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +121,11 @@ impl SpawnedProbe {
     /// Returns an `io::Error` if waiting on the child process fails.
     pub async fn kill_and_finish(mut self) -> io::Result<ProbeExit> {
         let _ = self.child.start_kill();
-        self.finish().await
+        let status = self.child.wait().await?;
+        Ok(ProbeExit {
+            code: status.code(),
+            stderr_tail: killed_stderr_tail(&mut self.stderr_task).await,
+        })
     }
 }
 
@@ -266,7 +282,11 @@ impl SpawnedAgent {
     /// Returns an `io::Error` if waiting fails.
     pub async fn kill_and_finish(mut self) -> io::Result<ProbeExit> {
         let _ = self.child.start_kill();
-        self.finish().await
+        let status = self.child.wait().await?;
+        Ok(ProbeExit {
+            code: status.code(),
+            stderr_tail: killed_stderr_tail(&mut self.stderr_task).await,
+        })
     }
 }
 
