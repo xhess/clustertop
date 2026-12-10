@@ -4,7 +4,17 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "ADR/**"
+      - "docs/**"
+      - "issues/**"
+      - "*.md"
   pull_request:
+    paths-ignore:
+      - "ADR/**"
+      - "docs/**"
+      - "issues/**"
+      - "*.md"
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
