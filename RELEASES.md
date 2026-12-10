@@ -1,5 +1,13 @@
 # Releases
 
+## v2026.12.0.11 (2026-12-10)
+
+### Fixes
+- fix(collect): improve scan tick truncation fairness and stability
+- fix(packaging): allow Debian copyright file to cover stripped rust-src licenses
+- fix(collect): classify systemd-nspawn template units as nspawn
+- fix(probe): tighten E2BIG fallback and redirections in batched probes
+
 ## v2026.12.0.10 (2026-12-07)
 
 ### Fixes
