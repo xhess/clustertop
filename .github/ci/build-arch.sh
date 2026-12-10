@@ -9,7 +9,7 @@ set -eu
 sed -i '/^NoExtract.*usr\/share\/doc\//d' /etc/pacman.conf
 pacman -Syu --noconfirm --needed base-devel rust rust-src python
 useradd -m build
-cp -r "$1" /home/build/recipe
+cp -R "$1" /home/build/recipe
 chown -R build /home/build/recipe
 su build -c 'cd /home/build/recipe && makepkg --force'
 for pkg in /home/build/recipe/*.pkg.tar.zst; do
