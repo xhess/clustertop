@@ -30,20 +30,26 @@
     ct_long=$ct_long$ct_long$ct_long$ct_long
     ct_long=$ct_long$ct_long$ct_long$ct_long
     # The first 256 bytes of each file behind its header, however long the command line
-    # is (#0019). The final /dev/null closes the last one.
+    # is (#0019). The final /dev/null closes the last one; the trailing newline keeps a
+    # mid-line kill from joining the next header onto the previous command line (#0028).
     ct_head() {
         LC_ALL=C head -c 256 "$@" "/dev${ct_long}null" 2>/dev/null
+        ct_rc=$?
+        printf '\n'
+        return "$ct_rc"
     }
     # One `head` for all command line files. On a node with so many processes that it
-    # cannot be executed (status 126: the kernel's argument limit), one per last digit of
+    # cannot be executed (E2BIG: status 126, or 2 in old dash), one per last digit of
     # the PID, or per last two. The shell splits by glob; "$@" grown file by file would
-    # be slow (#0023).
+    # be slow (#0023, #0028).
     ct_cmdlines() {
         ct_head /proc$ct_long[0-9]*/cmdline
-        [ "$?" -ge 126 ] || return 0
+        ct_rc=$?
+        [ "$ct_rc" -eq 126 ] || [ "$ct_rc" -eq 2 ] || return 0
         for ct_d in 0 1 2 3 4 5 6 7 8 9; do
             ct_head /proc$ct_long$ct_d/cmdline /proc$ct_long[0-9]*$ct_d/cmdline
-            [ "$?" -ge 126 ] || continue
+            ct_rc=$?
+            [ "$ct_rc" -eq 126 ] || [ "$ct_rc" -eq 2 ] || continue
             ct_head /proc$ct_long$ct_d/cmdline
             for ct_e in 0 1 2 3 4 5 6 7 8 9; do
                 ct_head /proc$ct_long$ct_e$ct_d/cmdline \

@@ -43,7 +43,7 @@
             # A newline in a name would split its `head` header (cgroupfs refuses one).
             case "$ct_d" in *"$ct_nl"*) continue ;; esac
             ct_pid=""
-            if read -r ct_pid <"$ct_d/cgroup.procs" 2>/dev/null; then
+            if read -r ct_pid 2>/dev/null <"$ct_d/cgroup.procs"; then
                 case "$ct_pid" in
                     ''|*[!0-9]*) ct_pid="" ;;
                     *)
@@ -83,14 +83,15 @@
     }
     printf 'CTCGPROBE 1\n'
     while :; do
-        read -r ct_uptime </proc/uptime 2>/dev/null || ct_uptime=""
+        read -r ct_uptime 2>/dev/null </proc/uptime || ct_uptime=""
         printf '@T %s\n' "$ct_uptime"
         ct_host_ns=""
         if [ "$ct_has_rl" -eq 1 ]; then
             ct_host_ns=$(readlink /proc/1/ns/net 2>/dev/null) || ct_host_ns=""
         fi
         # All `N` lines precede the files: a walk of its own, only where the host
-        # namespace is readable.
+        # namespace is readable. A cgroup that appears or changes its first PID between
+        # the two walks has no `N` line for that tick and resolves on the next (#0028).
         if [ -n "$ct_host_ns" ]; then
             printf 'N 1 %s\n' "$ct_host_ns"
             ct_walk netns
