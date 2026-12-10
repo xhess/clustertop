@@ -8,4 +8,6 @@ The classifier (`crates/ct-collect/src/cgroup_classify.rs`) knows nspawn contain
 - The cgroup layout of a container started with `machinectl start` is verified on a real host.
 - Such containers are classified as nspawn, with the machine name.
 ## Notes
-Seen with synthetic data while making the README screenshots; not observed on a real host.
+- Seen with synthetic data while making the README screenshots; not observed on a real host.
+- Classifier rule for `systemd-nspawn@<name>.service` (`CgroupKind::Nspawn`) and unit tests (direct classification + nested service parent resolution) are implemented in `crates/ct-collect/src/cgroup_classify.rs`.
+- Kept open pending manual real-host verification of the cgroup layout produced by `machinectl start`.

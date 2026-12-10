@@ -53,6 +53,13 @@ const SEGMENT_RULES: &[SegmentRule] = &[
         keep_full_name: false,
     },
     SegmentRule {
+        prefix: "systemd-nspawn@",
+        suffix: ".service",
+        kind: CgroupKind::Nspawn,
+        is_runtime_id: false,
+        keep_full_name: false,
+    },
+    SegmentRule {
         prefix: "user@",
         suffix: ".service",
         kind: CgroupKind::SystemdUser,
@@ -405,6 +412,19 @@ mod tests {
             Case {
                 path: "/sys/fs/cgroup/machine.slice/machine-debian\\x2d01.scope",
                 expected: Some((CgroupKind::Nspawn, "debian\\x2d01", None, None)),
+            },
+            Case {
+                path: "/sys/fs/cgroup/machine.slice/systemd-nspawn@debian-01.service",
+                expected: Some((CgroupKind::Nspawn, "debian-01", None, None)),
+            },
+            Case {
+                path: "/sys/fs/cgroup/machine.slice/systemd-nspawn@debian-01.service/system.slice/nginx.service",
+                expected: Some((
+                    CgroupKind::SystemdUnit,
+                    "nginx.service",
+                    None,
+                    Some("/machine.slice/systemd-nspawn@debian-01.service"),
+                )),
             },
             // k3s / Kubernetes (cgroupfs)
             Case {
