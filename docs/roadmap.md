@@ -1,6 +1,6 @@
-# Roadmap (proposal)
+# Roadmap
 
-Milestones group issues; each milestone ends with a release tag. Status: **proposal, 2026-11-22**.
+Milestones group issues; each milestone ends with a release tag. Status: **M0–M4 completed and published as of 2026-12-10** (latest release: `v2026.12.0.11`; original proposal 2026-11-22).
 
 ```mermaid
 flowchart LR
@@ -10,10 +10,11 @@ flowchart LR
   M3 --> M4["M4 agent tiers + packaging<br/>0006 + 0007 + 0005/0009"]
 ```
 
-## Order of open issues (proposal, 2026-12-07)
-1. Left over from publishing: 0034 (with 0030). Low priority: 0027, 0035.
-
-Manual tests by the maintainer: 0002, 0006.
+## Open issues (as of 2026-12-10)
+- **Bug / follow-up**: `#0038` (nspawn template units shown as unit).
+- **Publishing follow-up**: `#0034` (open points before publishing).
+- **Low priority**: `#0027` (aarch64 build), `#0035` (cgroup names invalid UTF-8 merge).
+- **Manual tests by the maintainer**: `#0002` (SSH session manager), `#0006` (agent tiers).
 
 ## M0: dev baseline (0008)
 MSRV/edition, lints, `scripts/check.sh`, musl target. No feature code. Small; can be one commit.
