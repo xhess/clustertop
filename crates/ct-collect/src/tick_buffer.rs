@@ -5,10 +5,11 @@
 //! exceeds a limit loses entries, never its framing, and memory stays bounded however much
 //! the node sends (#0020).
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
-use crate::cgroup_classify::{normalize_segments, outermost_container};
+use crate::cgroup_classify::{classify_cgroup, normalize_segments, outermost_container};
 use crate::cgroup_parser::unquote_header_path;
 use crate::parser::parse_net_dev;
 
@@ -86,13 +87,23 @@ pub fn cgroup_owner(path: &str) -> ScanOwner {
     ScanOwner::Cgroup(format!("/{}", segs[..end].join("/")))
 }
 
+#[derive(Debug, Default)]
+struct OwnerEntries {
+    bytes: usize,
+    /// Ordered by `(priority, Reverse(order), id)` so `pop_first()` evicts the
+    /// lowest-priority entry, breaking ties by evicting the latest (`order`) first.
+    entries: BTreeSet<(u64, Reverse<u64>, u32)>,
+}
+
 /// A byte budget shared max-min fairly between owners: while over the limit, the owner
-/// holding the most loses its latest entry.
+/// holding the most loses its lowest-priority entry (ties broken by latest added).
 #[derive(Debug)]
 pub struct Pool<K> {
     limit: usize,
     total: usize,
-    owners: HashMap<K, (usize, Vec<(u32, usize)>)>,
+    next_order: u64,
+    owners: HashMap<K, OwnerEntries>,
+    entry_meta: HashMap<u32, (K, u64, u64, usize)>,
     by_size: BTreeSet<(usize, K)>,
 }
 
@@ -103,46 +114,114 @@ impl<K: Clone + Ord + Hash> Pool<K> {
         Self {
             limit,
             total: 0,
+            next_order: 0,
             owners: HashMap::new(),
+            entry_meta: HashMap::new(),
             by_size: BTreeSet::new(),
         }
     }
 
-    /// Charges `cost` for entry `id` of `owner`; returns the entries to drop from this pool.
+    /// Charges `cost` for entry `id` of `owner` with default priority; returns the entries
+    /// to drop from this pool.
     pub fn add(&mut self, owner: K, id: u32, cost: usize) -> Vec<u32> {
-        let (bytes, ids) = self.owners.entry(owner.clone()).or_default();
-        let mut key = (*bytes, owner);
-        self.by_size.remove(&key);
-        match ids.last_mut() {
-            Some((last, charged)) if *last == id => *charged += cost,
-            _ => ids.push((id, cost)),
+        self.add_with_priority(owner, id, cost, 0)
+    }
+
+    /// Charges `cost` for entry `id` of `owner` with the given `priority` (higher values
+    /// are kept longer); returns the entries to drop from this pool.
+    pub fn add_with_priority(&mut self, owner: K, id: u32, cost: usize, priority: u64) -> Vec<u32> {
+        if let Some((existing_owner, _, _, existing_cost)) = self.entry_meta.get_mut(&id) {
+            if let Some(owner_entries) = self.owners.get_mut(existing_owner) {
+                self.by_size
+                    .remove(&(owner_entries.bytes, existing_owner.clone()));
+                *existing_cost += cost;
+                owner_entries.bytes += cost;
+                self.by_size
+                    .insert((owner_entries.bytes, existing_owner.clone()));
+                self.total += cost;
+            }
+        } else {
+            let order = self.next_order;
+            self.next_order = self.next_order.wrapping_add(1);
+            let owner_entries = self.owners.entry(owner.clone()).or_default();
+            self.by_size.remove(&(owner_entries.bytes, owner.clone()));
+            owner_entries.entries.insert((priority, Reverse(order), id));
+            owner_entries.bytes += cost;
+            self.by_size.insert((owner_entries.bytes, owner.clone()));
+            self.entry_meta.insert(id, (owner, priority, order, cost));
+            self.total += cost;
         }
-        *bytes += cost;
-        key.0 = *bytes;
-        self.by_size.insert(key);
-        self.total += cost;
 
         let mut dropped = Vec::new();
         while self.total > self.limit {
             let Some((_, largest)) = self.by_size.pop_last() else {
                 break;
             };
-            let Some((bytes, ids)) = self.owners.get_mut(&largest) else {
+            let Some(owner_entries) = self.owners.get_mut(&largest) else {
                 continue;
             };
-            let Some((id, cost)) = ids.pop() else {
+            let Some((_, _, id)) = owner_entries.entries.pop_first() else {
                 continue;
             };
-            *bytes -= cost;
+            let cost = self.entry_meta.remove(&id).map_or(0, |(_, _, _, c)| c);
+            owner_entries.bytes -= cost;
             self.total -= cost;
             dropped.push(id);
-            if ids.is_empty() {
+            if owner_entries.entries.is_empty() {
                 self.owners.remove(&largest);
             } else {
-                self.by_size.insert((*bytes, largest));
+                self.by_size.insert((owner_entries.bytes, largest));
             }
         }
         dropped
+    }
+}
+
+/// Extracts `(is_running, cpu_ticks, start_ticks, rss_pages)` from a `/proc/[pid]/stat`
+/// payload (the part after `P <uid>\t`).
+fn stat_activity(stat: &str) -> (bool, u64, u64, u64) {
+    let Some(close_paren) = stat.rfind(')') else {
+        return (false, 0, 0, 0);
+    };
+    let mut fields = stat[close_paren + 1..].split_whitespace();
+    let is_running = fields.next().is_some_and(|s| s == "R");
+    let utime: u64 = fields.nth(10).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let stime: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let start_ticks: u64 = fields.nth(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let rss_pages: u64 = fields
+        .nth(1)
+        .and_then(|s| s.parse::<i64>().ok())
+        .and_then(|v| u64::try_from(v.max(0)).ok())
+        .unwrap_or(0);
+    (
+        is_running,
+        utime.saturating_add(stime),
+        start_ticks,
+        rss_pages,
+    )
+}
+
+/// Computes eviction priority for a process; higher values are kept longer.
+///
+/// Active processes (consuming CPU since the last tick or currently running) rank highest,
+/// followed by cumulative CPU and memory. Previously kept processes receive a hysteresis
+/// bonus so entries near the budget boundary do not flap between ticks.
+fn proc_priority(
+    is_running: bool,
+    cpu_delta: u64,
+    cpu_ticks: u64,
+    rss_pages: u64,
+    was_kept: bool,
+) -> u64 {
+    let base = cpu_delta
+        .saturating_mul(1_000_000)
+        .saturating_add(if is_running { 100_000 } else { 0 })
+        .saturating_add(cpu_ticks.saturating_mul(100))
+        .saturating_add(rss_pages);
+    if was_kept {
+        base.saturating_add(base / 4).saturating_add(1_000)
+    } else {
+        base
     }
 }
 
@@ -151,6 +230,9 @@ struct ProcLines {
     owner: ScanOwner,
     /// Arrival order of the `P` line.
     seq: usize,
+    priority: u64,
+    start_ticks: u64,
+    cpu_ticks: u64,
     stat: String,
     cgroup: Option<String>,
     cmdline: Option<String>,
@@ -162,6 +244,10 @@ struct PendingProc {
     uid: u32,
     stat: String,
     cost: usize,
+    is_running: bool,
+    cpu_ticks: u64,
+    start_ticks: u64,
+    rss_pages: u64,
 }
 
 /// One `CTPROCPROBE` tick with bounded size.
@@ -179,6 +265,8 @@ pub struct ProcTickBuffer {
     cmds: Pool<ScanOwner>,
     seq: usize,
     omitted: usize,
+    /// `(start_ticks, cpu_ticks)` of processes kept in the previous finished tick.
+    prev_kept: HashMap<u32, (u64, u64)>,
 }
 
 impl Default for ProcTickBuffer {
@@ -198,12 +286,15 @@ impl ProcTickBuffer {
             cmds: Pool::new(cmd_bytes),
             seq: 0,
             omitted: 0,
+            prev_kept: HashMap::new(),
         }
     }
 
     /// Discards what was collected and starts a tick with its `@T` line.
     pub fn start(&mut self, t_line: &str) {
+        let prev_kept = std::mem::take(&mut self.prev_kept);
         *self = Self::with_limits(self.procs.limit, self.cmds.limit);
+        self.prev_kept = prev_kept;
         t_line.clone_into(&mut self.start);
     }
 
@@ -219,11 +310,16 @@ impl ProcTickBuffer {
             let pid = stat.split(' ').next().and_then(|s| s.parse().ok());
             if let (Ok(uid), Some(pid)) = (uid.parse(), pid) {
                 if !self.entries.contains_key(&pid) {
+                    let (is_running, cpu_ticks, start_ticks, rss_pages) = stat_activity(stat);
                     self.pending = Some(PendingProc {
                         pid,
                         uid,
                         stat: line.to_owned(),
                         cost,
+                        is_running,
+                        cpu_ticks,
+                        start_ticks,
+                        rss_pages,
                     });
                 }
             }
@@ -252,7 +348,8 @@ impl ProcTickBuffer {
             if entry.cmdline.is_none() {
                 entry.cmdline = Some(line.to_owned());
                 let owner = entry.owner.clone();
-                for pid in self.cmds.add(owner, pid, cost) {
+                let priority = entry.priority;
+                for pid in self.cmds.add_with_priority(owner, pid, cost, priority) {
                     if let Some(entry) = self.entries.get_mut(&pid) {
                         entry.cmdline = None;
                     }
@@ -273,18 +370,40 @@ impl ProcTickBuffer {
             None => (None, None, 0),
         };
         let owner = process_owner(pending.uid, cg_path);
+        let prev = self
+            .prev_kept
+            .get(&pending.pid)
+            .copied()
+            .filter(|&(st, _)| st == pending.start_ticks);
+        let was_kept = prev.is_some();
+        let cpu_delta = prev.map_or(0, |(_, prev_cpu)| {
+            pending.cpu_ticks.saturating_sub(prev_cpu)
+        });
+        let priority = proc_priority(
+            pending.is_running,
+            cpu_delta,
+            pending.cpu_ticks,
+            pending.rss_pages,
+            was_kept,
+        );
         let entry = ProcLines {
             owner: owner.clone(),
             seq: self.seq,
+            priority,
+            start_ticks: pending.start_ticks,
+            cpu_ticks: pending.cpu_ticks,
             stat: pending.stat,
             cgroup: cgroup_line,
             cmdline: None,
         };
         self.seq += 1;
         self.entries.insert(pending.pid, entry);
-        let dropped = self
-            .procs
-            .add(owner, pending.pid, pending.cost.saturating_add(cg_cost));
+        let dropped = self.procs.add_with_priority(
+            owner,
+            pending.pid,
+            pending.cost.saturating_add(cg_cost),
+            priority,
+        );
         self.drop_processes(&dropped);
     }
 
@@ -315,6 +434,11 @@ impl ProcTickBuffer {
         }
         text.push_str("@E\n");
         let omitted = self.omitted;
+        self.prev_kept = self
+            .entries
+            .iter()
+            .map(|(&pid, e)| (pid, (e.start_ticks, e.cpu_ticks)))
+            .collect();
         self.start("");
         (text, omitted)
     }
@@ -356,6 +480,13 @@ struct Block {
     host_net: bool,
 }
 
+#[derive(Debug)]
+struct StoredBlock {
+    rel: String,
+    text: String,
+    listed: bool,
+}
+
 /// One `CTCGPROBE` tick with bounded size.
 ///
 /// Only the lines the parser reads are kept, and of the `net/dev` of a process in the host
@@ -373,12 +504,14 @@ pub struct CgroupTickBuffer {
     pid_netns: HashMap<u32, String>,
     block: Block,
     /// The kept cgroups, by arrival order.
-    blocks: HashMap<u32, String>,
+    blocks: HashMap<u32, StoredBlock>,
     pool: Pool<ScanOwner>,
     seq: u32,
     content: Content,
     in_files: bool,
     omitted: usize,
+    /// Relative paths of cgroups kept in the previous finished tick.
+    prev_kept: HashSet<String>,
 }
 
 impl Default for CgroupTickBuffer {
@@ -402,12 +535,15 @@ impl CgroupTickBuffer {
             content: Content::Skip,
             in_files: false,
             omitted: 0,
+            prev_kept: HashSet::new(),
         }
     }
 
     /// Discards what was collected and starts a tick with its `@T` line.
     pub fn start(&mut self, t_line: &str) {
+        let prev_kept = std::mem::take(&mut self.prev_kept);
         *self = Self::with_limit(self.limit);
+        self.prev_kept = prev_kept;
         push_line(&mut self.text, t_line);
     }
 
@@ -533,35 +669,51 @@ impl CgroupTickBuffer {
             }
             return;
         };
+        let listed = classify_cgroup(rel).is_some();
         if block.too_big {
-            self.omitted += 1;
+            if listed {
+                self.omitted += 1;
+            }
             return;
         }
         let owner = cgroup_owner(rel);
         let cost = block.text.len().saturating_add(LINE_COST);
+        let priority = u64::from(self.prev_kept.contains(rel));
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
-        self.blocks.insert(seq, block.text);
+        self.blocks.insert(
+            seq,
+            StoredBlock {
+                rel: rel.to_owned(),
+                text: block.text,
+                listed,
+            },
+        );
         self.pool.limit = self.limit.saturating_sub(self.text.len());
-        for seq in self.pool.add(owner, seq, cost) {
-            if self.blocks.remove(&seq).is_some() {
-                self.omitted += 1;
+        for seq in self.pool.add_with_priority(owner, seq, cost, priority) {
+            if let Some(evicted) = self.blocks.remove(&seq) {
+                if evicted.listed {
+                    self.omitted += 1;
+                }
             }
         }
     }
 
-    /// The tick text, ending in `@E`, and the number of cgroups left out of it.
+    /// The tick text, ending in `@E`, and the number of listed cgroups left out of it.
     pub fn finish(&mut self) -> (String, usize) {
         self.flush();
         let mut text = std::mem::take(&mut self.text);
         let mut blocks: Vec<_> = std::mem::take(&mut self.blocks).into_iter().collect();
         blocks.sort_unstable_by_key(|&(seq, _)| seq);
+        let mut next_prev_kept = HashSet::with_capacity(blocks.len());
         for (_, block) in blocks {
-            text.push_str(&block);
+            next_prev_kept.insert(block.rel);
+            text.push_str(&block.text);
         }
         text.push_str("@E\n");
         let omitted = self.omitted;
         *self = Self::with_limit(self.limit);
+        self.prev_kept = next_prev_kept;
         (text, omitted)
     }
 }
@@ -769,8 +921,10 @@ mod tests {
         assert!(text.len() <= MAX_CGROUP_BYTES + 8, "{}", text.len());
         let tick = parse_cgroup_tick(&text).expect("framing intact");
         assert_ne!(tick.host_net, Vec::new());
-        assert!(omitted > 0);
-        assert_eq!(tick.cgroups.len() + omitted, rels.len() + 1);
+        // The dropped `lxc.payload.app/c*` entries are unlisted sub-cgroups, so they do
+        // not inflate `omitted`.
+        assert_eq!(omitted, 0);
+        assert!(tick.cgroups.len() < rels.len() + 1);
 
         let kept: Vec<&str> = tick.cgroups.iter().map(|c| c.id.as_str()).collect();
         for rel in rels.iter().filter(|r| !r.starts_with("lxc.payload.app/")) {
@@ -1109,8 +1263,9 @@ mod tests {
 
         let (text, omitted) = buffer.finish();
         let tick = parse_cgroup_tick(&text).expect("framing intact");
-        assert_eq!(tick.cgroups.len() + omitted, 160 + must_keep.len());
-        assert!(omitted > 100, "omitted={omitted}");
+        // All dropped entries (`session-*.scope`, `docker/.../sub*`) are unlisted.
+        assert_eq!(omitted, 0);
+        assert!(tick.cgroups.len() < 60, "kept={}", tick.cgroups.len());
 
         let kept: Vec<&str> = tick.cgroups.iter().map(|c| c.id.as_str()).collect();
         for rel in must_keep {
@@ -1170,5 +1325,137 @@ mod tests {
         let samples = diff_cgroups(&prev, &cur);
         assert_eq!(samples, diff_cgroups(&parse(&raw_prev), &parse(&raw_cur)));
         assert_eq!(samples.len(), 4);
+    }
+
+    #[test]
+    fn cgroup_omitted_count_excludes_unlisted_cgroups() {
+        let mut buffer = CgroupTickBuffer::with_limit(24 * 1024);
+        buffer.start("@T 10.0 1.0");
+        buffer.push("@F");
+
+        let mut total_listed = 0usize;
+        // Flood with unlisted cgroups: slices, init.scope, monitor cgroups, plain subdirs.
+        for i in 0..10_u32 {
+            cgroup(&mut buffer, &format!("extra{i:02}.slice"), 100 + i * 2);
+            cgroup(&mut buffer, &format!("lxc.monitor.vm{i:02}"), 300 + i * 2);
+            cgroup(
+                &mut buffer,
+                &format!("system.slice/libpod-conmon-{i:04}.scope"),
+                500 + i * 2,
+            );
+        }
+        cgroup(&mut buffer, "init.scope", 700);
+        // Also flood with listed cgroups so some listed ones are kept and some dropped.
+        for i in 0..60_u32 {
+            let rel = format!("system.slice/app{i:03}.service");
+            assert!(classify_cgroup(&rel).is_some());
+            total_listed += 1;
+            cgroup(&mut buffer, &rel, 1000 + i * 2);
+        }
+
+        let (text, omitted) = buffer.finish();
+        let tick = parse_cgroup_tick(&text).expect("framing intact");
+        let kept_listed = tick
+            .cgroups
+            .iter()
+            .filter(|c| classify_cgroup(c.id.as_str()).is_some())
+            .count();
+        assert_eq!(kept_listed + omitted, total_listed);
+        assert!(omitted > 0);
+        assert!(omitted < total_listed);
+    }
+
+    fn stat_custom(pid: u32, state: char, utime: u64, stime: u64, rss: u64) -> String {
+        format!("{pid} (app) {state} 1 1 1 0 -1 0 0 0 0 0 {utime} {stime} 0 0 20 0 1 0 100 1000 {rss} 0")
+    }
+
+    #[test]
+    fn busy_processes_survive_truncation() {
+        let mut buffer = ProcTickBuffer::with_limits(12 * 1024, 4 * 1024);
+        buffer.start("@T 10.0 100 4096");
+        // 400 idle processes for UID 1000 arrive first.
+        for pid in 1..=400_u32 {
+            buffer.push(&format!("P 1000\t{}", stat_custom(pid, 'S', 5, 5, 10)));
+            buffer.push(&format!("G {pid}\t/system.slice/app.service"));
+        }
+        // Three busy processes for the same UID arrive last.
+        buffer.push(&format!("P 1000\t{}", stat_custom(401, 'R', 5, 5, 10)));
+        buffer.push("G 401\t/system.slice/app.service");
+        buffer.push(&format!("P 1000\t{}", stat_custom(402, 'S', 50_000, 0, 10)));
+        buffer.push("G 402\t/system.slice/app.service");
+        buffer.push(&format!("P 1000\t{}", stat_custom(403, 'S', 5, 5, 200_000)));
+        buffer.push("G 403\t/system.slice/app.service");
+        for pid in 1..=403_u32 {
+            buffer.push(&format!("C {pid}\t/usr/bin/app --id {pid}"));
+        }
+
+        let (text, omitted) = buffer.finish();
+        let tick = parse_proc_tick(&text).expect("framing intact");
+        assert!(omitted > 200, "omitted={omitted}");
+        for busy_pid in [401, 402, 403] {
+            let p = tick
+                .processes
+                .iter()
+                .find(|p| p.pid == busy_pid)
+                .unwrap_or_else(|| panic!("busy pid {busy_pid} was dropped"));
+            assert_eq!(p.command, format!("/usr/bin/app --id {busy_pid}"));
+        }
+    }
+
+    #[test]
+    fn proc_hysteresis_prevents_flapping_near_budget() {
+        let mut buffer = ProcTickBuffer::with_limits(8 * 1024, 4 * 1024);
+        let forward: Vec<(u32, u32)> = (1..=120).map(|pid| (1000, pid)).collect();
+        let mut reversed = forward.clone();
+        reversed.reverse();
+
+        let (t1, o1) = proc_tick(&mut buffer, &forward);
+        assert!(o1 > 0);
+        let kept1: BTreeSet<u32> = parse_proc_tick(&t1)
+            .expect("t1")
+            .processes
+            .into_iter()
+            .map(|p| p.pid)
+            .collect();
+
+        // Next tick arrives in reversed order: previously kept PIDs must stay kept.
+        let (t2, o2) = proc_tick(&mut buffer, &reversed);
+        assert!(o2 > 0);
+        let kept2: BTreeSet<u32> = parse_proc_tick(&t2)
+            .expect("t2")
+            .processes
+            .into_iter()
+            .map(|p| p.pid)
+            .collect();
+
+        assert_eq!(kept1, kept2);
+    }
+
+    #[test]
+    fn cgroup_hysteresis_prevents_flapping_near_budget() {
+        let mut buffer = CgroupTickBuffer::with_limit(8 * 1024);
+        let run = |buf: &mut CgroupTickBuffer, reverse: bool| -> BTreeSet<String> {
+            buf.start("@T 10.0 1.0");
+            buf.push("@F");
+            let mut ids: Vec<u32> = (0..80).collect();
+            if reverse {
+                ids.reverse();
+            }
+            for i in ids {
+                cgroup(buf, &format!("system.slice/s{i:04}.service"), 100 + i * 2);
+            }
+            let (text, omitted) = buf.finish();
+            assert!(omitted > 0);
+            parse_cgroup_tick(&text)
+                .expect("tick")
+                .cgroups
+                .into_iter()
+                .map(|c| c.id.as_str().to_owned())
+                .collect()
+        };
+
+        let kept1 = run(&mut buffer, false);
+        let kept2 = run(&mut buffer, true);
+        assert_eq!(kept1, kept2);
     }
 }

@@ -1,5 +1,5 @@
 # 0025: Rough edges of scan tick truncation
-- Status: open
+- Status: closed
 - Type: bug
 - Opened: 2026-11-28
 ## Description
