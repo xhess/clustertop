@@ -121,7 +121,13 @@ def rustc_print(*what):
 
 
 def std_notice(sysroot):
-    """The standard library notice of the toolchain, with the texts it refers to."""
+    """The standard library notice of the toolchain, with the texts it refers to.
+
+    Returns (text, covers_in_tree_components). The second value is True when
+    the notice is a Debian package copyright file covering the whole rustc
+    source tree (including library/ components whose duplicate license files
+    Debian strips from rust-src).
+    """
     # (copyright file, directory with license texts)
     places = [(f"{sysroot}/share/doc/rust/COPYRIGHT-library.html",
                f"{sysroot}/share/doc/rust/licenses")]
@@ -137,7 +143,7 @@ def std_notice(sysroot):
             continue
         body = read(notice)
         if not texts:  # Debian copyright file, texts included
-            return body
+            return body, True
         body = html_text(body)
         # Every license of the in-tree files needs its text.
         in_tree = body.rsplit("Out-of-tree dependencies", 1)[0]
@@ -156,7 +162,7 @@ def std_notice(sysroot):
         for name in sorted(have):
             if name in wanted or name in body:
                 parts.append(f"--- {name} ---\n\n{read(have[name])}")
-        return "\n\n".join(parts)
+        return "\n\n".join(parts), False
     die("no Rust standard library notice found")
 
 
@@ -197,7 +203,7 @@ def check_source_versions(libdir, rlibs, crates):
             die(f"Rust library sources do not match the toolchain: other version of {name}")
 
 
-def std_sources(sysroot, target):
+def std_sources(sysroot, target, covers_in_tree_components=False):
     """Sections for the code in the standard library that is not the Rust project's own."""
     source = f"{sysroot}/lib/rustlib/src/rust"
     library = f"{source}/library"
@@ -230,6 +236,8 @@ def std_sources(sysroot, target):
         path = os.path.join(library, component)
         files = license_files(path, component) if os.path.isdir(path) else []
         if not has_terms(files):
+            if covers_in_tree_components:
+                continue
             die(f"no license text in {path}")
         out.append(section(f"Rust standard library: library/{component}",
                            "\n\n".join(file_blocks(files))))
@@ -297,8 +305,9 @@ def main():
         die("no license text in: " + ", ".join(missing))
 
     sysroot = rustc_print("sysroot")
-    out.append(section("Rust standard library", std_notice(sysroot)))
-    out.extend(std_sources(sysroot, args.target))
+    notice, covers_in_tree = std_notice(sysroot)
+    out.append(section("Rust standard library", notice))
+    out.extend(std_sources(sysroot, args.target, covers_in_tree_components=covers_in_tree))
     if "-musl" in args.target:
         out.append(section("musl libc", musl_notice()))
 

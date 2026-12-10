@@ -59,9 +59,10 @@ A debhelper build is not provided here. If you write one:
     --target <triple> --out THIRD-PARTY-LICENSES
   ```
 
-  The needs and limits of [Third-party licenses](#third-party-licenses) apply. With Debian 13's
-  own `rustc` and `rust-src` (1.85) the script stops, because those library sources lack license
-  files it requires.
+  The needs and limits of [Third-party licenses](#third-party-licenses) apply. With Debian's
+  `rustc` and `rust-src` (such as Debian 13's 1.85), duplicate license files stripped from
+  `library/` components in `rust-src` are covered by the Debian package `copyright` file
+  (`/usr/share/doc/libstd-rust-dev/copyright` or `/usr/share/doc/rustc/copyright`).
 
 ## Maintainer address
 
