@@ -19,6 +19,7 @@ on:
       tag:
         description: "Existing tag, e.g. v2026.12.0.8"
         required: true
+        type: string
 
 env:
   RUST_VERSION: "1.100.1"
