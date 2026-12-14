@@ -1,0 +1,125 @@
+# Build the packages of a tag and deliver them on Forgejo (issue 0040).
+# Starts for a pushed "chore(publish): vX" commit (ADR 0015) or by hand for an existing tag.
+#
+# - .deb packages go to the Forgejo Debian registry,
+# - Arch packages to the Forgejo Arch registry,
+# - tarball, packages and SHA256SUMS to a draft release the maintainer publishes by hand.
+#
+# Needs a runner with Docker (the .deb test and the Arch build run in containers) and
+# the repository secret RELEASE_TOKEN: a token of the owner with write:repository and
+# write:package. Optional repository variables: DEB_DISTRIBUTION (default stable),
+# DEB_COMPONENT (default main), ARCH_REPOSITORY (default main).
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag, e.g. v2026.12.0.8"
+        required: true
+
+env:
+  RUST_VERSION: "1.100.1"
+  MAINTAINER: "xHeSs <xhess@die-hessens.de>"
+
+jobs:
+  release:
+    # Other pushes to main show up as skipped runs.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, 'chore(publish): v')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release
+    steps:
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          command -v git >/dev/null || { apt-get update -q && apt-get install -qy git ca-certificates; }
+          # The object format follows the commit id, so SHA-1 and SHA-256 repositories both work.
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then format=sha256; else format=sha1; fi
+          git init -q --object-format="$format" .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin '+refs/tags/*:refs/tags/*' "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+      - name: Check the runner
+        run: |
+          [ -n "${{ secrets.RELEASE_TOKEN }}" ] || { echo "Secret RELEASE_TOKEN is not set" >&2; exit 1; }
+          docker info >/dev/null || { echo "This runner has no usable Docker" >&2; exit 1; }
+      - name: Determine the tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag=$(.github/ci/release-tag.sh)
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - run: .github/ci/setup-ubuntu.sh package
+      - name: Build tarball, .deb and Arch recipe
+        run: scripts/package.sh --arch x86_64 --maintainer "$MAINTAINER" --out dist "$TAG"
+      - name: Test the .deb packages on Debian
+        run: >
+          docker run --rm -v "$PWD:/src:ro" debian:13
+          /src/.github/ci/test-deb.sh /src/dist "${TAG#v}"
+      - name: Build and test the Arch packages
+        run: >
+          docker run --rm -v "$PWD:/src" archlinux:base-devel
+          /src/.github/ci/build-arch.sh /src/dist/arch
+      - name: Publish to the Debian registry
+        env:
+          TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          DISTRIBUTION: ${{ vars.DEB_DISTRIBUTION || 'stable' }}
+          COMPONENT: ${{ vars.DEB_COMPONENT || 'main' }}
+        run: |
+          set -eu
+          # A version that exists already is answered with 409: delete it first to build again.
+          for f in dist/*.deb; do
+            curl -fsS --user "$OWNER:$TOKEN" --upload-file "$f" \
+              "$GITHUB_SERVER_URL/api/packages/$OWNER/debian/pool/$DISTRIBUTION/$COMPONENT/upload"
+          done
+      - name: Publish to the Arch registry
+        env:
+          TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ vars.ARCH_REPOSITORY || 'main' }}
+        run: |
+          set -eu
+          for f in dist/arch/*.pkg.tar.zst; do
+            curl -fsS -X PUT --user "$OWNER:$TOKEN" \
+              --header 'Content-Type: application/octet-stream' --data-binary "@$f" \
+              "$GITHUB_SERVER_URL/api/packages/$OWNER/arch/$REPOSITORY"
+          done
+      - name: Create the draft release
+        env:
+          TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          set -eu
+          mkdir assets
+          cp dist/*.tar.gz dist/*.deb dist/arch/*.pkg.tar.zst assets/
+          (cd assets && sha256sum -- * > ../SHA256SUMS) && mv SHA256SUMS assets/
+          # No release yet is a 404; any other error must not cut the notes short unnoticed.
+          code=$(curl -sS -o latest.json -w '%{http_code}' -H "Authorization: token $TOKEN" "$API/releases/latest")
+          case $code in
+            200) previous=$(jq -r .tag_name latest.json) ;;
+            404) previous= ;;
+            *) echo "releases/latest answered $code" >&2; exit 1 ;;
+          esac
+          .github/ci/release-notes.sh "$TAG" "$previous" > notes.md
+          # Drafts do not reserve their tag: a second run would add a second draft.
+          if curl -fsS -H "Authorization: token $TOKEN" "$API/releases?limit=50" | jq -e --arg t "$TAG" 'any(.[]; .tag_name == $t)' >/dev/null; then
+            echo "a release for $TAG exists; delete it to build it again" >&2
+            exit 1
+          fi
+          jq -n --arg tag "$TAG" --rawfile body notes.md \
+            '{tag_name: $tag, name: $tag, body: $body, draft: true}' > release.json
+          id=$(curl -fsS -X POST -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+            -d @release.json "$API/releases" | jq -r .id)
+          for f in assets/*; do
+            curl -fsS -X POST -H "Authorization: token $TOKEN" -F "attachment=@$f" \
+              "$API/releases/$id/assets?name=$(basename "$f")" >/dev/null
+          done
