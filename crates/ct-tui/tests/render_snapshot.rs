@@ -1684,7 +1684,11 @@ fn config_tab_renders_cleanly_and_panic_free_on_tiny_terminal() {
 
     let screen = render_to_string(&state, 100, 30);
     assert!(screen.contains("[Config]"));
-    assert!(screen.contains("Global: interval=2s"));
+    assert!(screen.contains("Global"));
+    assert!(screen.contains("Interval: 2s"));
+    assert!(screen.contains("Theme   : < btop-default >"));
+    assert!(screen.contains("palette: okabe-ito"));
+    assert!(screen.contains("Nodes"));
     assert!(screen.contains("node-a.example"));
     assert!(screen.contains("#e69f00"));
     assert!(screen.contains("[x]"));
@@ -3960,4 +3964,241 @@ fn selected_container_row_stays_readable_in_every_builtin_theme() {
             );
         }
     }
+}
+
+#[test]
+fn config_tab_inline_interval_edit_validate_error_cancel_and_key_swallow() {
+    use ct_tui::{ConfigAction, ConfigFocus, ConfigModal};
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut state = two_node_state(true);
+    state.set_config_action_tx(tx);
+    state.select_tab(state.config_tab_index());
+    assert_eq!(state.config_ui.focus, ConfigFocus::Nodes);
+    assert_eq!(state.config_ui.selected, 0);
+
+    // 'g' / 'G' no longer open any popup.
+    state.handle_key(KeyEvent::from(KeyCode::Char('g')));
+    assert!(matches!(state.config_ui.modal, ConfigModal::None));
+    state.handle_key(KeyEvent::from(KeyCode::Char('G')));
+    assert!(matches!(state.config_ui.modal, ConfigModal::None));
+
+    // Up from Nodes row 0 -> GlobalTheme -> GlobalInterval.
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalTheme);
+    state.handle_key(KeyEvent::from(KeyCode::Char('k')));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalInterval);
+
+    // 'Space', 'J', 'K', 'd' are no-ops on GlobalInterval.
+    state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+    state.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT));
+    state.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT));
+    state.handle_key(KeyEvent::from(KeyCode::Char('d')));
+    assert!(matches!(state.config_ui.modal, ConfigModal::None));
+    assert!(state.config_ui.snapshot.nodes[0].enabled);
+
+    // 'e' starts inline edit with current formatted duration.
+    state.handle_key(KeyEvent::from(KeyCode::Char('e')));
+    assert_eq!(state.config_ui.global_interval_input.as_deref(), Some("2s"));
+    let editing_screen = render_to_string(&state, 100, 30);
+    assert!(editing_screen.contains("> Interval: 2s_"));
+
+    // Swallow non-editing keys while editing (no quit, save, theme cycle, help, tab switch).
+    let before_theme = state.theme.name.clone();
+    for key in [
+        KeyCode::Tab,
+        KeyCode::BackTab,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Up,
+        KeyCode::Down,
+    ] {
+        state.handle_key(KeyEvent::from(key));
+        assert!(state.is_config_tab());
+        assert_eq!(state.config_ui.focus, ConfigFocus::GlobalInterval);
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Char('q')));
+    assert!(!state.should_quit);
+    state.handle_key(KeyEvent::from(KeyCode::Char('s')));
+    assert!(rx.try_recv().is_err());
+    state.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    assert_eq!(state.theme.name, before_theme);
+    state.handle_key(KeyEvent::from(KeyCode::Char('1')));
+    assert!(state.is_config_tab());
+    state.handle_key(KeyEvent::from(KeyCode::Char('?')));
+    assert!(!state.show_help);
+
+    // Esc cancels edit and restores buffer + clears error.
+    state.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(state.config_ui.global_interval_input.is_none());
+    assert!(state.config_ui.global_error.is_none());
+    assert!((state.config_ui.snapshot.interval_secs - 2.0).abs() < f64::EPSILON);
+
+    // Enter starts inline edit; invalid value keeps edit mode and renders inline error.
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    for _ in 0..2 {
+        state.handle_key(KeyEvent::from(KeyCode::Backspace));
+    }
+    for ch in "500ms".chars() {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(state.config_ui.global_interval_input.is_some());
+    assert!(state.config_ui.global_error.is_some());
+    assert!(rx.try_recv().is_err());
+    let err_screen = render_to_string(&state, 100, 30);
+    assert!(err_screen.contains("invalid duration '500ms'"));
+    // Height does not jump: Nodes panel still starts on the same row.
+    assert_eq!(
+        editing_screen.lines().position(|l| l.contains("Nodes")),
+        err_screen.lines().position(|l| l.contains("Nodes"))
+    );
+
+    // Typing clears error; valid input applies and exits edit mode.
+    for _ in 0..5 {
+        state.handle_key(KeyEvent::from(KeyCode::Backspace));
+    }
+    assert!(state.config_ui.global_error.is_none());
+    for ch in "5s".chars() {
+        state.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(state.config_ui.global_interval_input.is_none());
+    assert!(state.config_ui.global_error.is_none());
+    assert!((state.config_ui.snapshot.interval_secs - 5.0).abs() < f64::EPSILON);
+    match rx.try_recv().unwrap() {
+        ConfigAction::Apply(snap) => assert!((snap.interval_secs - 5.0).abs() < f64::EPSILON),
+        other @ ConfigAction::Save(_) => panic!("expected Apply, got {other:?}"),
+    }
+
+    // Leaving Config tab while editing clears edit buffer and error.
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    for _ in 0..2 {
+        state.handle_key(KeyEvent::from(KeyCode::Backspace));
+    }
+    state.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(state.config_ui.global_interval_input.is_some());
+    assert!(state.config_ui.global_error.is_some());
+    state.select_tab(0);
+    assert!(state.config_ui.global_interval_input.is_none());
+    assert!(state.config_ui.global_error.is_none());
+}
+
+#[test]
+fn config_tab_global_theme_cycles_and_blocks_tab_switch_on_arrows() {
+    use ct_tui::{ConfigAction, ConfigFocus};
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut state = two_node_state(true);
+    state.set_config_action_tx(tx);
+    state.select_tab(state.config_tab_index());
+
+    // Focus GlobalTheme.
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalTheme);
+    let initial_theme = state.config_ui.snapshot.theme.clone();
+
+    // Left wraps from btop-default (idx 1) to None "(default)" without switching tabs.
+    state.handle_key(KeyEvent::from(KeyCode::Left));
+    assert!(state.is_config_tab());
+    assert_eq!(state.config_ui.snapshot.theme, None);
+    assert!(render_to_string(&state, 100, 30).contains("< (default) >"));
+    match rx.try_recv().unwrap() {
+        ConfigAction::Apply(snap) => assert_eq!(snap.theme, None),
+        other @ ConfigAction::Save(_) => panic!("expected Apply, got {other:?}"),
+    }
+
+    // Right goes back to btop-default without switching tabs.
+    state.handle_key(KeyEvent::from(KeyCode::Right));
+    assert!(state.is_config_tab());
+    assert_eq!(state.config_ui.snapshot.theme, initial_theme);
+    assert!(matches!(rx.try_recv().unwrap(), ConfigAction::Apply(_)));
+
+    // Space and Enter cycle forward and emit Apply.
+    state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+    let after_space = state.config_ui.snapshot.theme.clone();
+    assert_ne!(after_space, initial_theme);
+    assert!(matches!(rx.try_recv().unwrap(), ConfigAction::Apply(_)));
+
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_ne!(state.config_ui.snapshot.theme, after_space);
+    assert!(matches!(rx.try_recv().unwrap(), ConfigAction::Apply(_)));
+
+    // Left/Right on Nodes still switch tabs normally.
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    assert_eq!(state.config_ui.focus, ConfigFocus::Nodes);
+    state.handle_key(KeyEvent::from(KeyCode::Right));
+    assert!(!state.is_config_tab());
+}
+
+#[test]
+fn config_tab_focus_handles_empty_nodes_list() {
+    use ct_tui::{ConfigFocus, ConfigSnapshot, ConfigUiState};
+
+    let mut state = two_node_state(true).with_config_ui(ConfigUiState::new(
+        ConfigSnapshot {
+            nodes: Vec::new(),
+            ..ConfigSnapshot::default()
+        },
+        Vec::new(),
+        0,
+    ));
+    state.select_tab(state.config_tab_index());
+    assert_eq!(state.config_ui.focus, ConfigFocus::Nodes);
+
+    // Up moves to GlobalTheme -> GlobalInterval.
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalTheme);
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalInterval);
+
+    // Down goes to GlobalTheme and stays there because nodes is empty.
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalTheme);
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalTheme);
+}
+
+#[test]
+fn config_tab_mouse_clicks_focus_edit_cycle_and_respect_modals() {
+    use ct_tui::{ConfigAction, ConfigFocus, ConfigModal};
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut state = two_node_state(true);
+    state.set_config_action_tx(tx);
+    state.select_tab(state.config_tab_index());
+
+    let buf = render_to_buffer(&state, 100, 30);
+    let (int_x, int_y) = find_text_in_buffer(&buf, "Interval: 2s").expect("Interval row");
+    let (theme_x, theme_y) = find_text_in_buffer(&buf, "Theme   :").expect("Theme row");
+    let (nb_x, nb_y) = find_text_in_buffer(&buf, "[x]  node-b").expect("node-b row");
+
+    // Clicking Interval focuses it and starts inline edit.
+    assert!(state.handle_mouse(mouse_left_click(int_x, int_y)));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalInterval);
+    assert_eq!(state.config_ui.global_interval_input.as_deref(), Some("2s"));
+
+    // Clicking Theme focuses it, cancels interval edit, and cycles theme.
+    let before_theme = state.config_ui.snapshot.theme.clone();
+    assert!(state.handle_mouse(mouse_left_click(theme_x, theme_y)));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalTheme);
+    assert!(state.config_ui.global_interval_input.is_none());
+    assert_ne!(state.config_ui.snapshot.theme, before_theme);
+    assert!(matches!(rx.try_recv().unwrap(), ConfigAction::Apply(_)));
+
+    // Clicking node-b focuses Nodes and selects index 1.
+    assert!(state.handle_mouse(mouse_left_click(nb_x, nb_y)));
+    assert_eq!(state.config_ui.focus, ConfigFocus::Nodes);
+    assert_eq!(state.config_ui.selected, 1);
+
+    // Opening a modal clears hit map and blocks mouse clicks.
+    state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+    assert!(matches!(state.config_ui.modal, ConfigModal::AddNode(_)));
+    let _ = render_to_buffer(&state, 100, 30);
+    assert!(!state.handle_mouse(mouse_left_click(int_x, int_y)));
+    assert_eq!(state.config_ui.focus, ConfigFocus::Nodes);
 }

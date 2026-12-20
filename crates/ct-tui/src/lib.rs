@@ -13,9 +13,8 @@ pub use app::{
     ProcSort, SidePaneMode, TuiState, ViewStateSnapshot, CGROUP_SPARKLINE_CAP, DEFAULT_HISTORY_CAP,
 };
 pub use config_ui::{
-    AddNodeModalState, ConfigAction, ConfigFeedback, ConfigModal, ConfigNodeEntry, ConfigSnapshot,
-    ConfigTier, ConfigUiState, EditGlobalField, EditGlobalFormState, EditNodeField,
-    EditNodeFormState, SshSuggestionItem,
+    AddNodeModalState, ConfigAction, ConfigFeedback, ConfigFocus, ConfigModal, ConfigNodeEntry,
+    ConfigSnapshot, ConfigTier, ConfigUiState, EditNodeField, EditNodeFormState, SshSuggestionItem,
 };
 pub use cpu_chart::{
     estimate_chart_width, CpuChartWidget, CpuModeChartWidget, CpuSeries, NormalizedCpuLayout,

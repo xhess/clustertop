@@ -20,7 +20,7 @@ use crate::app::{
     CgroupGroup, CgroupKey, CgroupKindFilter, CgroupSort, CpuViewMode, HitMap, NetViewMode,
     NodeView, ProcSort, SidePaneMode, TuiState,
 };
-use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditNodeField};
+use crate::config_ui::{format_duration_secs, ConfigFocus, ConfigModal, EditNodeField};
 use crate::cpu_chart::{CpuChartWidget, CpuModeChartWidget, CpuSeries, NormalizedCpuLayout};
 use crate::net_chart::{
     compute_net, split_net_plot_area, NetSeries, PerNodeNetChartWidget, PerNodeNetLayout,
@@ -3782,20 +3782,148 @@ fn render_side_containers_panel(frame: &mut Frame, area: Rect, state: &TuiState)
 }
 
 fn render_config_tab(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let cfg = &state.config_ui;
+    if area.width >= 6 && area.height >= 7 {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(4), Constraint::Min(3)])
+            .split(area);
+        render_config_global_pane(frame, panes[0], state);
+        render_config_nodes_pane(frame, panes[1], state);
+    } else if area.width >= 6 && area.height > 0 {
+        render_config_compact(frame, area, state);
+    }
+
+    match &cfg.modal {
+        ConfigModal::None => {}
+        ConfigModal::AddNode(modal) => render_add_node_modal(frame, area, state, modal),
+        ConfigModal::EditNode(form) => render_edit_node_modal(frame, area, state, form),
+        ConfigModal::ConfirmDelete { name, host, .. } => {
+            render_confirm_delete_modal(frame, area, state, name, host);
+        }
+    }
+}
+
+fn config_global_interval_line(state: &TuiState, skin: &Skin<'_>) -> Line<'static> {
+    let cfg = &state.config_ui;
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let block = ui::panel(&Skin::new(theme, truecolor), "Config");
+    let focused = cfg.focus == ConfigFocus::GlobalInterval;
+    let editing = cfg.global_interval_input.is_some();
+    let apply_sel = |s: Style| if focused { skin.on_selected(s) } else { s };
+
+    let key_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+
+    let value_text = match &cfg.global_interval_input {
+        Some(buf) => format!("{buf}_"),
+        None => format_duration_secs(cfg.snapshot.interval_secs),
+    };
+    let value_style = if focused || editing {
+        apply_sel(fg_style.add_modifier(Modifier::BOLD))
+    } else {
+        fg_style
+    };
+
+    let mut spans = vec![
+        Span::styled(
+            if focused { "> " } else { "  " },
+            apply_sel(if focused { key_style } else { muted_style }),
+        ),
+        Span::styled(
+            "Interval: ",
+            apply_sel(if focused { key_style } else { muted_style }),
+        ),
+        Span::styled(value_text, value_style),
+    ];
+    if let Some(err) = &cfg.global_error {
+        let err_style = apply_sel(Style::default().fg(tc(theme.status_down, truecolor)));
+        spans.push(Span::styled("  ", apply_sel(muted_style)));
+        spans.push(Span::styled(err.clone(), err_style));
+    }
+    Line::from(spans)
+}
+
+fn config_global_theme_line(state: &TuiState, skin: &Skin<'_>) -> Line<'static> {
+    let cfg = &state.config_ui;
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let focused = cfg.focus == ConfigFocus::GlobalTheme;
+    let apply_sel = |s: Style| if focused { skin.on_selected(s) } else { s };
+
+    let key_style = Style::default()
+        .fg(tc(theme.title_accent, truecolor))
+        .add_modifier(Modifier::BOLD);
+    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+
+    let theme_label = cfg.snapshot.theme.as_deref().unwrap_or("(default)");
+    let value_style = if focused {
+        apply_sel(fg_style.add_modifier(Modifier::BOLD))
+    } else {
+        fg_style
+    };
+
+    Line::from(vec![
+        Span::styled(
+            if focused { "> " } else { "  " },
+            apply_sel(if focused { key_style } else { muted_style }),
+        ),
+        Span::styled(
+            "Theme   : ",
+            apply_sel(if focused { key_style } else { muted_style }),
+        ),
+        Span::styled(format!("< {theme_label} >"), value_style),
+        Span::styled("   palette: ", apply_sel(muted_style)),
+        Span::styled(cfg.snapshot.palette.clone(), apply_sel(fg_style)),
+    ])
+}
+
+fn render_config_global_pane(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let skin = Skin::new(&state.theme, state.truecolor);
+    let block = ui::panel(&skin, "Global");
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.width < 6 || inner.height < 2 {
+    if inner.width < 4 || inner.height == 0 {
+        return;
+    }
+
+    let mut hm = state.hit_map.borrow_mut();
+    let row0 = Rect::new(inner.x, inner.y, inner.width, 1);
+    hm.config_global_interval = Some(row0);
+    let mut lines = vec![config_global_interval_line(state, &skin)];
+
+    if inner.height >= 2 {
+        let row1 = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+        hm.config_global_theme = Some(row1);
+        lines.push(config_global_theme_line(state, &skin));
+    }
+    drop(hm);
+
+    ui::render_lines(frame, inner, lines);
+}
+
+fn render_config_nodes_pane(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let skin = Skin::new(theme, truecolor);
+    let block = ui::panel(&skin, "Nodes");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 6 || inner.height == 0 {
         return;
     }
 
     let cfg = &state.config_ui;
-    let has_status = cfg.status_message.is_some() && inner.height >= 5;
-    let header_h: u16 = if inner.height >= 6 { 3 } else { 1 };
-    let status_h: u16 = u16::from(has_status);
+    let has_status = cfg.status_message.is_some() && inner.height >= 2;
+    let show_header = inner.height >= 3 || (inner.height == 2 && !has_status);
+    let header_h = u16::from(show_header);
+    let status_h = u16::from(has_status);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -3806,7 +3934,19 @@ fn render_config_tab(frame: &mut Frame, area: Rect, state: &TuiState) {
         ])
         .split(inner);
 
-    render_config_header(frame, chunks[0], state);
+    if show_header {
+        let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+        let header_line = Line::from(vec![
+            Span::styled("  ON   ", muted_style),
+            Span::styled(format!("{:<14} ", "NAME"), muted_style),
+            Span::styled(format!("{:<20} ", "HOST"), muted_style),
+            Span::styled(format!("{:<8} ", "INT"), muted_style),
+            Span::styled(format!("{:<5} ", "TIER"), muted_style),
+            Span::styled("COLOR", muted_style),
+        ]);
+        ui::render_lines(frame, chunks[0], vec![header_line]);
+    }
+
     render_config_node_list(frame, chunks[1], state);
 
     if has_status {
@@ -3822,55 +3962,70 @@ fn render_config_tab(frame: &mut Frame, area: Rect, state: &TuiState) {
             );
         }
     }
-
-    match &cfg.modal {
-        ConfigModal::None => {}
-        ConfigModal::AddNode(modal) => render_add_node_modal(frame, area, state, modal),
-        ConfigModal::EditNode(form) => render_edit_node_modal(frame, area, state, form),
-        ConfigModal::EditGlobal(form) => render_edit_global_modal(frame, area, state, form),
-        ConfigModal::ConfirmDelete { name, host, .. } => {
-            render_confirm_delete_modal(frame, area, state, name, host);
-        }
-    }
 }
 
-fn render_config_header(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn render_config_compact(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
-    let snap = &state.config_ui.snapshot;
-    let key_style = Style::default()
-        .fg(tc(theme.title_accent, truecolor))
-        .add_modifier(Modifier::BOLD);
-    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
-    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+    let skin = Skin::new(theme, truecolor);
+    let cfg = &state.config_ui;
+    let mut lines = Vec::with_capacity(usize::from(area.height));
 
-    let theme_label = snap.theme.as_deref().unwrap_or("(default)");
-    let mut lines = vec![Line::from(vec![
-        Span::styled("Global: ", key_style),
-        Span::styled("interval=", muted_style),
-        Span::styled(format_duration_secs(snap.interval_secs), fg_style),
-        Span::styled("  theme=", muted_style),
-        Span::styled(theme_label, fg_style),
-        Span::styled("  palette=", muted_style),
-        Span::styled(snap.palette.as_str(), fg_style),
-        Span::styled("  (press ", muted_style),
-        Span::styled("g", key_style),
-        Span::styled(" to edit)", muted_style),
-    ])];
-    if area.height >= 3 {
-        lines.push(Line::from(Span::styled(
-            "─".repeat(usize::from(area.width)),
-            Style::default().fg(tc(theme.border, truecolor)),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled("  ON   ", muted_style),
-            Span::styled(format!("{:<14} ", "NAME"), muted_style),
-            Span::styled(format!("{:<20} ", "HOST"), muted_style),
-            Span::styled(format!("{:<8} ", "INT"), muted_style),
-            Span::styled(format!("{:<5} ", "TIER"), muted_style),
-            Span::styled("COLOR", muted_style),
-        ]));
+    let mut hm = state.hit_map.borrow_mut();
+    hm.config_global_interval = Some(Rect::new(area.x, area.y, area.width, 1));
+    lines.push(config_global_interval_line(state, &skin));
+
+    if area.height >= 2 {
+        hm.config_global_theme = Some(Rect::new(area.x, area.y + 1, area.width, 1));
+        lines.push(config_global_theme_line(state, &skin));
     }
+
+    if area.height >= 3 {
+        let row2 = Rect::new(area.x, area.y + 2, area.width, 1);
+        if let Some((msg, is_err)) = &cfg.status_message {
+            let style = Style::default().fg(if *is_err {
+                tc(theme.status_down, truecolor)
+            } else {
+                tc(theme.status_up, truecolor)
+            });
+            lines.push(Line::from(Span::styled(msg.as_str(), style)));
+        } else if let Some(node) = cfg
+            .snapshot
+            .nodes
+            .get(cfg.selected.min(cfg.snapshot.nodes.len().saturating_sub(1)))
+        {
+            let idx = cfg.selected.min(cfg.snapshot.nodes.len() - 1);
+            let is_sel = cfg.focus == ConfigFocus::Nodes;
+            let apply_sel = |s: Style| if is_sel { skin.on_selected(s) } else { s };
+            let enabled_s = if node.enabled { "[x]" } else { "[ ]" };
+            let key_style = Style::default()
+                .fg(tc(theme.title_accent, truecolor))
+                .add_modifier(Modifier::BOLD);
+            let fg_style = Style::default().fg(tc(theme.fg, truecolor));
+            let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+            hm.config_node_rows.push((row2, idx));
+            lines.push(Line::from(vec![
+                Span::styled(if is_sel { "> " } else { "  " }, apply_sel(key_style)),
+                Span::styled(
+                    format!("{enabled_s} "),
+                    apply_sel(if node.enabled {
+                        Style::default().fg(tc(theme.status_up, truecolor))
+                    } else {
+                        muted_style
+                    }),
+                ),
+                Span::styled(node.name.clone(), apply_sel(fg_style)),
+            ]));
+        } else {
+            let muted_style = Style::default().fg(tc(theme.muted, truecolor));
+            lines.push(Line::from(Span::styled(
+                "No nodes configured.",
+                muted_style,
+            )));
+        }
+    }
+    drop(hm);
+
     ui::render_lines(frame, area, lines);
 }
 
@@ -3881,6 +4036,7 @@ fn render_config_node_list(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
     let theme = &state.theme;
     let truecolor = state.truecolor;
+    let skin = Skin::new(theme, truecolor);
     let cfg = &state.config_ui;
     let snap = &cfg.snapshot;
     let key_style = Style::default()
@@ -3903,11 +4059,27 @@ fn render_config_node_list(frame: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             0
         };
-        for (idx, node) in snap.nodes.iter().enumerate().skip(scroll).take(max_rows) {
-            let is_sel = idx == selected;
+        let mut hm = state.hit_map.borrow_mut();
+        for (row_offset, (idx, node)) in snap
+            .nodes
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(max_rows)
+            .enumerate()
+        {
+            let row_rect = Rect::new(
+                area.x,
+                area.y + u16::try_from(row_offset).unwrap_or(0),
+                area.width,
+                1,
+            );
+            hm.config_node_rows.push((row_rect, idx));
+
+            let is_sel = cfg.focus == ConfigFocus::Nodes && idx == selected;
             let apply_sel = |s: Style| {
                 if is_sel {
-                    Skin::new(theme, truecolor).on_selected(s)
+                    skin.on_selected(s)
                 } else {
                     s
                 }
@@ -3942,6 +4114,7 @@ fn render_config_node_list(frame: &mut Frame, area: Rect, state: &TuiState) {
                 Span::styled(color_label, apply_sel(fg_style)),
             ]));
         }
+        drop(hm);
     }
     ui::render_lines(frame, area, lines);
 }
@@ -4141,84 +4314,6 @@ fn render_edit_node_modal(
         Span::styled(" field  ", muted_style),
         Span::styled("Space", key_style),
         Span::styled(" toggle  ", muted_style),
-        Span::styled("Enter", key_style),
-        Span::styled(" apply  ", muted_style),
-        Span::styled("Esc", key_style),
-        Span::styled(" cancel", muted_style),
-    ]));
-
-    ui::render_lines(frame, inner, lines);
-}
-
-fn render_edit_global_modal(
-    frame: &mut Frame,
-    area: Rect,
-    state: &TuiState,
-    form: &crate::config_ui::EditGlobalFormState,
-) {
-    let Some(popup) = ui::centered_popup(area, 54, 9) else {
-        return;
-    };
-    let theme = &state.theme;
-    let truecolor = state.truecolor;
-    frame.render_widget(Clear, popup);
-    let block = ui::panel(&Skin::new(theme, truecolor), "Global Settings");
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-    if inner.width < 4 || inner.height < 2 {
-        return;
-    }
-
-    let key_style = Style::default()
-        .fg(tc(theme.title_accent, truecolor))
-        .add_modifier(Modifier::BOLD);
-    let fg_style = Style::default().fg(tc(theme.fg, truecolor));
-    let muted_style = Style::default().fg(tc(theme.muted, truecolor));
-    let err_style = Style::default().fg(tc(theme.status_down, truecolor));
-
-    let int_active = form.field == EditGlobalField::Interval;
-    let theme_active = form.field == EditGlobalField::Theme;
-    let theme_name = form
-        .selected_theme_name(state.available_themes())
-        .unwrap_or_else(|| "(default)".to_owned());
-
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                if int_active { "> " } else { "  " },
-                if int_active { key_style } else { muted_style },
-            ),
-            Span::styled(
-                "Interval: ",
-                if int_active { key_style } else { muted_style },
-            ),
-            Span::styled(
-                if int_active {
-                    format!("{}_", form.interval)
-                } else {
-                    form.interval.clone()
-                },
-                fg_style,
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                if theme_active { "> " } else { "  " },
-                if theme_active { key_style } else { muted_style },
-            ),
-            Span::styled(
-                "Theme   : ",
-                if theme_active { key_style } else { muted_style },
-            ),
-            Span::styled(format!("< {theme_name} >"), fg_style),
-        ]),
-    ];
-    if let Some(err) = &form.error {
-        lines.push(Line::from(Span::styled(err.as_str(), err_style)));
-    }
-    lines.push(Line::from(vec![
-        Span::styled("←→/Space", key_style),
-        Span::styled(" cycle theme  ", muted_style),
         Span::styled("Enter", key_style),
         Span::styled(" apply  ", muted_style),
         Span::styled("Esc", key_style),

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::app::ViewStateSnapshot;
-use crate::theme::{Theme, ThemeColor};
+use crate::theme::ThemeColor;
 
 /// Minimum allowed sampling interval in seconds.
 pub const MIN_INTERVAL_SECS: f64 = 1.0;
@@ -182,23 +182,16 @@ impl EditNodeField {
     }
 }
 
-/// Active field in the Global Settings modal form.
+/// Focused target inside the Config tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EditGlobalField {
+pub enum ConfigFocus {
+    /// Global polling interval row.
+    GlobalInterval,
+    /// Global theme selector row.
+    GlobalTheme,
+    /// Node list table (default so node shortcuts work immediately).
     #[default]
-    Interval,
-    Theme,
-}
-
-impl EditGlobalField {
-    /// Toggles between `Interval` and `Theme`.
-    #[must_use]
-    pub const fn toggle(self) -> Self {
-        match self {
-            Self::Interval => Self::Theme,
-            Self::Theme => Self::Interval,
-        }
-    }
+    Nodes,
 }
 
 /// State for the Add Node fuzzy suggestion picker modal.
@@ -336,51 +329,6 @@ impl EditNodeFormState {
     }
 }
 
-/// State for the Global Settings modal form.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditGlobalFormState {
-    /// Currently focused field.
-    pub field: EditGlobalField,
-    /// Interval input buffer.
-    pub interval: String,
-    /// Index into `[None, Some(theme_0), Some(theme_1), ...]`.
-    pub theme_idx: usize,
-    /// Validation error message, if any.
-    pub error: Option<String>,
-}
-
-impl EditGlobalFormState {
-    /// Creates a [`EditGlobalFormState`] from the current snapshot and theme list.
-    #[must_use]
-    pub fn from_snapshot(snapshot: &ConfigSnapshot, themes: &[Theme]) -> Self {
-        let theme_idx = snapshot
-            .theme
-            .as_deref()
-            .and_then(|name| {
-                themes
-                    .iter()
-                    .position(|t| t.name.eq_ignore_ascii_case(name))
-                    .map(|idx| idx + 1)
-            })
-            .unwrap_or(0);
-        Self {
-            field: EditGlobalField::Interval,
-            interval: format_duration_secs(snapshot.interval_secs),
-            theme_idx,
-            error: None,
-        }
-    }
-
-    /// Returns the selected theme name (`None` for `(default)`).
-    #[must_use]
-    pub fn selected_theme_name(&self, themes: &[Theme]) -> Option<String> {
-        self.theme_idx
-            .checked_sub(1)
-            .and_then(|idx| themes.get(idx))
-            .map(|t| t.name.clone())
-    }
-}
-
 /// Active modal dialog in the Config tab.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConfigModal {
@@ -391,8 +339,6 @@ pub enum ConfigModal {
     AddNode(AddNodeModalState),
     /// Add/Edit Node form.
     EditNode(EditNodeFormState),
-    /// Global interval/theme form.
-    EditGlobal(EditGlobalFormState),
     /// Delete node confirmation prompt.
     ConfirmDelete {
         /// Index in `snapshot.nodes`.
@@ -413,8 +359,14 @@ pub struct ConfigUiState {
     pub suggestions: Vec<SshSuggestionItem>,
     /// Number of hashed `known_hosts` entries that could not be listed.
     pub hashed_known_hosts_count: usize,
+    /// Currently focused area inside the Config tab.
+    pub focus: ConfigFocus,
     /// Currently selected row index in `snapshot.nodes`.
     pub selected: usize,
+    /// Active inline edit buffer for the global polling interval (`Some` while editing).
+    pub global_interval_input: Option<String>,
+    /// Inline validation error for the global polling interval, if any.
+    pub global_error: Option<String>,
     /// Active modal overlay, if any.
     pub modal: ConfigModal,
     /// Status or error message shown in the Config tab banner (`(message, is_error)`).
@@ -427,7 +379,10 @@ impl Default for ConfigUiState {
             snapshot: ConfigSnapshot::default(),
             suggestions: Vec::new(),
             hashed_known_hosts_count: 0,
+            focus: ConfigFocus::default(),
             selected: 0,
+            global_interval_input: None,
+            global_error: None,
             modal: ConfigModal::None,
             status_message: None,
         }
@@ -446,7 +401,10 @@ impl ConfigUiState {
             snapshot,
             suggestions,
             hashed_known_hosts_count,
+            focus: ConfigFocus::default(),
             selected: 0,
+            global_interval_input: None,
+            global_error: None,
             modal: ConfigModal::None,
             status_message: None,
         }

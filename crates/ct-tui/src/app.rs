@@ -66,9 +66,9 @@ impl PartialEq for dyn CgroupKey + '_ {
 impl Eq for dyn CgroupKey + '_ {}
 
 use crate::config_ui::{
-    parse_duration_secs, AddNodeModalState, ConfigAction, ConfigFeedback, ConfigModal,
-    ConfigNodeEntry, ConfigSnapshot, ConfigTier, ConfigUiState, EditGlobalField,
-    EditGlobalFormState, EditNodeField, EditNodeFormState,
+    format_duration_secs, parse_duration_secs, AddNodeModalState, ConfigAction, ConfigFeedback,
+    ConfigFocus, ConfigModal, ConfigNodeEntry, ConfigSnapshot, ConfigTier, ConfigUiState,
+    EditNodeField, EditNodeFormState,
 };
 use crate::cpu_chart::estimate_chart_width;
 use crate::theme::{okabe_ito_color, supports_truecolor, Theme, ThemeColor};
@@ -516,6 +516,19 @@ impl Default for ViewStateSnapshot {
     }
 }
 
+enum LeftClickTarget {
+    Tab(usize),
+    CpuModeToggle,
+    NetModeToggle,
+    ProcHeader(ProcSort),
+    CgroupHeader(CgroupSort),
+    ProcRow(NodeId, u32),
+    CgroupRow(usize, NodeId, CgroupId),
+    ConfigGlobalInterval,
+    ConfigGlobalTheme,
+    ConfigNodeRow(usize),
+}
+
 /// Hit-test regions populated during rendering for mouse interaction.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HitMap {
@@ -534,6 +547,9 @@ pub(crate) struct HitMap {
     pub(crate) cgroup_area: Option<Rect>,
     pub(crate) cgroup_rows: Vec<(Rect, usize, NodeId, CgroupId)>,
     pub(crate) node_rows: Vec<(Rect, usize)>,
+    pub(crate) config_global_interval: Option<Rect>,
+    pub(crate) config_global_theme: Option<Rect>,
+    pub(crate) config_node_rows: Vec<(Rect, usize)>,
 }
 
 impl HitMap {
@@ -553,6 +569,9 @@ impl HitMap {
         self.cgroup_area = None;
         self.cgroup_rows.clear();
         self.node_rows.clear();
+        self.config_global_interval = None;
+        self.config_global_theme = None;
+        self.config_node_rows.clear();
     }
 }
 
@@ -1084,6 +1103,8 @@ impl TuiState {
         self.proc_scroll = 0;
         self.proc_filter_active = false;
         self.cgroup_filter_active = false;
+        self.config_ui.global_interval_input = None;
+        self.config_ui.global_error = None;
         if was_proc != self.proc_scan_needed() {
             self.notify_proc_visibility();
         }
@@ -1787,35 +1808,168 @@ impl TuiState {
         }
     }
 
+    fn cycle_global_theme(&mut self, forward: bool) {
+        let total = 1 + self.themes.len();
+        let current = self
+            .config_ui
+            .snapshot
+            .theme
+            .as_deref()
+            .and_then(|name| {
+                self.themes
+                    .iter()
+                    .position(|t| t.name.eq_ignore_ascii_case(name))
+                    .map(|idx| idx + 1)
+            })
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % total
+        } else {
+            (current + total - 1) % total
+        };
+        self.config_ui.snapshot.theme = next
+            .checked_sub(1)
+            .and_then(|idx| self.themes.get(idx))
+            .map(|t| t.name.clone());
+        self.apply_config_snapshot();
+    }
+
+    fn handle_config_interval_edit_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) {
+        match code {
+            KeyCode::Esc => {
+                self.config_ui.global_interval_input = None;
+                self.config_ui.global_error = None;
+            }
+            KeyCode::Backspace if !has_ctrl_or_alt => {
+                if let Some(buf) = &mut self.config_ui.global_interval_input {
+                    buf.pop();
+                }
+                self.config_ui.global_error = None;
+            }
+            KeyCode::Char(c) if !has_ctrl_or_alt => {
+                if let Some(buf) = &mut self.config_ui.global_interval_input {
+                    buf.push(c);
+                }
+                self.config_ui.global_error = None;
+            }
+            KeyCode::Enter => {
+                let raw = self
+                    .config_ui
+                    .global_interval_input
+                    .clone()
+                    .unwrap_or_default();
+                match parse_duration_secs(&raw) {
+                    Ok(secs) => {
+                        self.config_ui.snapshot.interval_secs = secs;
+                        self.config_ui.global_interval_input = None;
+                        self.config_ui.global_error = None;
+                        self.apply_config_snapshot();
+                    }
+                    Err(err) => {
+                        self.config_ui.global_error = Some(err);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn move_config_focus(&mut self, down: bool) {
+        let len = self.config_ui.snapshot.nodes.len();
+        if down {
+            match self.config_ui.focus {
+                ConfigFocus::GlobalInterval => {
+                    self.config_ui.focus = ConfigFocus::GlobalTheme;
+                }
+                ConfigFocus::GlobalTheme => {
+                    if len > 0 {
+                        self.config_ui.focus = ConfigFocus::Nodes;
+                        self.config_ui.selected = 0;
+                    }
+                }
+                ConfigFocus::Nodes => {
+                    if len > 0 {
+                        self.config_ui.selected = (self.config_ui.selected + 1).min(len - 1);
+                    }
+                }
+            }
+        } else {
+            match self.config_ui.focus {
+                ConfigFocus::GlobalInterval => {}
+                ConfigFocus::GlobalTheme => {
+                    self.config_ui.focus = ConfigFocus::GlobalInterval;
+                }
+                ConfigFocus::Nodes => {
+                    if len == 0 || self.config_ui.selected == 0 {
+                        self.config_ui.focus = ConfigFocus::GlobalTheme;
+                    } else {
+                        self.config_ui.selected -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn activate_config_focus(&mut self, is_enter: bool) {
+        match self.config_ui.focus {
+            ConfigFocus::GlobalInterval => {
+                let current = format_duration_secs(self.config_ui.snapshot.interval_secs);
+                self.config_ui.global_interval_input = Some(current);
+                self.config_ui.global_error = None;
+            }
+            ConfigFocus::GlobalTheme => {
+                if is_enter {
+                    self.cycle_global_theme(true);
+                }
+            }
+            ConfigFocus::Nodes => {
+                if let Some(entry) = self.config_ui.snapshot.nodes.get(self.config_ui.selected) {
+                    self.config_ui.modal = ConfigModal::EditNode(EditNodeFormState::from_entry(
+                        self.config_ui.selected,
+                        entry,
+                    ));
+                }
+            }
+        }
+    }
+
     fn handle_config_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
         if !matches!(self.config_ui.modal, ConfigModal::None) {
             return self.handle_config_modal_key(code, has_ctrl_or_alt);
+        }
+        if self.config_ui.global_interval_input.is_some() {
+            self.handle_config_interval_edit_key(code, has_ctrl_or_alt);
+            return true;
         }
         if has_ctrl_or_alt {
             return false;
         }
         let len = self.config_ui.snapshot.nodes.len();
         match code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.config_ui.selected = self.config_ui.selected.saturating_sub(1);
+            KeyCode::Up | KeyCode::Char('k') => self.move_config_focus(false),
+            KeyCode::Down | KeyCode::Char('j') => self.move_config_focus(true),
+            KeyCode::Left if self.config_ui.focus == ConfigFocus::GlobalTheme => {
+                self.cycle_global_theme(false);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if len > 0 {
-                    self.config_ui.selected = (self.config_ui.selected + 1).min(len - 1);
+            KeyCode::Right if self.config_ui.focus == ConfigFocus::GlobalTheme => {
+                self.cycle_global_theme(true);
+            }
+            KeyCode::Char(' ') => match self.config_ui.focus {
+                ConfigFocus::GlobalTheme => self.cycle_global_theme(true),
+                ConfigFocus::Nodes => {
+                    if let Some(node) = self
+                        .config_ui
+                        .snapshot
+                        .nodes
+                        .get_mut(self.config_ui.selected)
+                    {
+                        node.enabled = !node.enabled;
+                        self.apply_config_snapshot();
+                    }
                 }
-            }
-            KeyCode::Char(' ') => {
-                if let Some(node) = self
-                    .config_ui
-                    .snapshot
-                    .nodes
-                    .get_mut(self.config_ui.selected)
-                {
-                    node.enabled = !node.enabled;
-                    self.apply_config_snapshot();
-                }
-            }
-            KeyCode::Char('J') => {
+                ConfigFocus::GlobalInterval => {}
+            },
+            KeyCode::Char('J') if self.config_ui.focus == ConfigFocus::Nodes => {
                 let idx = self.config_ui.selected;
                 if idx + 1 < len {
                     self.config_ui.snapshot.nodes.swap(idx, idx + 1);
@@ -1823,7 +1977,7 @@ impl TuiState {
                     self.apply_config_snapshot();
                 }
             }
-            KeyCode::Char('K') => {
+            KeyCode::Char('K') if self.config_ui.focus == ConfigFocus::Nodes => {
                 let idx = self.config_ui.selected;
                 if idx > 0 && idx < len {
                     self.config_ui.snapshot.nodes.swap(idx, idx - 1);
@@ -1834,21 +1988,9 @@ impl TuiState {
             KeyCode::Char('a' | 'A') => {
                 self.config_ui.modal = ConfigModal::AddNode(AddNodeModalState::default());
             }
-            KeyCode::Char('e' | 'E') | KeyCode::Enter => {
-                if let Some(entry) = self.config_ui.snapshot.nodes.get(self.config_ui.selected) {
-                    self.config_ui.modal = ConfigModal::EditNode(EditNodeFormState::from_entry(
-                        self.config_ui.selected,
-                        entry,
-                    ));
-                }
-            }
-            KeyCode::Char('g' | 'G') => {
-                self.config_ui.modal = ConfigModal::EditGlobal(EditGlobalFormState::from_snapshot(
-                    &self.config_ui.snapshot,
-                    &self.themes,
-                ));
-            }
-            KeyCode::Char('d' | 'D') => {
+            KeyCode::Char('e' | 'E') => self.activate_config_focus(false),
+            KeyCode::Enter => self.activate_config_focus(true),
+            KeyCode::Char('d' | 'D') if self.config_ui.focus == ConfigFocus::Nodes => {
                 if let Some(entry) = self.config_ui.snapshot.nodes.get(self.config_ui.selected) {
                     self.config_ui.modal = ConfigModal::ConfirmDelete {
                         index: self.config_ui.selected,
@@ -1857,10 +1999,8 @@ impl TuiState {
                     };
                 }
             }
-            KeyCode::Char('s' | 'S') => {
-                self.emit_config_save();
-            }
-            // Safe here: the Config tab has no free-text input outside modals, and modals
+            KeyCode::Char('s' | 'S') => self.emit_config_save(),
+            // Safe here: inline Interval editing swallows every key above, and modals
             // swallow every key above, so `t` can never clash with typing.
             KeyCode::Char('t') => self.cycle_theme(),
             _ => return false,
@@ -1873,7 +2013,6 @@ impl TuiState {
             ConfigModal::None => false,
             ConfigModal::AddNode(_) => self.handle_add_node_modal_key(code, has_ctrl_or_alt),
             ConfigModal::EditNode(_) => self.handle_edit_node_modal_key(code, has_ctrl_or_alt),
-            ConfigModal::EditGlobal(_) => self.handle_edit_global_modal_key(code, has_ctrl_or_alt),
             ConfigModal::ConfirmDelete { .. } => {
                 self.handle_confirm_delete_key(code, has_ctrl_or_alt)
             }
@@ -2053,58 +2192,6 @@ impl TuiState {
         true
     }
 
-    fn handle_edit_global_modal_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
-        let ConfigModal::EditGlobal(mut form) = std::mem::take(&mut self.config_ui.modal) else {
-            return true;
-        };
-        let total_themes = 1 + self.themes.len();
-        match code {
-            KeyCode::Esc => {
-                self.config_ui.modal = ConfigModal::None;
-            }
-            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
-                form.field = form.field.toggle();
-                self.config_ui.modal = ConfigModal::EditGlobal(form);
-            }
-            KeyCode::Left if !has_ctrl_or_alt && form.field == EditGlobalField::Theme => {
-                form.theme_idx = (form.theme_idx + total_themes - 1) % total_themes;
-                self.config_ui.modal = ConfigModal::EditGlobal(form);
-            }
-            KeyCode::Right | KeyCode::Char(' ')
-                if !has_ctrl_or_alt && form.field == EditGlobalField::Theme =>
-            {
-                form.theme_idx = (form.theme_idx + 1) % total_themes;
-                self.config_ui.modal = ConfigModal::EditGlobal(form);
-            }
-            KeyCode::Backspace if !has_ctrl_or_alt && form.field == EditGlobalField::Interval => {
-                form.interval.pop();
-                form.error = None;
-                self.config_ui.modal = ConfigModal::EditGlobal(form);
-            }
-            KeyCode::Char(c) if !has_ctrl_or_alt && form.field == EditGlobalField::Interval => {
-                form.interval.push(c);
-                form.error = None;
-                self.config_ui.modal = ConfigModal::EditGlobal(form);
-            }
-            KeyCode::Enter => match parse_duration_secs(&form.interval) {
-                Ok(secs) => {
-                    self.config_ui.snapshot.interval_secs = secs;
-                    self.config_ui.snapshot.theme = form.selected_theme_name(&self.themes);
-                    self.config_ui.modal = ConfigModal::None;
-                    self.apply_config_snapshot();
-                }
-                Err(err) => {
-                    form.error = Some(err);
-                    self.config_ui.modal = ConfigModal::EditGlobal(form);
-                }
-            },
-            _ => {
-                self.config_ui.modal = ConfigModal::EditGlobal(form);
-            }
-        }
-        true
-    }
-
     fn handle_confirm_delete_key(&mut self, code: KeyCode, has_ctrl_or_alt: bool) -> bool {
         let ConfigModal::ConfirmDelete { index, name, host } =
             std::mem::take(&mut self.config_ui.modal)
@@ -2158,48 +2245,43 @@ impl TuiState {
         }
     }
 
-    fn handle_left_click(&mut self, pos: Position) -> bool {
-        enum LeftClickTarget {
-            Tab(usize),
-            CpuModeToggle,
-            NetModeToggle,
-            ProcHeader(ProcSort),
-            CgroupHeader(CgroupSort),
-            ProcRow(NodeId, u32),
-            CgroupRow(usize, NodeId, CgroupId),
+    fn hit_test_left_click(&self, pos: Position) -> Option<LeftClickTarget> {
+        let hm = self.hit_map.borrow();
+        if let Some(&(_, idx)) = hm.tabs.iter().find(|(r, _)| r.contains(pos)) {
+            Some(LeftClickTarget::Tab(idx))
+        } else if hm.cpu_mode_toggle.is_some_and(|r| r.contains(pos)) {
+            Some(LeftClickTarget::CpuModeToggle)
+        } else if hm.net_mode_toggle.is_some_and(|r| r.contains(pos)) {
+            Some(LeftClickTarget::NetModeToggle)
+        } else if let Some(&(_, sort)) = hm.proc_headers.iter().find(|(r, _)| r.contains(pos)) {
+            Some(LeftClickTarget::ProcHeader(sort))
+        } else if let Some(&(_, sort)) = hm.cgroup_headers.iter().find(|(r, _)| r.contains(pos)) {
+            Some(LeftClickTarget::CgroupHeader(sort))
+        } else if let Some((_, node, pid)) = hm.proc_rows.iter().find(|(r, _, _)| r.contains(pos)) {
+            Some(LeftClickTarget::ProcRow(node.clone(), *pid))
+        } else if let Some((_, select_idx, node, cg)) =
+            hm.cgroup_rows.iter().find(|(r, _, _, _)| r.contains(pos))
+        {
+            Some(LeftClickTarget::CgroupRow(
+                *select_idx,
+                node.clone(),
+                cg.clone(),
+            ))
+        } else if hm.config_global_interval.is_some_and(|r| r.contains(pos)) {
+            Some(LeftClickTarget::ConfigGlobalInterval)
+        } else if hm.config_global_theme.is_some_and(|r| r.contains(pos)) {
+            Some(LeftClickTarget::ConfigGlobalTheme)
+        } else if let Some(&(_, idx)) = hm.config_node_rows.iter().find(|(r, _)| r.contains(pos)) {
+            Some(LeftClickTarget::ConfigNodeRow(idx))
+        } else if let Some(&(_, idx)) = hm.node_rows.iter().find(|(r, _)| r.contains(pos)) {
+            Some(LeftClickTarget::Tab(idx))
+        } else {
+            None
         }
+    }
 
-        let target = {
-            let hm = self.hit_map.borrow();
-            if let Some(&(_, idx)) = hm.tabs.iter().find(|(r, _)| r.contains(pos)) {
-                Some(LeftClickTarget::Tab(idx))
-            } else if hm.cpu_mode_toggle.is_some_and(|r| r.contains(pos)) {
-                Some(LeftClickTarget::CpuModeToggle)
-            } else if hm.net_mode_toggle.is_some_and(|r| r.contains(pos)) {
-                Some(LeftClickTarget::NetModeToggle)
-            } else if let Some(&(_, sort)) = hm.proc_headers.iter().find(|(r, _)| r.contains(pos)) {
-                Some(LeftClickTarget::ProcHeader(sort))
-            } else if let Some(&(_, sort)) = hm.cgroup_headers.iter().find(|(r, _)| r.contains(pos))
-            {
-                Some(LeftClickTarget::CgroupHeader(sort))
-            } else if let Some((_, node, pid)) =
-                hm.proc_rows.iter().find(|(r, _, _)| r.contains(pos))
-            {
-                Some(LeftClickTarget::ProcRow(node.clone(), *pid))
-            } else if let Some((_, select_idx, node, cg)) =
-                hm.cgroup_rows.iter().find(|(r, _, _, _)| r.contains(pos))
-            {
-                Some(LeftClickTarget::CgroupRow(
-                    *select_idx,
-                    node.clone(),
-                    cg.clone(),
-                ))
-            } else if let Some(&(_, idx)) = hm.node_rows.iter().find(|(r, _)| r.contains(pos)) {
-                Some(LeftClickTarget::Tab(idx))
-            } else {
-                None
-            }
-        };
+    fn handle_left_click(&mut self, pos: Position) -> bool {
+        let target = self.hit_test_left_click(pos);
 
         match target {
             None => false,
@@ -2257,6 +2339,36 @@ impl TuiState {
                     self.cgroup_selected_key = next_key;
                     true
                 }
+            }
+            Some(LeftClickTarget::ConfigGlobalInterval) => {
+                self.config_ui.focus = ConfigFocus::GlobalInterval;
+                if self.config_ui.global_interval_input.is_none() {
+                    let current = format_duration_secs(self.config_ui.snapshot.interval_secs);
+                    self.config_ui.global_interval_input = Some(current);
+                    self.config_ui.global_error = None;
+                }
+                true
+            }
+            Some(LeftClickTarget::ConfigGlobalTheme) => {
+                self.config_ui.focus = ConfigFocus::GlobalTheme;
+                self.config_ui.global_interval_input = None;
+                self.config_ui.global_error = None;
+                self.cycle_global_theme(true);
+                true
+            }
+            Some(LeftClickTarget::ConfigNodeRow(idx)) => {
+                if idx >= self.config_ui.snapshot.nodes.len() {
+                    return false;
+                }
+                let changed = self.config_ui.focus != ConfigFocus::Nodes
+                    || self.config_ui.selected != idx
+                    || self.config_ui.global_interval_input.is_some()
+                    || self.config_ui.global_error.is_some();
+                self.config_ui.focus = ConfigFocus::Nodes;
+                self.config_ui.selected = idx;
+                self.config_ui.global_interval_input = None;
+                self.config_ui.global_error = None;
+                changed
             }
         }
     }

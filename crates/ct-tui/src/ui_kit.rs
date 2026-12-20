@@ -632,7 +632,6 @@ const HINTS: &[Hint] = &[
     h("J/K", "move", G),
     h("a", "add", G),
     h("e", "edit", G),
-    h("g", "glob", G),
     h("d", "del", G),
     h("s", "save", G),
     Hint {
@@ -711,7 +710,7 @@ pub const HELP_ROWS: &[(&str, &str)] = &[
     ("g / ↑↓ / ⏎", "Containers: group / select / procs"),
     ("PgUp / PgDn", "Containers: page up / down (10 rows)"),
     ("Space / J/K", "Config: toggle / reorder node"),
-    ("a/e/g/d/s", "Config: add/edit/global/del/save"),
+    ("a/e/d/s", "Config: add/edit/del/save"),
     ("t", "Cycle color theme"),
     ("W", "Save config and view layout"),
     ("? / h", "Toggle this help overlay"),

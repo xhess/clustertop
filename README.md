@@ -119,7 +119,7 @@ The daemon runs as user `clustertop` with only `CAP_SYS_PTRACE` and `CAP_DAC_REA
 | `/` | filter (Enter applies, Esc clears) |
 | `T`, `x` | per-node process tree, kernel threads in it |
 | `f`, `g`, `↑` `↓`, `Enter`, `PgUp` `PgDn` | containers: filter by kind, group, select, show processes, page |
-| `Space`, `J` `K`, `a` `e` `g` `d` `s` | Config tab: toggle, reorder, add / edit / global / delete / save |
+| `Space`, `J` `K`, `a` `e` `d` `s` | Config tab: toggle, reorder, add / edit / delete / save |
 | `t` | cycle theme |
 | `W` | save config and view layout |
 

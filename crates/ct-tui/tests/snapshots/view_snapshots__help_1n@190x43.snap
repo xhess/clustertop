@@ -27,7 +27,7 @@ source: crates/ct-tui/tests/view_snapshots.rs
 │                                                               │g / ↑↓ / ⏎   Containers: group / select / procs             │                                                               │
 │                                                               │PgUp / PgDn  Containers: page up / down (10 rows)           │                                                               │
 │                                                               │Space / J/K  Config: toggle / reorder node                  │                                                               │
-│                                                               │a/e/g/d/s    Config: add/edit/global/del/save               │                                                               │
+│                                                               │a/e/d/s      Config: add/edit/del/save                      │                                                               │
 │                                                               │t            Cycle color theme                              │                                                               │
 ╰───────────────────────────────────────────────────────────────│W            Save config and view layout                    │───────────────────────────────────────────────────────────────╯
 ╭─┐Net┌─────────────────────────────────────────────────────────│? / h        Toggle this help overlay                       │───────────────────────────────────────────────────────────────╮
