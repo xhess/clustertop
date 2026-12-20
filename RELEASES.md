@@ -1,5 +1,14 @@
 # Releases
 
+## v2026.12.0.12 (2026-12-20)
+
+### Features
+- feat(tui): step Config interval with Up/Down while editing
+- feat(tui): replace Config global popup with inline Global pane
+- feat(tui): add overflow marker and scroll to CPU [normalized]
+- feat(tui): render one row per node in CPU [normalized]
+- feat(tui): stack tx/rx per node and handle overflow in Net [per-node]
+
 ## v2026.12.0.11 (2026-12-10)
 
 ### Fixes
