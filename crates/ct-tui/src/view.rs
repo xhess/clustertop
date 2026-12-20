@@ -120,43 +120,19 @@ fn record_node_row(hm: &mut HitMap, inner: Rect, row_idx: usize, node_idx: usize
     }
 }
 
-fn record_node_stripes(hm: &mut HitMap, area: Rect, visible: &[(usize, &NodeId, &NodeView)]) {
-    let num_stripes = visible.len().min(usize::from(area.height));
-    if area.width == 0 || area.height == 0 || num_stripes == 0 {
-        return;
-    }
-    let total_h = usize::from(area.height);
-    let base_h = total_h / num_stripes;
-    let rem_h = total_h % num_stripes;
-    let mut y_cursor = area.y;
-    for (stripe_idx, &(node_idx, _, _)) in visible[..num_stripes].iter().enumerate() {
-        let stripe_h = u16::try_from(base_h + usize::from(stripe_idx < rem_h)).unwrap_or(0);
-        if stripe_h == 0 {
-            continue;
-        }
-        hm.node_rows.push((
-            Rect::new(area.x, y_cursor, area.width, stripe_h),
-            1 + node_idx,
-        ));
-        y_cursor = y_cursor.saturating_add(stripe_h);
-    }
-}
-
-fn record_net_stripes(
+fn record_fixed_node_stripes(
     hm: &mut HitMap,
     area: Rect,
     visible: &[(usize, &NodeId, &NodeView)],
-    layout: PerNodeNetLayout,
+    start: usize,
+    count: usize,
+    rows_per_node: u16,
 ) {
-    let rows_per_node = u16::try_from(layout.rows_per_node).unwrap_or(1);
-    if area.width == 0 || area.height == 0 || layout.visible == 0 || rows_per_node == 0 {
+    if area.width == 0 || area.height == 0 || count == 0 || rows_per_node == 0 {
         return;
     }
-    let end = layout
-        .scroll
-        .saturating_add(layout.visible)
-        .min(visible.len());
-    for (slot_idx, &(node_idx, _, _)) in visible[layout.scroll..end].iter().enumerate() {
+    let end = start.saturating_add(count).min(visible.len());
+    for (slot_idx, &(node_idx, _, _)) in visible[start..end].iter().enumerate() {
         let y_offset = u16::try_from(slot_idx)
             .unwrap_or(u16::MAX)
             .saturating_mul(rows_per_node);
@@ -1013,7 +989,8 @@ fn render_cpu_chart(
     };
 
     if state.active_tab == 0 && mode == CpuViewMode::NormalizedPerNode {
-        record_node_stripes(&mut state.hit_map.borrow_mut(), area, visible);
+        let count = visible.len().min(usize::from(area.height));
+        record_fixed_node_stripes(&mut state.hit_map.borrow_mut(), area, visible, 0, count, 1);
     }
 
     let skin = Skin::new(theme, truecolor);
@@ -1622,7 +1599,15 @@ fn render_per_node_net(
             hm.net_area = Some(inner);
             hm.net_max_scroll = layout.max_scroll;
         }
-        record_net_stripes(&mut hm, chart_area, visible, layout);
+        let rows_per_node = u16::try_from(layout.rows_per_node).unwrap_or(1);
+        record_fixed_node_stripes(
+            &mut hm,
+            chart_area,
+            visible,
+            layout.scroll,
+            layout.visible,
+            rows_per_node,
+        );
     }
 
     let series: Vec<NetSeries<'_>> = visible

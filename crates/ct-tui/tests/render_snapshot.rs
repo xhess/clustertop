@@ -3556,25 +3556,30 @@ fn mouse_overview_panel_title_toggles_and_node_clicks() {
         "clicking Memory node-b row jumps to node-b tab"
     );
 
-    // Back to Overview: click CPU [normalized] node-b stripe (second half of CPU chart).
+    // Back to Overview: click CPU [normalized] 1-row stripes; spare rows below stay inert.
     state.select_tab(0);
     let buf = render_to_buffer(&state, 120, 36);
     let (cpu_norm_x, cpu_norm_y) =
         find_text_in_buffer(&buf, "CPU [normalized]").expect("CPU [normalized] title");
-    // Row +1 is legend, rows +2.. are stripes; find node-b label inside CPU panel.
-    let cpu_node_b_row = ((cpu_norm_y + 2)..(cpu_norm_y + 12))
-        .find(|&y| {
-            let mut s = String::new();
-            for x in 0..16u16 {
-                s.push_str(buf[(x, y)].symbol());
-            }
-            s.contains("node-b")
-        })
-        .expect("node-b stripe in CPU [normalized]");
-    assert!(state.handle_mouse(mouse_left_click(cpu_norm_x + 4, cpu_node_b_row)));
+    // Row +1 is legend, row +2 is node-a (1 row), row +3 is node-b (1 row), row +4 is spare/blank.
+    assert!(state.handle_mouse(mouse_left_click(cpu_norm_x + 4, cpu_norm_y + 2)));
+    assert_eq!(
+        state.active_tab, 1,
+        "clicking CPU normalized node-a row jumps to node-a tab"
+    );
+    state.select_tab(0);
+    let _ = render_to_buffer(&state, 120, 36);
+    assert!(state.handle_mouse(mouse_left_click(cpu_norm_x + 4, cpu_norm_y + 3)));
     assert_eq!(
         state.active_tab, 2,
-        "clicking CPU normalized stripe jumps to node-b tab"
+        "clicking CPU normalized node-b row jumps to node-b tab"
+    );
+    state.select_tab(0);
+    let _ = render_to_buffer(&state, 120, 36);
+    assert!(!state.handle_mouse(mouse_left_click(cpu_norm_x + 4, cpu_norm_y + 4)));
+    assert_eq!(
+        state.active_tab, 0,
+        "clicking spare row below CPU normalized stripes does not jump to any tab"
     );
 
     // Back to Overview: click Net [per-node] node-a (2 rows) and node-b (next 2 rows).

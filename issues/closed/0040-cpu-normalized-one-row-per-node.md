@@ -1,5 +1,5 @@
 # 0040: `CPU [normalized]`: always render exactly 1 row per node
-- Status: open
+- Status: closed
 - Type: feat
 - Opened: 2026-12-20
 

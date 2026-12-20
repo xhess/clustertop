@@ -565,3 +565,11 @@ fn snapshots_net_per_node_compact_and_overflow() {
     overflow.toggle_net_mode();
     snap("net_per_node_overflow_6n", &overflow, 100, 30);
 }
+
+#[test]
+fn snapshots_cpu_normalized() {
+    let mut st = state(2, Theme::btop_default());
+    view_overview(&mut st);
+    st.toggle_cpu_mode();
+    snap("cpu_normalized_2n", &st, 100, 30);
+}

@@ -142,7 +142,7 @@ impl CpuChartWidget<'_> {
 
     fn render_normalized(&self, area: Rect, buf: &mut Buffer) {
         let num_stripes = self.series.len().min(usize::from(area.height));
-        if num_stripes == 0 {
+        if num_stripes == 0 || area.width == 0 {
             return;
         }
 
@@ -159,68 +159,67 @@ impl CpuChartWidget<'_> {
             return;
         }
 
-        let total_h = usize::from(area.height);
-        let base_h = total_h / num_stripes;
-        let rem_h = total_h % num_stripes;
-        let mut y_cursor = area.y;
         let mut col_dots: Vec<usize> = Vec::new();
         let time_grid = TimeGrid::new(
             self.series[..num_stripes].iter().map(|s| s.history),
             self.bucket_ms,
         );
+        let num_cols = usize::from(plot_area.width) * 2;
+        let dot_height = 4usize;
 
         for (idx, s) in self.series[..num_stripes].iter().enumerate() {
-            let stripe_h_usize = base_h + usize::from(idx < rem_h);
-            let stripe_h = u16::try_from(stripe_h_usize).unwrap_or(0);
-            if stripe_h == 0 {
-                continue;
-            }
+            let y = area
+                .y
+                .saturating_add(u16::try_from(idx).unwrap_or(u16::MAX));
 
             if draw_labels {
                 let label: String = s.id.chars().take(max_name_len).collect();
                 draw_left_aligned(
                     buf,
                     area.x,
-                    y_cursor,
+                    y,
                     max_name_len,
                     &label,
                     Style::default().fg(s.color),
                 );
             }
 
-            let stripe_plot = Rect::new(plot_area.x, y_cursor, plot_area.width, stripe_h);
-            let num_cols = usize::from(stripe_plot.width) * 2;
-            let dot_height = usize::from(stripe_plot.height) * 4;
             fill_normalized_col_dots(s.history, time_grid, num_cols, dot_height, &mut col_dots);
 
-            for cell_y in 0..stripe_plot.height {
-                for cell_x in 0..stripe_plot.width {
-                    let mut mask = 0u8;
-                    for dx in 0..2 {
-                        let dots = col_dots[usize::from(cell_x) * 2 + dx];
-                        for dy_in_cell in 0..4 {
-                            let y_from_top = usize::from(cell_y) * 4 + dy_in_cell;
-                            if let Some(y_from_bottom) = dot_height.checked_sub(1 + y_from_top) {
-                                if y_from_bottom < dots {
-                                    mask |= braille_bit(dx, dy_in_cell);
-                                }
+            for cell_x in 0..plot_area.width {
+                let mut mask = 0u8;
+                for dx in 0..2 {
+                    let dots = col_dots[usize::from(cell_x) * 2 + dx];
+                    for dy_in_cell in 0..4 {
+                        if let Some(y_from_bottom) = dot_height.checked_sub(1 + dy_in_cell) {
+                            if y_from_bottom < dots {
+                                mask |= braille_bit(dx, dy_in_cell);
                             }
                         }
                     }
-                    let bx = stripe_plot.x + cell_x;
-                    let by = stripe_plot.y + cell_y;
-                    if let Some(cell) = buf.cell_mut((bx, by)) {
-                        if mask == 0 {
-                            cell.set_char(' ').set_style(self.bg_style);
-                        } else {
-                            cell.set_char(braille_char(mask))
-                                .set_style(self.bg_style.fg(s.color));
-                        }
+                }
+                let bx = plot_area.x + cell_x;
+                if let Some(cell) = buf.cell_mut((bx, y)) {
+                    if mask == 0 {
+                        cell.set_char(' ').set_style(self.bg_style);
+                    } else {
+                        cell.set_char(braille_char(mask))
+                            .set_style(self.bg_style.fg(s.color));
                     }
                 }
             }
+        }
 
-            y_cursor = y_cursor.saturating_add(stripe_h);
+        // Clear any spare rows below the last node stripe so stale contents never linger.
+        let spare_start = area
+            .y
+            .saturating_add(u16::try_from(num_stripes).unwrap_or(area.height));
+        for y in spare_start..area.y.saturating_add(area.height) {
+            for x in area.x..area.x.saturating_add(area.width) {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_char(' ').set_style(self.bg_style);
+                }
+            }
         }
     }
 }
@@ -1111,5 +1110,95 @@ mod tests {
         // Rightmost cell: row 0 (node-a) is active, row 1 (node-b) is stale/empty.
         assert_ne!(buf[(area.width - 1, 0)].symbol(), " ");
         assert_eq!(buf[(area.width - 1, 1)].symbol(), " ");
+    }
+
+    #[test]
+    fn render_normalized_uses_one_row_per_node_and_clears_spare_rows() {
+        use super::{CpuChartWidget, CpuSeries};
+        use crate::app::CpuViewMode;
+        use ratatui::style::{Color, Style};
+        use ratatui::widgets::Widget;
+
+        let make_hist = |pct: f64| -> VecDeque<_> { [timed(T0 + 2_000, pct, 2.0)].into() };
+        let h_a = make_hist(80.0);
+        let h_b = make_hist(60.0);
+        let h_c = make_hist(40.0);
+        let series = vec![
+            CpuSeries {
+                id: "node-a",
+                color: Color::Red,
+                cores: 4,
+                history: &h_a,
+            },
+            CpuSeries {
+                id: "node-b",
+                color: Color::Green,
+                cores: 4,
+                history: &h_b,
+            },
+            CpuSeries {
+                id: "node-c",
+                color: Color::Blue,
+                cores: 4,
+                history: &h_c,
+            },
+        ];
+        let bg_style = Style::default().bg(Color::Black);
+        let row_str = |buf: &Buffer, y: u16, w: u16| -> String {
+            (0..w).map(|x| buf[(x, y)].symbol()).collect()
+        };
+        let render_norm = |buf: &mut Buffer, area: Rect| {
+            CpuChartWidget {
+                series: series.clone(),
+                mode: CpuViewMode::NormalizedPerNode,
+                total_cores: 12,
+                axis_style: Style::default(),
+                bg_style,
+                bucket_ms: Some(2_000),
+                gradient: None,
+            }
+            .render(area, buf);
+        };
+
+        // 1. area.height > series.len() (5 rows for 3 nodes): exactly 1 row each, spare rows cleared.
+        let taller = Rect::new(0, 0, 16, 5);
+        let mut buf = Buffer::empty(taller);
+        for y in 0..taller.height {
+            for x in 0..taller.width {
+                buf[(x, y)].set_char('X').set_style(Style::default());
+            }
+        }
+        render_norm(&mut buf, taller);
+        assert!(row_str(&buf, 0, taller.width).starts_with("node-a"));
+        assert!(row_str(&buf, 1, taller.width).starts_with("node-b"));
+        assert!(row_str(&buf, 2, taller.width).starts_with("node-c"));
+        for y in 3..5 {
+            for x in 0..taller.width {
+                assert_eq!(buf[(x, y)].symbol(), " ");
+                assert_eq!(buf[(x, y)].bg, Color::Black);
+            }
+        }
+
+        // 2. area.height == series.len() (3 rows for 3 nodes).
+        let exact = Rect::new(0, 0, 16, 3);
+        let mut buf = Buffer::empty(exact);
+        render_norm(&mut buf, exact);
+        assert!(row_str(&buf, 0, exact.width).starts_with("node-a"));
+        assert!(row_str(&buf, 1, exact.width).starts_with("node-b"));
+        assert!(row_str(&buf, 2, exact.width).starts_with("node-c"));
+
+        // 3. area.height < series.len() (2 rows for 3 nodes): safe truncation to first 2 nodes.
+        let shorter = Rect::new(0, 0, 16, 2);
+        let mut buf = Buffer::empty(shorter);
+        render_norm(&mut buf, shorter);
+        assert!(row_str(&buf, 0, shorter.width).starts_with("node-a"));
+        assert!(row_str(&buf, 1, shorter.width).starts_with("node-b"));
+
+        // 4. Zero and narrow dimensions must not panic.
+        for (w, h) in [(0, 0), (0, 3), (3, 0), (4, 3)] {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            render_norm(&mut buf, area);
+        }
     }
 }
