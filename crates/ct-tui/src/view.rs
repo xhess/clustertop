@@ -23,7 +23,8 @@ use crate::app::{
 use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditNodeField};
 use crate::cpu_chart::{CpuChartWidget, CpuModeChartWidget, CpuSeries};
 use crate::net_chart::{
-    compute_net, split_net_plot_area, NetSeries, PerNodeNetChartWidget, PreparedNetChart,
+    compute_net, split_net_plot_area, NetSeries, PerNodeNetChartWidget, PerNodeNetLayout,
+    PerNodeNetMode, PreparedNetChart,
 };
 use crate::theme::{Theme, ThemeColor};
 use crate::ui_kit::{self as ui, Skin};
@@ -138,6 +139,36 @@ fn record_node_stripes(hm: &mut HitMap, area: Rect, visible: &[(usize, &NodeId, 
             1 + node_idx,
         ));
         y_cursor = y_cursor.saturating_add(stripe_h);
+    }
+}
+
+fn record_net_stripes(
+    hm: &mut HitMap,
+    area: Rect,
+    visible: &[(usize, &NodeId, &NodeView)],
+    layout: PerNodeNetLayout,
+) {
+    let rows_per_node = u16::try_from(layout.rows_per_node).unwrap_or(1);
+    if area.width == 0 || area.height == 0 || layout.visible == 0 || rows_per_node == 0 {
+        return;
+    }
+    let end = layout
+        .scroll
+        .saturating_add(layout.visible)
+        .min(visible.len());
+    for (slot_idx, &(node_idx, _, _)) in visible[layout.scroll..end].iter().enumerate() {
+        let y_offset = u16::try_from(slot_idx)
+            .unwrap_or(u16::MAX)
+            .saturating_mul(rows_per_node);
+        hm.node_rows.push((
+            Rect::new(
+                area.x,
+                area.y.saturating_add(y_offset),
+                area.width,
+                rows_per_node,
+            ),
+            1 + node_idx,
+        ));
     }
 }
 
@@ -1453,16 +1484,41 @@ fn net_summary_line(
     ui::clip_line(summary, usize::from(width))
 }
 
+fn net_panel_title(
+    visible_len: usize,
+    net_mode: NetViewMode,
+    net_layout: Option<PerNodeNetLayout>,
+) -> String {
+    if visible_len <= 1 {
+        return "Net".to_owned();
+    }
+    let Some(layout) = net_layout else {
+        return format!("Net [{}]", net_mode.label());
+    };
+    match layout.mode {
+        PerNodeNetMode::Full => format!("Net [{}]", net_mode.label()),
+        PerNodeNetMode::Compact => format!("Net [{} · compact]", net_mode.label()),
+        PerNodeNetMode::Overflow if layout.visible == 0 => {
+            format!("Net [{} 0/{visible_len}]", net_mode.label())
+        }
+        PerNodeNetMode::Overflow => {
+            let first = layout.scroll + 1;
+            let last = layout.scroll + layout.visible;
+            format!("Net [{} {first}–{last}/{visible_len}]", net_mode.label())
+        }
+    }
+}
+
 fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     let theme = &state.theme;
     let truecolor = state.truecolor;
     let skin = Skin::new(theme, truecolor);
     let visible = visible_nodes(state);
-    let title = if visible.len() > 1 {
-        format!("Net [{}]", state.net_mode.label())
-    } else {
-        "Net".to_owned()
-    };
+    let is_per_node = visible.len() > 1 && state.net_mode == NetViewMode::PerNode;
+    let chart_h = usize::from(area.height.saturating_sub(3));
+    let net_layout = (is_per_node && chart_h > 0)
+        .then(|| PerNodeNetLayout::compute(visible.len(), chart_h, state.net_scroll));
+    let title = net_panel_title(visible.len(), state.net_mode, net_layout);
     let block = ui::panel(&skin, &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1502,29 +1558,26 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
-    if visible.len() > 1 && state.net_mode == NetViewMode::PerNode {
+    if is_per_node {
+        let layout = net_layout.unwrap_or_else(|| {
+            PerNodeNetLayout::compute(
+                visible.len(),
+                usize::from(chunks[1].height),
+                state.net_scroll,
+            )
+        });
         let (agg, _, _) = compute_net(&histories, true, 0, bucket_ms);
         let summary = net_summary_line(agg, tx_color, rx_color, &skin, inner.width);
         frame.render_widget(Paragraph::new(summary), chunks[0]);
-        if state.active_tab == 0 {
-            record_node_stripes(&mut state.hit_map.borrow_mut(), chunks[1], &visible);
-        }
-
-        let series: Vec<NetSeries<'_>> = visible
-            .iter()
-            .map(|&(idx, node_id, view)| NetSeries {
-                id: node_id.as_str(),
-                color: state.node_color(node_id, idx),
-                history: &view.history,
-            })
-            .collect();
-        frame.render_widget(
-            PerNodeNetChartWidget {
-                series,
-                bg_style,
-                bucket_ms,
-            },
+        render_per_node_net(
+            frame,
+            state,
+            inner,
             chunks[1],
+            &visible,
+            layout,
+            (tx_color, rx_color, skin.muted(), bg_style),
+            bucket_ms,
         );
         return;
     }
@@ -1548,6 +1601,49 @@ fn render_net_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             bg_style,
         },
         chunks[1],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_per_node_net(
+    frame: &mut Frame,
+    state: &TuiState,
+    inner: Rect,
+    chart_area: Rect,
+    visible: &[(usize, &NodeId, &NodeView)],
+    layout: PerNodeNetLayout,
+    styles: (Color, Color, Style, Style),
+    bucket_ms: Option<u64>,
+) {
+    let (tx_color, rx_color, marker_style, bg_style) = styles;
+    if state.active_tab == 0 {
+        let mut hm = state.hit_map.borrow_mut();
+        if layout.mode == PerNodeNetMode::Overflow && layout.max_scroll > 0 {
+            hm.net_area = Some(inner);
+            hm.net_max_scroll = layout.max_scroll;
+        }
+        record_net_stripes(&mut hm, chart_area, visible, layout);
+    }
+
+    let series: Vec<NetSeries<'_>> = visible
+        .iter()
+        .map(|&(idx, node_id, view)| NetSeries {
+            id: node_id.as_str(),
+            color: state.node_color(node_id, idx),
+            history: &view.history,
+        })
+        .collect();
+    frame.render_widget(
+        PerNodeNetChartWidget {
+            series,
+            tx_color,
+            rx_color,
+            marker_style,
+            bg_style,
+            bucket_ms,
+            scroll: layout.scroll,
+        },
+        chart_area,
     );
 }
 

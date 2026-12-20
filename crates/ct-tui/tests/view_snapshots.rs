@@ -226,7 +226,7 @@ fn node_cgroups(tick: u32) -> Vec<CgroupSample> {
 const SNAPSHOT_VERSION: &str = "0000.00.0";
 
 fn state(node_count: usize, theme: Theme) -> TuiState {
-    let ids: Vec<NodeId> = ["node-a", "node-b"]
+    let ids: Vec<NodeId> = ["node-a", "node-b", "node-c", "node-d", "node-e", "node-f"]
         .iter()
         .take(node_count)
         .map(|n| NodeId::new(*n))
@@ -543,4 +543,25 @@ fn snapshots_containers_no_rates() {
     });
     view_containers(&mut st);
     snap("containers_no_rates", &st, 100, 30);
+}
+
+#[test]
+fn snapshots_net_per_node() {
+    all_sizes("net_per_node", 2, |st| {
+        view_overview(st);
+        st.toggle_net_mode();
+    });
+}
+
+#[test]
+fn snapshots_net_per_node_compact_and_overflow() {
+    let mut compact = state(4, Theme::btop_default());
+    view_overview(&mut compact);
+    compact.toggle_net_mode();
+    snap("net_per_node_compact_4n", &compact, 100, 30);
+
+    let mut overflow = state(6, Theme::btop_default());
+    view_overview(&mut overflow);
+    overflow.toggle_net_mode();
+    snap("net_per_node_overflow_6n", &overflow, 100, 30);
 }

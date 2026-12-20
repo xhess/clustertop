@@ -20,6 +20,7 @@ pub use config_ui::{
 pub use cpu_chart::{estimate_chart_width, CpuChartWidget, CpuModeChartWidget, CpuSeries};
 pub use net_chart::{
     aggregate_net_stats, NetAggregate, NetChartWidget, NetSeries, PerNodeNetChartWidget,
+    PerNodeNetLayout, PerNodeNetMode,
 };
 pub use theme::{
     okabe_ito_color, okabe_ito_theme_color, supports_truecolor, supports_truecolor_from, Theme,

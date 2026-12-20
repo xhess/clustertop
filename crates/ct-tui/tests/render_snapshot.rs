@@ -373,7 +373,11 @@ fn multi_node_stacked_and_normalized_modes_and_c_toggle() {
     state.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
     assert_eq!(state.net_mode, ct_tui::NetViewMode::PerNode);
     let net_per_node_str = buffer_to_string(&render_to_buffer(&state, 100, 30));
-    assert!(net_per_node_str.contains("Net [per-node]"));
+    // 3 nodes at 100x30 (chart_h=5) uses compact 1-row/node mode.
+    assert!(
+        net_per_node_str.contains("Net [per-node · compact]"),
+        "{net_per_node_str}"
+    );
     state.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
     assert_eq!(state.net_mode, ct_tui::NetViewMode::Sum);
 
@@ -3573,17 +3577,161 @@ fn mouse_overview_panel_title_toggles_and_node_clicks() {
         "clicking CPU normalized stripe jumps to node-b tab"
     );
 
-    // Back to Overview: click Net [per-node] node-a stripe.
+    // Back to Overview: click Net [per-node] node-a (2 rows) and node-b (next 2 rows).
     state.select_tab(0);
     let buf = render_to_buffer(&state, 120, 36);
     let (net_pn_x, net_pn_y) =
         find_text_in_buffer(&buf, "Net [per-node]").expect("Net [per-node] title");
-    // Row +1 is summary, row +2 is first stripe (node-a).
-    assert!(state.handle_mouse(mouse_left_click(net_pn_x + 2, net_pn_y + 2)));
-    assert_eq!(
-        state.active_tab, 1,
-        "clicking Net per-node stripe jumps to node-a tab"
+    // Row +1 is summary, rows +2..+4 are node-a (TX, RX), rows +4..+6 are node-b (TX, RX).
+    for (row_off, expected_tab, label) in [
+        (2, 1, "node-a TX row"),
+        (3, 1, "node-a RX row"),
+        (4, 2, "node-b TX row"),
+        (5, 2, "node-b RX row"),
+    ] {
+        state.select_tab(0);
+        let _ = render_to_buffer(&state, 120, 36);
+        assert!(state.handle_mouse(mouse_left_click(net_pn_x + 2, net_pn_y + row_off)));
+        assert_eq!(
+            state.active_tab, expected_tab,
+            "clicking Net per-node {label} jumps to expected node tab"
+        );
+    }
+}
+
+fn mouse_wheel(
+    kind: crossterm::event::MouseEventKind,
+    col: u16,
+    row: u16,
+) -> crossterm::event::MouseEvent {
+    crossterm::event::MouseEvent {
+        kind,
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn net_per_node_compact_overflow_scroll_and_clicks() {
+    let mk_state = |names: &[&str]| {
+        let ids: Vec<NodeId> = names.iter().map(|n| NodeId::new(*n)).collect();
+        let mut st = TuiState::new(ids.clone(), Theme::btop_default());
+        st.toggle_net_mode();
+        for id in &ids {
+            st.apply_event(NodeEvent::Sample {
+                node: id.clone(),
+                sample: synthetic_sample(),
+            });
+        }
+        st
+    };
+
+    // 1. Compact mode: 4 nodes at 100x30 (chart_h=5, N=4 -> 1 row/node).
+    let mut compact = mk_state(&["node-a", "node-b", "node-c", "node-d"]);
+    let buf = render_to_buffer(&compact, 100, 30);
+    let text = buffer_to_string(&buf);
+    assert!(
+        text.contains("Net [per-node · compact]"),
+        "expected compact title:\n{text}"
     );
+    let (title_x, title_y) =
+        find_text_in_buffer(&buf, "Net [per-node · compact]").expect("compact Net title");
+
+    // Clicking each of the 4 compact rows jumps to its corresponding node tab (1..=4).
+    for (idx, expected_tab) in [1usize, 2, 3, 4].into_iter().enumerate() {
+        compact.select_tab(0);
+        let _ = render_to_buffer(&compact, 100, 30);
+        let row_y = title_y + 2 + u16::try_from(idx).unwrap_or(0);
+        assert!(compact.handle_mouse(mouse_left_click(title_x + 2, row_y)));
+        assert_eq!(compact.active_tab, expected_tab);
+    }
+
+    // Clicking the compact title pill toggles to sum and back.
+    compact.select_tab(0);
+    let _ = render_to_buffer(&compact, 100, 30);
+    assert!(compact.handle_mouse(mouse_left_click(title_x + 12, title_y)));
+    assert_eq!(compact.net_mode, ct_tui::NetViewMode::Sum);
+    let sum_buf = render_to_buffer(&compact, 100, 30);
+    let (sx, sy) = find_text_in_buffer(&sum_buf, "Net [sum]").expect("sum title");
+    assert!(compact.handle_mouse(mouse_left_click(sx + 2, sy)));
+    assert_eq!(compact.net_mode, ct_tui::NetViewMode::PerNode);
+
+    // 2. Overflow mode: 6 nodes at 100x30 (Nodes grows to 8 -> Net chart_h=3 -> 2 visible + 1 marker row).
+    let mut over = mk_state(&["node-a", "node-b", "node-c", "node-d", "node-e", "node-f"]);
+    let buf = render_to_buffer(&over, 100, 30);
+    let text = buffer_to_string(&buf);
+    assert!(text.contains("Net [per-node 1–2/6]"), "{text}");
+    assert!(text.contains("… +4 more"), "{text}");
+    let (ox, oy) = find_text_in_buffer(&buf, "Net [per-node 1–2/6]").expect("overflow Net title");
+    let net_inner_y = oy + 2;
+
+    // Title-pill click still toggles Net mode even with the wider range title.
+    assert!(over.handle_mouse(mouse_left_click(ox + 16, oy)));
+    assert_eq!(over.net_mode, ct_tui::NetViewMode::Sum);
+    let _ = render_to_buffer(&over, 100, 30);
+    assert!(over.handle_mouse(mouse_left_click(ox + 2, oy)));
+    assert_eq!(over.net_mode, ct_tui::NetViewMode::PerNode);
+    assert_eq!(over.net_scroll, 0);
+
+    // Wheel down once -> middle (2–3/6).
+    let _ = render_to_buffer(&over, 100, 30);
+    assert!(over.handle_mouse(mouse_wheel(
+        crossterm::event::MouseEventKind::ScrollDown,
+        ox + 2,
+        net_inner_y
+    )));
+    assert_eq!(over.net_scroll, 1);
+    let mid_text = buffer_to_string(&render_to_buffer(&over, 100, 30));
+    assert!(mid_text.contains("Net [per-node 2–3/6]"), "{mid_text}");
+    assert!(mid_text.contains("… ↑1 above · +3 more"), "{mid_text}");
+
+    // Wheel down to bottom (5–6/6); another wheel down clamps at 4.
+    for _ in 0..3 {
+        assert!(over.handle_mouse(mouse_wheel(
+            crossterm::event::MouseEventKind::ScrollDown,
+            ox + 2,
+            net_inner_y
+        )));
+        let _ = render_to_buffer(&over, 100, 30);
+    }
+    assert_eq!(over.net_scroll, 4);
+    let bot_buf = render_to_buffer(&over, 100, 30);
+    let bot_text = buffer_to_string(&bot_buf);
+    assert!(bot_text.contains("Net [per-node 5–6/6]"), "{bot_text}");
+    assert!(bot_text.contains("… ↑4 above"), "{bot_text}");
+    assert!(!over.handle_mouse(mouse_wheel(
+        crossterm::event::MouseEventKind::ScrollDown,
+        ox + 2,
+        net_inner_y
+    )));
+    assert_eq!(over.net_scroll, 4);
+
+    // Clicking scrolled visible rows maps to node-e (tab 5) and node-f (tab 6); marker row is inert.
+    for (slot, expected_tab) in [(0u16, 5usize), (1u16, 6usize)] {
+        over.select_tab(0);
+        let _ = render_to_buffer(&over, 100, 30);
+        assert!(over.handle_mouse(mouse_left_click(ox + 2, net_inner_y + slot)));
+        assert_eq!(over.active_tab, expected_tab);
+    }
+    over.select_tab(0);
+    let _ = render_to_buffer(&over, 100, 30);
+    assert!(!over.handle_mouse(mouse_left_click(ox + 2, net_inner_y + 2)));
+    assert_eq!(over.active_tab, 0);
+
+    // Resizing taller (190x43) fits all 6 nodes in compact mode (no overflow marker) cleanly.
+    let tall_text = buffer_to_string(&render_to_buffer(&over, 190, 43));
+    assert!(
+        tall_text.contains("Net [per-node · compact]"),
+        "{tall_text}"
+    );
+    assert!(!tall_text.contains("↑4 above"), "{tall_text}");
+    assert!(!tall_text.contains("+4 more"), "{tall_text}");
+
+    // Tiny heights stay panic-free.
+    for h in [1, 3, 5, 10, 15, 20, 24] {
+        let _ = render_to_buffer(&over, 100, h);
+    }
 }
 
 #[test]

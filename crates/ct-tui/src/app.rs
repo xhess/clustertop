@@ -522,6 +522,8 @@ pub(crate) struct HitMap {
     pub(crate) tabs: Vec<(Rect, usize)>,
     pub(crate) cpu_mode_toggle: Option<Rect>,
     pub(crate) net_mode_toggle: Option<Rect>,
+    pub(crate) net_area: Option<Rect>,
+    pub(crate) net_max_scroll: usize,
     pub(crate) proc_headers: Vec<(Rect, ProcSort)>,
     pub(crate) proc_area: Option<Rect>,
     pub(crate) proc_max_scroll: usize,
@@ -537,6 +539,8 @@ impl HitMap {
         self.tabs.clear();
         self.cpu_mode_toggle = None;
         self.net_mode_toggle = None;
+        self.net_area = None;
+        self.net_max_scroll = 0;
         self.proc_headers.clear();
         self.proc_area = None;
         self.proc_max_scroll = 0;
@@ -602,6 +606,10 @@ pub struct TuiState {
     pub proc_selected: Option<(NodeId, u32)>,
     /// Vertical scroll offset (in rows) for the process table.
     pub proc_scroll: usize,
+    /// Vertical scroll offset (in nodes) for `Net [per-node]` when overflowing.
+    ///
+    /// Clamped on render and reset to `0` when all nodes fit or when toggling net mode.
+    pub net_scroll: usize,
     /// Hit-test regions populated during the latest render pass.
     pub(crate) hit_map: RefCell<HitMap>,
     /// Bounded CPU% sparkline history per `(NodeId, CgroupId)` on the Containers tab.
@@ -713,6 +721,7 @@ impl TuiState {
             proc_cgroup_filter: None,
             proc_selected: None,
             proc_scroll: 0,
+            net_scroll: 0,
             hit_map: RefCell::new(HitMap::default()),
             cgroup_history: HashMap::new(),
             cgroup_group: default_view.cgroup_group,
@@ -1503,6 +1512,7 @@ impl TuiState {
     /// Toggles [`NetViewMode`] between summed and per-node stripes.
     pub fn toggle_net_mode(&mut self) {
         self.net_mode = self.net_mode.toggle();
+        self.net_scroll = 0;
     }
 
     /// Handles a terminal keyboard event (`q`/`Ctrl-C` quit, `t` theme, `c` CPU mode,
@@ -2244,6 +2254,7 @@ impl TuiState {
     fn handle_scroll(&mut self, pos: Position, dir: isize) -> bool {
         enum ScrollTarget {
             Proc { max_scroll: usize },
+            Net { max_scroll: usize },
             Cgroup,
         }
 
@@ -2252,6 +2263,10 @@ impl TuiState {
             if hm.proc_area.is_some_and(|r| r.contains(pos)) {
                 Some(ScrollTarget::Proc {
                     max_scroll: hm.proc_max_scroll,
+                })
+            } else if hm.net_area.is_some_and(|r| r.contains(pos)) {
+                Some(ScrollTarget::Net {
+                    max_scroll: hm.net_max_scroll,
                 })
             } else if hm.cgroup_area.is_some_and(|r| r.contains(pos)) {
                 Some(ScrollTarget::Cgroup)
@@ -2269,6 +2284,13 @@ impl TuiState {
                     .saturating_add_signed(dir.saturating_mul(3))
                     .min(max_scroll);
                 self.proc_scroll = next;
+                next != prev
+            }
+            Some(ScrollTarget::Net { max_scroll }) => {
+                let prev = self.net_scroll;
+                let clamped_prev = prev.min(max_scroll);
+                let next = clamped_prev.saturating_add_signed(dir).min(max_scroll);
+                self.net_scroll = next;
                 next != prev
             }
             Some(ScrollTarget::Cgroup) => {

@@ -460,35 +460,230 @@ pub struct NetSeries<'a> {
     pub history: &'a VecDeque<NodeSample>,
 }
 
-/// Per-node 2×4 braille network chart rendering one horizontal stripe per node.
+/// Resolved vertical layout mode for [`PerNodeNetChartWidget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerNodeNetMode {
+    /// Two rows per node: upper TX (`▲`), lower RX (`▼`).
+    Full,
+    /// One combined (`rx + tx`) row per node because `N <= chart_h < 2 * N`.
+    Compact,
+    /// One combined row per visible node plus one overflow/scroll marker row (`chart_h < N`).
+    Overflow,
+}
+
+/// Computed layout slice for [`PerNodeNetChartWidget`], its title, and mouse hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerNodeNetLayout {
+    /// Active vertical density mode.
+    pub mode: PerNodeNetMode,
+    /// Rows occupied by each visible node (`2` for [`PerNodeNetMode::Full`], `1` otherwise).
+    pub rows_per_node: usize,
+    /// Clamped index of the first visible node.
+    pub scroll: usize,
+    /// Number of nodes rendered in the chart area.
+    pub visible: usize,
+    /// Maximum valid scroll offset (`0` when all nodes fit or no node rows can be shown).
+    pub max_scroll: usize,
+    /// Number of hidden nodes above the visible window.
+    pub above: usize,
+    /// Number of hidden nodes below the visible window.
+    pub below: usize,
+}
+
+impl PerNodeNetLayout {
+    /// Computes the layout for `total_nodes` within `chart_h` rows and a requested `scroll`.
+    #[must_use]
+    pub fn compute(total_nodes: usize, chart_h: usize, scroll: usize) -> Self {
+        if total_nodes == 0 || chart_h == 0 {
+            return Self {
+                mode: if chart_h < total_nodes {
+                    PerNodeNetMode::Overflow
+                } else {
+                    PerNodeNetMode::Full
+                },
+                rows_per_node: 1,
+                scroll: 0,
+                visible: 0,
+                max_scroll: 0,
+                above: 0,
+                below: total_nodes,
+            };
+        }
+        if chart_h >= total_nodes.saturating_mul(2) {
+            Self {
+                mode: PerNodeNetMode::Full,
+                rows_per_node: 2,
+                scroll: 0,
+                visible: total_nodes,
+                max_scroll: 0,
+                above: 0,
+                below: 0,
+            }
+        } else if chart_h >= total_nodes {
+            Self {
+                mode: PerNodeNetMode::Compact,
+                rows_per_node: 1,
+                scroll: 0,
+                visible: total_nodes,
+                max_scroll: 0,
+                above: 0,
+                below: 0,
+            }
+        } else {
+            let visible = chart_h.saturating_sub(1);
+            let max_scroll = if visible == 0 {
+                0
+            } else {
+                total_nodes.saturating_sub(visible)
+            };
+            let clamped = scroll.min(max_scroll);
+            let above = clamped;
+            let below = total_nodes.saturating_sub(clamped.saturating_add(visible));
+            Self {
+                mode: PerNodeNetMode::Overflow,
+                rows_per_node: 1,
+                scroll: clamped,
+                visible,
+                max_scroll,
+                above,
+                below,
+            }
+        }
+    }
+}
+
+/// Per-node 2×4 braille network chart with progressive vertical degradation.
 ///
-/// All stripes share one [`TimeGrid`] so nodes stay aligned in time. Each stripe scales
-/// to its own visible peak total throughput (`rx + tx`) so both quiet and busy nodes remain
-/// readable.
+/// - [`PerNodeNetMode::Full`] (`chart_h >= 2 * N`): two rows per node — upper TX (`▲`) growing
+///   upward, lower RX (`▼`) growing downward from the shared baseline between them, both scaled
+///   to the node's visible peak `max(tx, rx)`.
+/// - [`PerNodeNetMode::Compact`] (`N <= chart_h < 2 * N`): one combined (`rx + tx`) row per node
+///   scaled to its visible peak total.
+/// - [`PerNodeNetMode::Overflow`] (`chart_h < N`): one combined row per visible node starting at
+///   `scroll` plus an overflow/scroll status marker on the bottom row.
+///
+/// All nodes share one [`TimeGrid`] so they stay aligned in time across modes and scrolling.
 #[derive(Debug, Clone)]
 pub struct PerNodeNetChartWidget<'a> {
     /// Ordered node series, rendered top-to-bottom.
     pub series: Vec<NetSeries<'a>>,
+    /// Foreground color for TX (`▲`) direction indicators.
+    pub tx_color: Color,
+    /// Foreground color for RX (`▼`) direction indicators.
+    pub rx_color: Color,
+    /// Style for the overflow/scroll marker row.
+    pub marker_style: Style,
     /// Background style applied to empty cells.
     pub bg_style: Style,
     /// Optional explicit time-bucket width (ms), falling back to sample intervals when `None`.
     pub bucket_ms: Option<u64>,
+    /// Requested vertical scroll offset (in nodes) used in [`PerNodeNetMode::Overflow`].
+    pub scroll: usize,
 }
 
-impl Widget for PerNodeNetChartWidget<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let num_stripes = self.series.len().min(usize::from(area.height));
-        if area.width == 0 || area.height == 0 || num_stripes == 0 {
+impl PerNodeNetChartWidget<'_> {
+    fn render_full(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        visible_series: &[NetSeries<'_>],
+        max_name_len: usize,
+        time_grid: Option<TimeGrid>,
+    ) {
+        // Full margin: "<name> ▲ " / "<pad>  ▼ " (max_name_len + 3 cols).
+        // Narrow margin: "▲ " / "▼ " (2 cols).
+        let (plot_area, draw_labels, arrow_col) = if usize::from(area.width) > max_name_len + 6 {
+            let label_w = u16::try_from(max_name_len + 3).unwrap_or(area.width);
+            (
+                Rect::new(
+                    area.x + label_w,
+                    area.y,
+                    area.width.saturating_sub(label_w),
+                    area.height,
+                ),
+                true,
+                Some(
+                    area.x
+                        .saturating_add(u16::try_from(max_name_len + 1).unwrap_or(0)),
+                ),
+            )
+        } else if usize::from(area.width) > 5 {
+            (
+                Rect::new(
+                    area.x + 2,
+                    area.y,
+                    area.width.saturating_sub(2),
+                    area.height,
+                ),
+                false,
+                Some(area.x),
+            )
+        } else {
+            (area, false, None)
+        };
+
+        if plot_area.width == 0 {
             return;
         }
 
-        let max_name_len = self.series[..num_stripes]
-            .iter()
-            .map(|s| s.id.chars().count())
-            .max()
-            .unwrap_or(0)
-            .clamp(1, 10);
+        let num_cols = usize::from(plot_area.width) * 2;
+        let mut tx_rates: Vec<f64> = Vec::new();
+        let mut rx_rates: Vec<f64> = Vec::new();
 
+        for (idx, s) in visible_series.iter().enumerate() {
+            let y_tx = area
+                .y
+                .saturating_add(u16::try_from(idx * 2).unwrap_or(u16::MAX));
+            let y_rx = y_tx.saturating_add(1);
+
+            if draw_labels {
+                draw_label(buf, area.x, y_tx, s.id, max_name_len, s.color);
+            }
+            if let Some(ax) = arrow_col {
+                if let Some(cell) = buf.cell_mut((ax, y_tx)) {
+                    cell.set_char('▲')
+                        .set_style(Style::default().fg(self.tx_color));
+                }
+                if let Some(cell) = buf.cell_mut((ax, y_rx)) {
+                    cell.set_char('▼')
+                        .set_style(Style::default().fg(self.rx_color));
+                }
+            }
+
+            let max_rate =
+                fill_node_tx_rx_rates(&mut tx_rates, &mut rx_rates, s.history, num_cols, time_grid);
+            blit_net_stripe(
+                Rect::new(plot_area.x, y_tx, plot_area.width, 1),
+                buf,
+                &tx_rates,
+                max_rate,
+                4,
+                s.color,
+                self.bg_style,
+                false,
+            );
+            blit_net_stripe(
+                Rect::new(plot_area.x, y_rx, plot_area.width, 1),
+                buf,
+                &rx_rates,
+                max_rate,
+                4,
+                s.color,
+                self.bg_style,
+                true,
+            );
+        }
+    }
+
+    fn render_compact(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        visible_series: &[NetSeries<'_>],
+        max_name_len: usize,
+        time_grid: Option<TimeGrid>,
+        layout: PerNodeNetLayout,
+    ) {
         let (plot_area, draw_labels) = if usize::from(area.width) > max_name_len + 3 {
             let label_w = u16::try_from(max_name_len + 1).unwrap_or(area.width);
             (
@@ -504,57 +699,94 @@ impl Widget for PerNodeNetChartWidget<'_> {
             (area, false)
         };
 
-        if plot_area.width == 0 {
-            return;
+        if plot_area.width > 0 {
+            let num_cols = usize::from(plot_area.width) * 2;
+            let mut col_rates: Vec<f64> = Vec::new();
+            for (idx, s) in visible_series.iter().enumerate() {
+                let y = area
+                    .y
+                    .saturating_add(u16::try_from(idx).unwrap_or(u16::MAX));
+                if draw_labels {
+                    draw_label(buf, area.x, y, s.id, max_name_len, s.color);
+                }
+                let max_rate =
+                    fill_node_total_rates(&mut col_rates, s.history, num_cols, time_grid);
+                blit_net_stripe(
+                    Rect::new(plot_area.x, y, plot_area.width, 1),
+                    buf,
+                    &col_rates,
+                    max_rate,
+                    4,
+                    s.color,
+                    self.bg_style,
+                    false,
+                );
+            }
         }
 
-        let time_grid = TimeGrid::new(
-            self.series[..num_stripes].iter().map(|s| s.history),
-            self.bucket_ms,
-        );
-        let total_h = usize::from(area.height);
-        let base_h = total_h / num_stripes;
-        let rem_h = total_h % num_stripes;
-        let mut y_cursor = area.y;
-        let mut col_rates: Vec<f64> = Vec::new();
-
-        for (idx, s) in self.series[..num_stripes].iter().enumerate() {
-            let stripe_h_usize = base_h + usize::from(idx < rem_h);
-            let stripe_h = u16::try_from(stripe_h_usize).unwrap_or(0);
-            if stripe_h == 0 {
-                continue;
-            }
-
-            if draw_labels {
-                for (i, ch) in s.id.chars().take(max_name_len).enumerate() {
-                    let cx = area.x.saturating_add(u16::try_from(i).unwrap_or(0));
-                    if let Some(cell) = buf.cell_mut((cx, y_cursor)) {
-                        cell.set_char(ch).set_style(Style::default().fg(s.color));
-                    }
+        if layout.mode == PerNodeNetMode::Overflow {
+            let marker_y = area.y.saturating_add(area.height.saturating_sub(1));
+            let marker = ui::ellipsize(
+                &ui::overflow_marker(layout.above, layout.below),
+                usize::from(area.width),
+            );
+            for (i, ch) in marker.chars().enumerate() {
+                let cx = area.x.saturating_add(u16::try_from(i).unwrap_or(0));
+                if let Some(cell) = buf.cell_mut((cx, marker_y)) {
+                    cell.set_char(ch).set_style(self.marker_style);
                 }
             }
-
-            let stripe_plot = Rect::new(plot_area.x, y_cursor, plot_area.width, stripe_h);
-            let num_cols = usize::from(stripe_plot.width) * 2;
-            let dot_height = usize::from(stripe_plot.height) * 4;
-
-            let max_rate = fill_node_net_rates(&mut col_rates, s.history, num_cols, time_grid);
-            blit_net_stripe(
-                stripe_plot,
-                buf,
-                &col_rates,
-                max_rate,
-                dot_height,
-                s.color,
-                self.bg_style,
-            );
-
-            y_cursor = y_cursor.saturating_add(stripe_h);
         }
     }
 }
 
-fn fill_node_net_rates(
+fn draw_label(buf: &mut Buffer, x: u16, y: u16, id: &str, max_name_len: usize, color: Color) {
+    let label = ui::ellipsize(id, max_name_len);
+    for (i, ch) in label.chars().enumerate() {
+        let cx = x.saturating_add(u16::try_from(i).unwrap_or(0));
+        if let Some(cell) = buf.cell_mut((cx, y)) {
+            cell.set_char(ch).set_style(Style::default().fg(color));
+        }
+    }
+}
+
+impl Widget for PerNodeNetChartWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 || self.series.is_empty() {
+            return;
+        }
+
+        let layout =
+            PerNodeNetLayout::compute(self.series.len(), usize::from(area.height), self.scroll);
+        let max_name_len = self
+            .series
+            .iter()
+            .map(|s| s.id.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(1, 10);
+
+        let end = layout
+            .scroll
+            .saturating_add(layout.visible)
+            .min(self.series.len());
+        let visible_series = &self.series[layout.scroll..end];
+
+        let time_grid = if layout.visible > 0 {
+            TimeGrid::new(self.series.iter().map(|s| s.history), self.bucket_ms)
+        } else {
+            None
+        };
+
+        if layout.mode == PerNodeNetMode::Full {
+            self.render_full(area, buf, visible_series, max_name_len, time_grid);
+        } else {
+            self.render_compact(area, buf, visible_series, max_name_len, time_grid, layout);
+        }
+    }
+}
+
+fn fill_node_total_rates(
     col_rates: &mut Vec<f64>,
     history: &VecDeque<NodeSample>,
     num_cols: usize,
@@ -607,6 +839,63 @@ fn fill_node_net_rates(
     max_rate
 }
 
+fn fill_node_tx_rx_rates(
+    tx_rates: &mut Vec<f64>,
+    rx_rates: &mut Vec<f64>,
+    history: &VecDeque<NodeSample>,
+    num_cols: usize,
+    time_grid: Option<TimeGrid>,
+) -> f64 {
+    tx_rates.clear();
+    tx_rates.resize(num_cols, 0.0);
+    rx_rates.clear();
+    rx_rates.resize(num_cols, 0.0);
+    let mut max_rate = 1.0f64;
+
+    if let Some(grid) = time_grid {
+        let mut cursor = HistoryCursor::new(history);
+        let mut cached: Option<(usize, (f64, f64))> = None;
+        for col_idx in (0..num_cols).rev() {
+            let age = (num_cols - 1 - col_idx) as u64;
+            let Some(end) = grid.end_ms(age) else {
+                break;
+            };
+            if let Some((idx, sample)) = cursor.sample_at_indexed(end, grid.bucket_ms) {
+                let (rx, tx) = match cached {
+                    Some((cached_idx, vals)) if cached_idx == idx => vals,
+                    _ => {
+                        let vals = sample_net_totals(sample);
+                        cached = Some((idx, vals));
+                        vals
+                    }
+                };
+                tx_rates[col_idx] = tx;
+                rx_rates[col_idx] = rx;
+                max_rate = max_rate.max(rx).max(tx);
+            }
+        }
+    } else {
+        let len = history.len();
+        for col_idx in 0..num_cols {
+            let sample = if len >= num_cols {
+                history.get(len - num_cols + col_idx)
+            } else {
+                let offset = num_cols - len;
+                col_idx.checked_sub(offset).and_then(|i| history.get(i))
+            };
+            if let Some(s) = sample {
+                let (rx, tx) = sample_net_totals(s);
+                tx_rates[col_idx] = tx;
+                rx_rates[col_idx] = rx;
+                max_rate = max_rate.max(rx).max(tx);
+            }
+        }
+    }
+
+    max_rate
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blit_net_stripe(
     stripe_plot: Rect,
     buf: &mut Buffer,
@@ -615,6 +904,7 @@ fn blit_net_stripe(
     dot_height: usize,
     color: Color,
     bg_style: Style,
+    grow_down: bool,
 ) {
     for cell_y in 0..stripe_plot.height {
         for cell_x in 0..stripe_plot.width {
@@ -627,10 +917,15 @@ fn blit_net_stripe(
                 let dots = scaled_dots(rate, max_rate, dot_height);
                 for dy_in_cell in 0..4 {
                     let y_from_top = usize::from(cell_y) * 4 + dy_in_cell;
-                    if let Some(y_from_bottom) = dot_height.checked_sub(1 + y_from_top) {
-                        if y_from_bottom < dots {
-                            mask |= braille_bit(dx, dy_in_cell);
-                        }
+                    let lit = if grow_down {
+                        y_from_top < dots
+                    } else {
+                        dot_height
+                            .checked_sub(1 + y_from_top)
+                            .is_some_and(|y_from_bottom| y_from_bottom < dots)
+                    };
+                    if lit {
+                        mask |= braille_bit(dx, dy_in_cell);
                     }
                 }
             }
@@ -792,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn per_node_net_chart_renders_time_aligned_stripes_per_node() {
+    fn per_node_net_chart_renders_two_time_aligned_tx_rx_rows_per_node() {
         const T0: u64 = 1_700_000_000_000;
         let a: VecDeque<NodeSample> = [
             mk_net_sample(T0 + 2_000, 2.0, 500.0, 100.0),
@@ -804,7 +1099,7 @@ mod tests {
         // node-b only reported at T0+2000 (stale at T0+6000 and T0+8000).
         let b: VecDeque<NodeSample> = [mk_net_sample(T0 + 2_000, 2.0, 400.0, 50.0)].into();
 
-        let area = Rect::new(0, 0, 16, 2);
+        let area = Rect::new(0, 0, 16, 4);
         let mut buf = Buffer::empty(area);
         PerNodeNetChartWidget {
             series: vec![
@@ -819,19 +1114,301 @@ mod tests {
                     history: &b,
                 },
             ],
+            tx_color: Color::Yellow,
+            rx_color: Color::Green,
+            marker_style: Style::default().fg(Color::DarkGray),
             bg_style: Style::default(),
             bucket_ms: Some(2_000),
+            scroll: 0,
         }
         .render(area, &mut buf);
 
-        // Labels appear on left edge in each node's color.
+        // node-a occupies rows 0 (TX) and 1 (RX); node-b occupies rows 2 (TX) and 3 (RX).
         assert_eq!(buf[(0, 0)].symbol(), "n");
         assert_eq!(buf[(0, 0)].fg, Color::Red);
-        assert_eq!(buf[(0, 1)].symbol(), "n");
-        assert_eq!(buf[(0, 1)].fg, Color::Blue);
-        // Rightmost cell: node-a is active in Red, node-b is stale/empty.
+        assert_eq!(buf[(7, 0)].symbol(), "▲");
+        assert_eq!(buf[(7, 0)].fg, Color::Yellow);
+        assert_eq!(buf[(0, 1)].symbol(), " ");
+        assert_eq!(buf[(7, 1)].symbol(), "▼");
+        assert_eq!(buf[(7, 1)].fg, Color::Green);
+
+        assert_eq!(buf[(0, 2)].symbol(), "n");
+        assert_eq!(buf[(0, 2)].fg, Color::Blue);
+        assert_eq!(buf[(7, 2)].symbol(), "▲");
+        assert_eq!(buf[(7, 2)].fg, Color::Yellow);
+        assert_eq!(buf[(0, 3)].symbol(), " ");
+        assert_eq!(buf[(7, 3)].symbol(), "▼");
+        assert_eq!(buf[(7, 3)].fg, Color::Green);
+
+        // Rightmost cell: node-a is active on both TX and RX rows in Red; node-b is stale/empty.
         assert_ne!(buf[(area.width - 1, 0)].symbol(), " ");
         assert_eq!(buf[(area.width - 1, 0)].fg, Color::Red);
+        assert_ne!(buf[(area.width - 1, 1)].symbol(), " ");
+        assert_eq!(buf[(area.width - 1, 1)].fg, Color::Red);
+        assert_eq!(buf[(area.width - 1, 2)].symbol(), " ");
+        assert_eq!(buf[(area.width - 1, 3)].symbol(), " ");
+    }
+
+    #[test]
+    fn per_node_net_chart_separates_tx_and_rx_rows_and_mirror_direction() {
+        const T0: u64 = 1_700_000_000_000;
+        // node-a: TX-only at 1/4 peak (after peak TX=400), verifies upper row grows upward.
+        let a: VecDeque<NodeSample> = [
+            mk_net_sample(T0 + 2_000, 2.0, 0.0, 400.0),
+            mk_net_sample(T0 + 4_000, 2.0, 0.0, 100.0),
+        ]
+        .into();
+        // node-b: RX-only at 1/4 peak (after peak RX=400), verifies lower row grows downward.
+        let b: VecDeque<NodeSample> = [
+            mk_net_sample(T0 + 2_000, 2.0, 400.0, 0.0),
+            mk_net_sample(T0 + 4_000, 2.0, 100.0, 0.0),
+        ]
+        .into();
+
+        // Extra height (6 rows for 2 nodes) leaves rows 4..6 empty.
+        let area = Rect::new(0, 0, 16, 6);
+        let mut buf = Buffer::empty(area);
+        PerNodeNetChartWidget {
+            series: vec![
+                NetSeries {
+                    id: "node-a",
+                    color: Color::Red,
+                    history: &a,
+                },
+                NetSeries {
+                    id: "node-b",
+                    color: Color::Blue,
+                    history: &b,
+                },
+            ],
+            tx_color: Color::Yellow,
+            rx_color: Color::Green,
+            marker_style: Style::default().fg(Color::DarkGray),
+            bg_style: Style::default(),
+            bucket_ms: Some(2_000),
+            scroll: 0,
+        }
+        .render(area, &mut buf);
+
+        // node-a TX-only: rightmost cell has dx=0 peak (all 4 dots) and dx=1 1/4 peak (bottom dot only).
+        let tx_expected = String::from(braille_char(0x01 | 0x02 | 0x04 | 0x40 | 0x80));
+        assert_eq!(
+            buf[(area.width - 1, 0)].symbol(),
+            tx_expected,
+            "expected full left column + 1-dot bottom right column for TX"
+        );
         assert_eq!(buf[(area.width - 1, 1)].symbol(), " ");
+
+        // node-b RX-only: upper row empty, rightmost cell lower row has dx=0 peak (all 4 dots) and dx=1 1/4 peak (top dot only).
+        assert_eq!(buf[(area.width - 1, 2)].symbol(), " ");
+        let rx_expected = String::from(braille_char(0x01 | 0x02 | 0x04 | 0x40 | 0x08));
+        assert_eq!(
+            buf[(area.width - 1, 3)].symbol(),
+            rx_expected,
+            "expected full left column + 1-dot top right column for RX"
+        );
+
+        // Spare rows beyond 2 * num_nodes remain blank.
+        for x in 0..area.width {
+            assert_eq!(buf[(x, 4)].symbol(), " ");
+            assert_eq!(buf[(x, 5)].symbol(), " ");
+        }
+    }
+
+    fn row_text(buf: &Buffer, y: u16, w: u16) -> String {
+        (0..w).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    #[test]
+    fn per_node_net_layout_modes_and_clamping() {
+        // Full (chart_h >= 2 * N).
+        let full = PerNodeNetLayout::compute(2, 5, 9);
+        assert_eq!(full.mode, PerNodeNetMode::Full);
+        assert_eq!((full.rows_per_node, full.scroll, full.visible), (2, 0, 2));
+        assert_eq!((full.max_scroll, full.above, full.below), (0, 0, 0));
+
+        // Compact (N <= chart_h < 2 * N).
+        let compact = PerNodeNetLayout::compute(4, 5, 9);
+        assert_eq!(compact.mode, PerNodeNetMode::Compact);
+        assert_eq!(
+            (compact.rows_per_node, compact.scroll, compact.visible),
+            (1, 0, 4)
+        );
+        assert_eq!(
+            (compact.max_scroll, compact.above, compact.below),
+            (0, 0, 0)
+        );
+
+        // Overflow (chart_h < N): top, middle, bottom, and out-of-range clamp.
+        let top = PerNodeNetLayout::compute(6, 5, 0);
+        assert_eq!(top.mode, PerNodeNetMode::Overflow);
+        assert_eq!(
+            (
+                top.scroll,
+                top.visible,
+                top.max_scroll,
+                top.above,
+                top.below
+            ),
+            (0, 4, 2, 0, 2)
+        );
+
+        let mid = PerNodeNetLayout::compute(6, 5, 1);
+        assert_eq!((mid.scroll, mid.above, mid.below), (1, 1, 1));
+
+        let bot = PerNodeNetLayout::compute(6, 5, 99);
+        assert_eq!((bot.scroll, bot.above, bot.below), (2, 2, 0));
+
+        // chart_h == 1 and chart_h == 0 stay non-scrollable and report hidden count.
+        let one = PerNodeNetLayout::compute(6, 1, 5);
+        assert_eq!(one.mode, PerNodeNetMode::Overflow);
+        assert_eq!(
+            (
+                one.scroll,
+                one.visible,
+                one.max_scroll,
+                one.above,
+                one.below
+            ),
+            (0, 0, 0, 0, 6)
+        );
+
+        let zero = PerNodeNetLayout::compute(6, 0, 5);
+        assert_eq!(
+            (
+                zero.scroll,
+                zero.visible,
+                zero.max_scroll,
+                zero.above,
+                zero.below
+            ),
+            (0, 0, 0, 0, 6)
+        );
+    }
+
+    #[test]
+    fn per_node_net_chart_compact_and_overflow_scroll_states() {
+        const T0: u64 = 1_700_000_000_000;
+        let ids = ["node-a", "node-b", "node-c", "node-d", "node-e", "node-f"];
+        let histories: Vec<VecDeque<NodeSample>> = (0..ids.len())
+            .map(|i| {
+                let step = u32::try_from(i).unwrap_or(0);
+                [mk_net_sample(
+                    T0 + 2_000,
+                    2.0,
+                    200.0 + f64::from(step) * 50.0,
+                    100.0,
+                )]
+                .into()
+            })
+            .collect();
+        let make_series = |count: usize| -> Vec<NetSeries<'_>> {
+            (0..count)
+                .map(|i| NetSeries {
+                    id: ids[i],
+                    color: Color::Cyan,
+                    history: &histories[i],
+                })
+                .collect()
+        };
+
+        // Compact: 4 nodes in 5 rows -> 1 row per node, no arrows, row 4 blank.
+        let compact_area = Rect::new(0, 0, 24, 5);
+        let mut compact_buf = Buffer::empty(compact_area);
+        PerNodeNetChartWidget {
+            series: make_series(4),
+            tx_color: Color::Yellow,
+            rx_color: Color::Green,
+            marker_style: Style::default().fg(Color::DarkGray),
+            bg_style: Style::default(),
+            bucket_ms: Some(2_000),
+            scroll: 0,
+        }
+        .render(compact_area, &mut compact_buf);
+        for (y, id) in ids[..4].iter().enumerate() {
+            let line = row_text(
+                &compact_buf,
+                u16::try_from(y).unwrap_or(0),
+                compact_area.width,
+            );
+            assert!(line.starts_with(id), "expected {id} on row {y}: {line:?}");
+            assert!(!line.contains('▲') && !line.contains('▼'));
+        }
+        assert_eq!(row_text(&compact_buf, 4, compact_area.width).trim(), "");
+
+        // Overflow: 6 nodes in 5 rows across top (0), middle (1), bottom (2), clamped (9).
+        let cases = [
+            (0, "node-a", "node-d", "… +2 more"),
+            (1, "node-b", "node-e", "… ↑1 above · +1 more"),
+            (2, "node-c", "node-f", "… ↑2 above"),
+            (9, "node-c", "node-f", "… ↑2 above"),
+        ];
+        for (scroll, first_id, last_id, marker) in cases {
+            let area = Rect::new(0, 0, 28, 5);
+            let mut buf = Buffer::empty(area);
+            PerNodeNetChartWidget {
+                series: make_series(6),
+                tx_color: Color::Yellow,
+                rx_color: Color::Green,
+                marker_style: Style::default().fg(Color::DarkGray),
+                bg_style: Style::default(),
+                bucket_ms: Some(2_000),
+                scroll,
+            }
+            .render(area, &mut buf);
+            assert!(row_text(&buf, 0, area.width).starts_with(first_id));
+            assert!(row_text(&buf, 3, area.width).starts_with(last_id));
+            assert!(
+                row_text(&buf, 4, area.width).starts_with(marker),
+                "scroll={scroll}: expected marker {marker:?}, got {:?}",
+                row_text(&buf, 4, area.width)
+            );
+        }
+    }
+
+    #[test]
+    fn per_node_net_chart_handles_tight_heights_and_widths_safely() {
+        const T0: u64 = 1_700_000_000_000;
+        let a: VecDeque<NodeSample> = [mk_net_sample(T0 + 2_000, 2.0, 200.0, 100.0)].into();
+        let b: VecDeque<NodeSample> = [mk_net_sample(T0 + 2_000, 2.0, 300.0, 150.0)].into();
+
+        // Height 0, 1, 2, 3 and narrow widths must never panic.
+        for (w, h) in [(0, 0), (1, 1), (4, 2), (8, 4), (16, 1), (16, 3)] {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            PerNodeNetChartWidget {
+                series: vec![
+                    NetSeries {
+                        id: "node-a",
+                        color: Color::Red,
+                        history: &a,
+                    },
+                    NetSeries {
+                        id: "node-b",
+                        color: Color::Blue,
+                        history: &b,
+                    },
+                ],
+                tx_color: Color::Yellow,
+                rx_color: Color::Green,
+                marker_style: Style::default().fg(Color::DarkGray),
+                bg_style: Style::default(),
+                bucket_ms: Some(2_000),
+                scroll: 0,
+            }
+            .render(area, &mut buf);
+
+            if (w, h) == (16, 3) {
+                // 2 nodes in 3 rows -> Compact mode: 1 row per node, spare row blank.
+                assert_eq!(buf[(0, 0)].symbol(), "n");
+                assert_eq!(buf[(0, 0)].fg, Color::Red);
+                assert_eq!(buf[(0, 1)].symbol(), "n");
+                assert_eq!(buf[(0, 1)].fg, Color::Blue);
+                assert_eq!(row_text(&buf, 2, w).trim(), "");
+            } else if (w, h) == (16, 1) {
+                // 2 nodes in 1 row -> Overflow mode with marker only.
+                assert!(row_text(&buf, 0, w).starts_with("… +2 more"));
+            }
+        }
     }
 }

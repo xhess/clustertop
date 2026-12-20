@@ -472,6 +472,18 @@ fn ellipsize_with_width(s: &str, width: usize) -> (String, usize) {
     (out, used + 1)
 }
 
+/// Formats a concise overflow/scroll status marker (e.g. `… +3 more`, `… ↑2 above · +1 more`,
+/// `… ↑3 above`). Returns an empty string when nothing is hidden above or below.
+#[must_use]
+pub fn overflow_marker(above: usize, below: usize) -> String {
+    match (above, below) {
+        (0, 0) => String::new(),
+        (0, b) => format!("{ELLIPSIS} +{b} more"),
+        (a, 0) => format!("{ELLIPSIS} ↑{a} above"),
+        (a, b) => format!("{ELLIPSIS} ↑{a} above · +{b} more"),
+    }
+}
+
 /// Shortens `s` to at most `width` columns, ending in `…` when it was cut.
 #[must_use]
 pub fn ellipsize(s: &str, width: usize) -> String {
@@ -812,6 +824,14 @@ mod tests {
             state_label_with_fallback(&NodeState::Stale, Some(&FallbackReason::AgentTooOld)),
             "STALE"
         );
+    }
+
+    #[test]
+    fn overflow_marker_reports_above_and_below() {
+        assert_eq!(overflow_marker(0, 0), "");
+        assert_eq!(overflow_marker(0, 3), "… +3 more");
+        assert_eq!(overflow_marker(2, 0), "… ↑2 above");
+        assert_eq!(overflow_marker(2, 1), "… ↑2 above · +1 more");
     }
 
     #[test]
