@@ -68,7 +68,7 @@ impl Eq for dyn CgroupKey + '_ {}
 use crate::config_ui::{
     format_duration_secs, parse_duration_secs, AddNodeModalState, ConfigAction, ConfigFeedback,
     ConfigFocus, ConfigModal, ConfigNodeEntry, ConfigSnapshot, ConfigTier, ConfigUiState,
-    EditNodeField, EditNodeFormState,
+    EditNodeField, EditNodeFormState, MAX_INTERVAL_SECS, MIN_INTERVAL_SECS,
 };
 use crate::cpu_chart::estimate_chart_width;
 use crate::theme::{okabe_ito_color, supports_truecolor, Theme, ThemeColor};
@@ -1838,6 +1838,18 @@ impl TuiState {
         match code {
             KeyCode::Esc => {
                 self.config_ui.global_interval_input = None;
+                self.config_ui.global_error = None;
+            }
+            KeyCode::Up | KeyCode::Down if !has_ctrl_or_alt => {
+                let delta = if code == KeyCode::Up { 1.0 } else { -1.0 };
+                let base = self
+                    .config_ui
+                    .global_interval_input
+                    .as_deref()
+                    .and_then(|raw| parse_duration_secs(raw).ok())
+                    .unwrap_or(self.config_ui.snapshot.interval_secs);
+                let next = (base + delta).clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
+                self.config_ui.global_interval_input = Some(format_duration_secs(next));
                 self.config_ui.global_error = None;
             }
             KeyCode::Backspace if !has_ctrl_or_alt => {

@@ -4202,3 +4202,88 @@ fn config_tab_mouse_clicks_focus_edit_cycle_and_respect_modals() {
     assert!(!state.handle_mouse(mouse_left_click(int_x, int_y)));
     assert_eq!(state.config_ui.focus, ConfigFocus::Nodes);
 }
+
+#[test]
+fn config_tab_inline_interval_up_down_steps_clamps_and_recovers() {
+    use ct_tui::config_ui::{format_duration_secs, MAX_INTERVAL_SECS, MIN_INTERVAL_SECS};
+    use ct_tui::{ConfigAction, ConfigFocus};
+    use tokio::sync::mpsc;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut state = two_node_state(true);
+    state.set_config_action_tx(tx);
+    state.select_tab(state.config_tab_index());
+
+    // Focus GlobalInterval and start inline edit ("2s").
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalInterval);
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(state.config_ui.global_interval_input.as_deref(), Some("2s"));
+
+    // Up steps 2s -> 3s without applying yet; focus stays on GlobalInterval.
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalInterval);
+    assert_eq!(state.config_ui.global_interval_input.as_deref(), Some("3s"));
+    assert!((state.config_ui.snapshot.interval_secs - 2.0).abs() < f64::EPSILON);
+    assert!(rx.try_recv().is_err());
+
+    // Down steps 3s -> 2s -> 1s and clamps at MIN_INTERVAL_SECS.
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    assert_eq!(state.config_ui.global_interval_input.as_deref(), Some("2s"));
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    assert_eq!(state.config_ui.global_interval_input.as_deref(), Some("1s"));
+    state.handle_key(KeyEvent::from(KeyCode::Down));
+    assert_eq!(
+        state.config_ui.global_interval_input.as_deref(),
+        Some(format_duration_secs(MIN_INTERVAL_SECS).as_str())
+    );
+    assert_eq!(state.config_ui.focus, ConfigFocus::GlobalInterval);
+
+    // Esc cancels without modifying snapshot.interval_secs.
+    state.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(state.config_ui.global_interval_input.is_none());
+    assert!((state.config_ui.snapshot.interval_secs - 2.0).abs() < f64::EPSILON);
+    assert!(rx.try_recv().is_err());
+
+    // Enter reopens, Up steps to 3s, Enter applies.
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(state.config_ui.global_interval_input.is_none());
+    assert!((state.config_ui.snapshot.interval_secs - 3.0).abs() < f64::EPSILON);
+    match rx.try_recv().unwrap() {
+        ConfigAction::Apply(snap) => assert!((snap.interval_secs - 3.0).abs() < f64::EPSILON),
+        other @ ConfigAction::Save(_) => panic!("expected Apply, got {other:?}"),
+    }
+
+    // Clamp at MAX_INTERVAL_SECS.
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    state.config_ui.global_interval_input = Some(format_duration_secs(MAX_INTERVAL_SECS));
+    state.handle_key(KeyEvent::from(KeyCode::Up));
+    assert_eq!(
+        state.config_ui.global_interval_input.as_deref(),
+        Some(format_duration_secs(MAX_INTERVAL_SECS).as_str())
+    );
+    state.handle_key(KeyEvent::from(KeyCode::Esc));
+
+    // Recover from invalid/out-of-range inputs ("abc", "500ms") using snapshot interval (3s).
+    for invalid in ["abc", "500ms"] {
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        state.config_ui.global_interval_input = Some(invalid.to_owned());
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(state.config_ui.global_error.is_some());
+
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(state.config_ui.global_interval_input.as_deref(), Some("4s"));
+        assert!(state.config_ui.global_error.is_none());
+        assert_eq!(state.config_ui.focus, ConfigFocus::GlobalInterval);
+        assert!((state.config_ui.snapshot.interval_secs - 3.0).abs() < f64::EPSILON);
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+    }
+
+    // Ctrl/Alt+Up/Down are swallowed without stepping.
+    state.handle_key(KeyEvent::from(KeyCode::Enter));
+    state.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+    assert_eq!(state.config_ui.global_interval_input.as_deref(), Some("3s"));
+}
