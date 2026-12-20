@@ -3740,6 +3740,93 @@ fn net_per_node_compact_overflow_scroll_and_clicks() {
 }
 
 #[test]
+fn cpu_normalized_overflow_scroll_and_clicks() {
+    let names = [
+        "node-a", "node-b", "node-c", "node-d", "node-e", "node-f", "node-g", "node-h",
+    ];
+    let ids: Vec<NodeId> = names.iter().map(|n| NodeId::new(*n)).collect();
+    let mut st = TuiState::new(ids.clone(), Theme::btop_default());
+    st.toggle_cpu_mode();
+    for id in &ids {
+        st.apply_event(NodeEvent::Sample {
+            node: id.clone(),
+            sample: synthetic_sample(),
+        });
+    }
+
+    // 8 nodes at 100x30: Nodes=9, rem=19, CPU=7 (inner=5, chart_h=4) -> 3 visible + 1 marker row.
+    let buf = render_to_buffer(&st, 100, 30);
+    let text = buffer_to_string(&buf);
+    assert!(text.contains("CPU [normalized 1–3/8]"), "{text}");
+    assert!(text.contains("… +5 more"), "{text}");
+    let (ox, oy) = find_text_in_buffer(&buf, "CPU [normalized 1–3/8]").expect("overflow CPU title");
+    let cpu_inner_y = oy + 2;
+
+    // Title-pill click still toggles CPU mode even with the wider range title.
+    assert!(st.handle_mouse(mouse_left_click(ox + 16, oy)));
+    assert_eq!(st.cpu_mode, CpuViewMode::StackedCores);
+    let _ = render_to_buffer(&st, 100, 30);
+    assert!(st.handle_mouse(mouse_left_click(ox + 2, oy)));
+    assert_eq!(st.cpu_mode, CpuViewMode::NormalizedPerNode);
+    assert_eq!(st.cpu_scroll, 0);
+
+    // Wheel down once -> middle (2–4/8).
+    let _ = render_to_buffer(&st, 100, 30);
+    assert!(st.handle_mouse(mouse_wheel(
+        crossterm::event::MouseEventKind::ScrollDown,
+        ox + 2,
+        cpu_inner_y
+    )));
+    assert_eq!(st.cpu_scroll, 1);
+    let mid_text = buffer_to_string(&render_to_buffer(&st, 100, 30));
+    assert!(mid_text.contains("CPU [normalized 2–4/8]"), "{mid_text}");
+    assert!(mid_text.contains("… ↑1 above · +4 more"), "{mid_text}");
+
+    // Wheel down to bottom (6–8/8); another wheel down clamps at 5.
+    for _ in 0..4 {
+        assert!(st.handle_mouse(mouse_wheel(
+            crossterm::event::MouseEventKind::ScrollDown,
+            ox + 2,
+            cpu_inner_y
+        )));
+        let _ = render_to_buffer(&st, 100, 30);
+    }
+    assert_eq!(st.cpu_scroll, 5);
+    let bot_text = buffer_to_string(&render_to_buffer(&st, 100, 30));
+    assert!(bot_text.contains("CPU [normalized 6–8/8]"), "{bot_text}");
+    assert!(bot_text.contains("… ↑5 above"), "{bot_text}");
+    assert!(!st.handle_mouse(mouse_wheel(
+        crossterm::event::MouseEventKind::ScrollDown,
+        ox + 2,
+        cpu_inner_y
+    )));
+    assert_eq!(st.cpu_scroll, 5);
+
+    // Clicking scrolled visible rows maps to node-f (tab 6)..node-h (tab 8); marker row is inert.
+    for (slot, expected_tab) in [(0u16, 6usize), (2u16, 8usize)] {
+        st.select_tab(0);
+        let _ = render_to_buffer(&st, 100, 30);
+        assert!(st.handle_mouse(mouse_left_click(ox + 2, cpu_inner_y + slot)));
+        assert_eq!(st.active_tab, expected_tab);
+    }
+    st.select_tab(0);
+    let _ = render_to_buffer(&st, 100, 30);
+    assert!(!st.handle_mouse(mouse_left_click(ox + 2, cpu_inner_y + 3)));
+    assert_eq!(st.active_tab, 0);
+
+    // Resizing taller (190x43) fits all 8 nodes with no overflow marker.
+    let tall_text = buffer_to_string(&render_to_buffer(&st, 190, 43));
+    assert!(tall_text.contains("CPU [normalized]"), "{tall_text}");
+    assert!(!tall_text.contains("↑5 above"), "{tall_text}");
+    assert!(!tall_text.contains("+5 more"), "{tall_text}");
+
+    // Tiny heights stay panic-free.
+    for h in [1, 3, 5, 10, 15, 20, 24] {
+        let _ = render_to_buffer(&st, 100, h);
+    }
+}
+
+#[test]
 fn cgroup_rows_without_rates_show_placeholder_and_sort_as_zero() {
     let mut state = two_node_state(true);
     state.select_tab(state.containers_tab_index());

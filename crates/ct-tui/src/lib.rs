@@ -17,7 +17,9 @@ pub use config_ui::{
     ConfigTier, ConfigUiState, EditGlobalField, EditGlobalFormState, EditNodeField,
     EditNodeFormState, SshSuggestionItem,
 };
-pub use cpu_chart::{estimate_chart_width, CpuChartWidget, CpuModeChartWidget, CpuSeries};
+pub use cpu_chart::{
+    estimate_chart_width, CpuChartWidget, CpuModeChartWidget, CpuSeries, NormalizedCpuLayout,
+};
 pub use net_chart::{
     aggregate_net_stats, NetAggregate, NetChartWidget, NetSeries, PerNodeNetChartWidget,
     PerNodeNetLayout, PerNodeNetMode,

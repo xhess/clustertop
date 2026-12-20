@@ -226,11 +226,13 @@ fn node_cgroups(tick: u32) -> Vec<CgroupSample> {
 const SNAPSHOT_VERSION: &str = "0000.00.0";
 
 fn state(node_count: usize, theme: Theme) -> TuiState {
-    let ids: Vec<NodeId> = ["node-a", "node-b", "node-c", "node-d", "node-e", "node-f"]
-        .iter()
-        .take(node_count)
-        .map(|n| NodeId::new(*n))
-        .collect();
+    let ids: Vec<NodeId> = [
+        "node-a", "node-b", "node-c", "node-d", "node-e", "node-f", "node-g", "node-h",
+    ]
+    .iter()
+    .take(node_count)
+    .map(|n| NodeId::new(*n))
+    .collect();
     let mut st = TuiState::new(ids.clone(), theme);
     SNAPSHOT_VERSION.clone_into(&mut st.version);
     st.truecolor = true;
@@ -572,4 +574,12 @@ fn snapshots_cpu_normalized() {
     view_overview(&mut st);
     st.toggle_cpu_mode();
     snap("cpu_normalized_2n", &st, 100, 30);
+}
+
+#[test]
+fn snapshots_cpu_normalized_overflow() {
+    let mut st = state(8, Theme::btop_default());
+    view_overview(&mut st);
+    st.toggle_cpu_mode();
+    snap("cpu_normalized_overflow_8n", &st, 100, 30);
 }

@@ -27,14 +27,77 @@ pub struct CpuSeries<'a> {
     pub history: &'a VecDeque<NodeSample>,
 }
 
+/// Computed 1-row-per-node layout slice for [`CpuChartWidget`] in
+/// [`CpuViewMode::NormalizedPerNode`], its title, and mouse hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NormalizedCpuLayout {
+    /// Whether `chart_h < total_nodes` (bottom row reserved for overflow/scroll marker).
+    pub overflowing: bool,
+    /// Clamped index of the first visible node.
+    pub scroll: usize,
+    /// Number of nodes rendered in the chart area.
+    pub visible: usize,
+    /// Maximum valid scroll offset (`0` when all nodes fit or no node rows can be shown).
+    pub max_scroll: usize,
+    /// Number of hidden nodes above the visible window.
+    pub above: usize,
+    /// Number of hidden nodes below the visible window.
+    pub below: usize,
+}
+
+impl NormalizedCpuLayout {
+    /// Computes the 1-row-per-node layout for `total_nodes` within `chart_h` rows and `scroll`.
+    #[must_use]
+    pub fn compute(total_nodes: usize, chart_h: usize, scroll: usize) -> Self {
+        if total_nodes == 0 || chart_h == 0 {
+            return Self {
+                overflowing: chart_h < total_nodes,
+                scroll: 0,
+                visible: 0,
+                max_scroll: 0,
+                above: 0,
+                below: total_nodes,
+            };
+        }
+        if chart_h >= total_nodes {
+            Self {
+                overflowing: false,
+                scroll: 0,
+                visible: total_nodes,
+                max_scroll: 0,
+                above: 0,
+                below: 0,
+            }
+        } else {
+            let visible = chart_h.saturating_sub(1);
+            let max_scroll = if visible == 0 {
+                0
+            } else {
+                total_nodes.saturating_sub(visible)
+            };
+            let clamped = scroll.min(max_scroll);
+            let above = clamped;
+            let below = total_nodes.saturating_sub(clamped.saturating_add(visible));
+            Self {
+                overflowing: true,
+                scroll: clamped,
+                visible,
+                max_scroll,
+                above,
+                below,
+            }
+        }
+    }
+}
+
 /// Custom ratatui [`Widget`] rendering a 2×4 braille CPU chart.
 ///
 /// Supports two modes:
 /// - [`CpuViewMode::StackedCores`]: sums node utilisation onto a fixed `0..=100%` (`Σ cores`)
 ///   2×4 braille area colored by vertical height using the theme's 3-stop load gradient
 ///   (`grad_low` → `grad_mid` → `grad_high`), with a 1-dot visibility floor for non-zero load.
-/// - [`CpuViewMode::NormalizedPerNode`]: renders one `0..=100%` horizontal stripe per node in
-///   each node's Okabe-Ito color.
+/// - [`CpuViewMode::NormalizedPerNode`]: renders one `0..=100%` horizontal row per node in
+///   each node's Okabe-Ito color, with an overflow/scroll marker row when `area.height < N`.
 #[derive(Debug, Clone)]
 pub struct CpuChartWidget<'a> {
     /// Ordered node series.
@@ -45,6 +108,8 @@ pub struct CpuChartWidget<'a> {
     pub total_cores: usize,
     /// Style for Y-axis labels.
     pub axis_style: Style,
+    /// Style for the overflow/scroll marker row in `NormalizedPerNode` mode.
+    pub marker_style: Style,
     /// Background style applied to empty cells.
     pub bg_style: Style,
     /// Optional explicit time-bucket width (ms), falling back to sample intervals when `None`.
@@ -52,6 +117,8 @@ pub struct CpuChartWidget<'a> {
     /// Optional `(theme, truecolor)` for height-gradient coloring in `StackedCores` mode.
     /// Defaults to [`Theme::btop_default`] with `truecolor = true` when `None`.
     pub gradient: Option<(&'a Theme, bool)>,
+    /// Requested vertical scroll offset (in nodes) used when `NormalizedPerNode` overflows.
+    pub scroll: usize,
 }
 
 impl Widget for CpuChartWidget<'_> {
@@ -141,12 +208,15 @@ impl CpuChartWidget<'_> {
     }
 
     fn render_normalized(&self, area: Rect, buf: &mut Buffer) {
-        let num_stripes = self.series.len().min(usize::from(area.height));
-        if num_stripes == 0 || area.width == 0 {
+        if area.width == 0 || area.height == 0 || self.series.is_empty() {
             return;
         }
 
-        let max_name_len = self.series[..num_stripes]
+        let layout =
+            NormalizedCpuLayout::compute(self.series.len(), usize::from(area.height), self.scroll);
+        // Compute label width and time grid across all nodes so scrolling never shifts axes.
+        let max_name_len = self
+            .series
             .iter()
             .map(|s| s.id.chars().count())
             .max()
@@ -154,71 +224,110 @@ impl CpuChartWidget<'_> {
             .clamp(1, 10);
 
         let (plot_area, draw_labels) = split_axis_and_plot(area, max_name_len, 3);
+        let end = layout
+            .scroll
+            .saturating_add(layout.visible)
+            .min(self.series.len());
+        let visible_series = &self.series[layout.scroll..end];
 
-        if plot_area.width == 0 {
-            return;
-        }
+        if plot_area.width > 0 && layout.visible > 0 {
+            let mut col_dots: Vec<usize> = Vec::new();
+            let time_grid = TimeGrid::new(self.series.iter().map(|s| s.history), self.bucket_ms);
+            let num_cols = usize::from(plot_area.width) * 2;
+            let dot_height = 4usize;
 
-        let mut col_dots: Vec<usize> = Vec::new();
-        let time_grid = TimeGrid::new(
-            self.series[..num_stripes].iter().map(|s| s.history),
-            self.bucket_ms,
-        );
-        let num_cols = usize::from(plot_area.width) * 2;
-        let dot_height = 4usize;
+            for (idx, s) in visible_series.iter().enumerate() {
+                let y = area
+                    .y
+                    .saturating_add(u16::try_from(idx).unwrap_or(u16::MAX));
 
-        for (idx, s) in self.series[..num_stripes].iter().enumerate() {
-            let y = area
-                .y
-                .saturating_add(u16::try_from(idx).unwrap_or(u16::MAX));
+                if draw_labels {
+                    let label = ui::ellipsize(s.id, max_name_len);
+                    draw_left_aligned(
+                        buf,
+                        area.x,
+                        y,
+                        max_name_len,
+                        &label,
+                        Style::default().fg(s.color),
+                    );
+                }
 
-            if draw_labels {
-                let label: String = s.id.chars().take(max_name_len).collect();
-                draw_left_aligned(
-                    buf,
-                    area.x,
+                fill_normalized_col_dots(s.history, time_grid, num_cols, dot_height, &mut col_dots);
+                blit_normalized_row(
+                    plot_area.x,
                     y,
-                    max_name_len,
-                    &label,
-                    Style::default().fg(s.color),
+                    plot_area.width,
+                    buf,
+                    &col_dots,
+                    s.color,
+                    self.bg_style,
                 );
             }
+        }
 
-            fill_normalized_col_dots(s.history, time_grid, num_cols, dot_height, &mut col_dots);
-
-            for cell_x in 0..plot_area.width {
-                let mut mask = 0u8;
-                for dx in 0..2 {
-                    let dots = col_dots[usize::from(cell_x) * 2 + dx];
-                    for dy_in_cell in 0..4 {
-                        if let Some(y_from_bottom) = dot_height.checked_sub(1 + dy_in_cell) {
-                            if y_from_bottom < dots {
-                                mask |= braille_bit(dx, dy_in_cell);
-                            }
-                        }
-                    }
-                }
-                let bx = plot_area.x + cell_x;
-                if let Some(cell) = buf.cell_mut((bx, y)) {
-                    if mask == 0 {
-                        cell.set_char(' ').set_style(self.bg_style);
-                    } else {
-                        cell.set_char(braille_char(mask))
-                            .set_style(self.bg_style.fg(s.color));
-                    }
+        if layout.overflowing {
+            let marker_y = area.y.saturating_add(area.height.saturating_sub(1));
+            let marker = ui::ellipsize(
+                &ui::overflow_marker(layout.above, layout.below),
+                usize::from(area.width),
+            );
+            clear_row(buf, area.x, marker_y, area.width, self.bg_style);
+            for (i, ch) in marker.chars().enumerate() {
+                let cx = area.x.saturating_add(u16::try_from(i).unwrap_or(0));
+                if let Some(cell) = buf.cell_mut((cx, marker_y)) {
+                    cell.set_char(ch).set_style(self.marker_style);
                 }
             }
+            return;
         }
 
         // Clear any spare rows below the last node stripe so stale contents never linger.
         let spare_start = area
             .y
-            .saturating_add(u16::try_from(num_stripes).unwrap_or(area.height));
+            .saturating_add(u16::try_from(layout.visible).unwrap_or(area.height));
         for y in spare_start..area.y.saturating_add(area.height) {
-            for x in area.x..area.x.saturating_add(area.width) {
-                if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.set_char(' ').set_style(self.bg_style);
+            clear_row(buf, area.x, y, area.width, self.bg_style);
+        }
+    }
+}
+
+fn clear_row(buf: &mut Buffer, x0: u16, y: u16, width: u16, style: Style) {
+    for x in x0..x0.saturating_add(width) {
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_char(' ').set_style(style);
+        }
+    }
+}
+
+fn blit_normalized_row(
+    x0: u16,
+    y: u16,
+    width: u16,
+    buf: &mut Buffer,
+    col_dots: &[usize],
+    color: Color,
+    bg_style: Style,
+) {
+    const DOT_HEIGHT: usize = 4;
+    for cell_x in 0..width {
+        let mut mask = 0u8;
+        for dx in 0..2 {
+            let dots = col_dots[usize::from(cell_x) * 2 + dx];
+            for dy_in_cell in 0..DOT_HEIGHT {
+                if let Some(y_from_bottom) = DOT_HEIGHT.checked_sub(1 + dy_in_cell) {
+                    if y_from_bottom < dots {
+                        mask |= braille_bit(dx, dy_in_cell);
+                    }
                 }
+            }
+        }
+        if let Some(cell) = buf.cell_mut((x0 + cell_x, y)) {
+            if mask == 0 {
+                cell.set_char(' ').set_style(bg_style);
+            } else {
+                cell.set_char(braille_char(mask))
+                    .set_style(bg_style.fg(color));
             }
         }
     }
@@ -977,9 +1086,11 @@ mod tests {
             mode: CpuViewMode::StackedCores,
             total_cores: 1,
             axis_style: Style::default(),
+            marker_style: Style::default(),
             bg_style: Style::default(),
             bucket_ms: None,
             gradient: None,
+            scroll: 0,
         };
         let area = Rect::new(0, 0, 60, 6);
         let mut buf = Buffer::empty(area);
@@ -1037,9 +1148,11 @@ mod tests {
             mode: CpuViewMode::StackedCores,
             total_cores: 4,
             axis_style: Style::default(),
+            marker_style: Style::default(),
             bg_style: Style::default(),
             bucket_ms: Some(2_000),
             gradient: Some((&theme, true)),
+            scroll: 0,
         }
         .render(area, &mut buf);
         assert_eq!(buf[(11, 5)].fg, theme.gradient_color(0.0, true));
@@ -1101,9 +1214,11 @@ mod tests {
             mode: CpuViewMode::NormalizedPerNode,
             total_cores: 2,
             axis_style: Style::default(),
+            marker_style: Style::default(),
             bg_style: Style::default(),
             bucket_ms: Some(2_000),
             gradient: None,
+            scroll: 0,
         }
         .render(area, &mut buf);
 
@@ -1147,15 +1262,17 @@ mod tests {
         let row_str = |buf: &Buffer, y: u16, w: u16| -> String {
             (0..w).map(|x| buf[(x, y)].symbol()).collect()
         };
-        let render_norm = |buf: &mut Buffer, area: Rect| {
+        let render_norm = |buf: &mut Buffer, area: Rect, scroll: usize| {
             CpuChartWidget {
                 series: series.clone(),
                 mode: CpuViewMode::NormalizedPerNode,
                 total_cores: 12,
                 axis_style: Style::default(),
+                marker_style: Style::default().fg(Color::DarkGray),
                 bg_style,
                 bucket_ms: Some(2_000),
                 gradient: None,
+                scroll,
             }
             .render(area, buf);
         };
@@ -1168,7 +1285,7 @@ mod tests {
                 buf[(x, y)].set_char('X').set_style(Style::default());
             }
         }
-        render_norm(&mut buf, taller);
+        render_norm(&mut buf, taller, 9);
         assert!(row_str(&buf, 0, taller.width).starts_with("node-a"));
         assert!(row_str(&buf, 1, taller.width).starts_with("node-b"));
         assert!(row_str(&buf, 2, taller.width).starts_with("node-c"));
@@ -1182,23 +1299,134 @@ mod tests {
         // 2. area.height == series.len() (3 rows for 3 nodes).
         let exact = Rect::new(0, 0, 16, 3);
         let mut buf = Buffer::empty(exact);
-        render_norm(&mut buf, exact);
+        render_norm(&mut buf, exact, 0);
         assert!(row_str(&buf, 0, exact.width).starts_with("node-a"));
         assert!(row_str(&buf, 1, exact.width).starts_with("node-b"));
         assert!(row_str(&buf, 2, exact.width).starts_with("node-c"));
 
-        // 3. area.height < series.len() (2 rows for 3 nodes): safe truncation to first 2 nodes.
-        let shorter = Rect::new(0, 0, 16, 2);
+        // 3. area.height < series.len() (2 rows for 3 nodes): 1 visible node + overflow marker row.
+        let shorter = Rect::new(0, 0, 24, 2);
         let mut buf = Buffer::empty(shorter);
-        render_norm(&mut buf, shorter);
+        render_norm(&mut buf, shorter, 0);
         assert!(row_str(&buf, 0, shorter.width).starts_with("node-a"));
-        assert!(row_str(&buf, 1, shorter.width).starts_with("node-b"));
+        assert!(row_str(&buf, 1, shorter.width).starts_with("… +2 more"));
 
-        // 4. Zero and narrow dimensions must not panic.
-        for (w, h) in [(0, 0), (0, 3), (3, 0), (4, 3)] {
+        // 4. Zero and narrow dimensions must not panic; height 1 shows marker only.
+        for (w, h) in [(0, 0), (0, 3), (3, 0), (4, 3), (16, 1)] {
             let area = Rect::new(0, 0, w, h);
             let mut buf = Buffer::empty(area);
-            render_norm(&mut buf, area);
+            render_norm(&mut buf, area, 0);
+            if (w, h) == (16, 1) {
+                assert!(row_str(&buf, 0, w).starts_with("… +3 more"));
+            }
         }
+    }
+
+    #[test]
+    fn normalized_cpu_layout_modes_and_clamping() {
+        use super::NormalizedCpuLayout;
+
+        let fit = NormalizedCpuLayout::compute(3, 5, 9);
+        assert!(!fit.overflowing);
+        assert_eq!((fit.scroll, fit.visible, fit.max_scroll), (0, 3, 0));
+
+        let exact = NormalizedCpuLayout::compute(3, 3, 2);
+        assert!(!exact.overflowing);
+        assert_eq!((exact.scroll, exact.visible, exact.max_scroll), (0, 3, 0));
+
+        let top = NormalizedCpuLayout::compute(5, 4, 0);
+        assert!(top.overflowing);
+        assert_eq!(
+            (
+                top.scroll,
+                top.visible,
+                top.max_scroll,
+                top.above,
+                top.below
+            ),
+            (0, 3, 2, 0, 2)
+        );
+        let mid = NormalizedCpuLayout::compute(5, 4, 1);
+        assert_eq!((mid.scroll, mid.above, mid.below), (1, 1, 1));
+        let bot = NormalizedCpuLayout::compute(5, 4, 99);
+        assert_eq!((bot.scroll, bot.above, bot.below), (2, 2, 0));
+
+        for h in [0, 1] {
+            let l = NormalizedCpuLayout::compute(5, h, 3);
+            assert_eq!(
+                (
+                    l.overflowing,
+                    l.scroll,
+                    l.visible,
+                    l.max_scroll,
+                    l.above,
+                    l.below
+                ),
+                (true, 0, 0, 0, 0, 5)
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_cpu_scroll_keeps_axes_stable() {
+        use super::{CpuChartWidget, CpuSeries};
+        use crate::app::CpuViewMode;
+        use ratatui::style::{Color, Style};
+        use ratatui::widgets::Widget;
+
+        let h_long: VecDeque<_> = [timed(T0 + 8_000, 50.0, 2.0)].into();
+        let h_old: VecDeque<_> = [timed(T0 + 2_000, 50.0, 2.0)].into();
+        let series = vec![
+            CpuSeries {
+                id: "node-long",
+                color: Color::Red,
+                cores: 1,
+                history: &h_long,
+            },
+            CpuSeries {
+                id: "n2",
+                color: Color::Green,
+                cores: 1,
+                history: &h_old,
+            },
+            CpuSeries {
+                id: "n3",
+                color: Color::Blue,
+                cores: 1,
+                history: &h_old,
+            },
+            CpuSeries {
+                id: "n4",
+                color: Color::Yellow,
+                cores: 1,
+                history: &h_old,
+            },
+        ];
+        let row_str = |buf: &Buffer, y: u16, w: u16| -> String {
+            (0..w).map(|x| buf[(x, y)].symbol()).collect()
+        };
+        let render_at = |scroll: usize| {
+            let area = Rect::new(0, 0, 24, 3);
+            let mut buf = Buffer::empty(area);
+            CpuChartWidget {
+                series: series.clone(),
+                mode: CpuViewMode::NormalizedPerNode,
+                total_cores: 4,
+                axis_style: Style::default(),
+                marker_style: Style::default().fg(Color::DarkGray),
+                bg_style: Style::default(),
+                bucket_ms: Some(2_000),
+                gradient: None,
+                scroll,
+            }
+            .render(area, &mut buf);
+            buf
+        };
+        let b0 = render_at(0);
+        let b1 = render_at(1);
+        assert_eq!(row_str(&b0, 1, 24), row_str(&b1, 0, 24));
+        assert_eq!(b1[(23, 0)].symbol(), " ");
+        assert!(row_str(&b0, 2, 24).starts_with("… +2 more"));
+        assert!(row_str(&b1, 2, 24).starts_with("… ↑1 above · +1 more"));
     }
 }

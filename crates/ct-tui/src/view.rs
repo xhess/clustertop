@@ -21,7 +21,7 @@ use crate::app::{
     NodeView, ProcSort, SidePaneMode, TuiState,
 };
 use crate::config_ui::{format_duration_secs, ConfigModal, EditGlobalField, EditNodeField};
-use crate::cpu_chart::{CpuChartWidget, CpuModeChartWidget, CpuSeries};
+use crate::cpu_chart::{CpuChartWidget, CpuModeChartWidget, CpuSeries, NormalizedCpuLayout};
 use crate::net_chart::{
     compute_net, split_net_plot_area, NetSeries, PerNodeNetChartWidget, PerNodeNetLayout,
     PerNodeNetMode, PreparedNetChart,
@@ -688,24 +688,50 @@ fn render_body_with_processes(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
-fn render_cpu_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let theme = &state.theme;
-    let truecolor = state.truecolor;
-    let visible = visible_nodes(state);
-    // A single node's matching agent goes on the border, where it displaces nothing; a
-    // differing one is in the header.
-    let title = if visible.len() > 1 {
-        format!("CPU [{}]", state.cpu_mode.label())
-    } else {
-        visible
+fn cpu_panel_title(
+    visible: &[(usize, &NodeId, &NodeView)],
+    state: &TuiState,
+    norm_layout: Option<NormalizedCpuLayout>,
+) -> String {
+    if visible.len() <= 1 {
+        return visible
             .first()
             .and_then(|(_, _, view)| view.agent.as_ref())
             .filter(|agent| !agent.differs_from(&state.version))
             .map_or_else(
                 || "CPU".to_owned(),
                 |agent| format!("CPU · {}", ui::agent_label(agent, &state.version)),
-            )
+            );
+    }
+    let Some(layout) = norm_layout.filter(|l| l.overflowing) else {
+        return format!("CPU [{}]", state.cpu_mode.label());
     };
+    if layout.visible == 0 {
+        format!("CPU [{} 0/{}]", state.cpu_mode.label(), visible.len())
+    } else {
+        let first = layout.scroll + 1;
+        let last = layout.scroll + layout.visible;
+        format!(
+            "CPU [{} {first}–{last}/{}]",
+            state.cpu_mode.label(),
+            visible.len()
+        )
+    }
+}
+
+fn render_cpu_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let theme = &state.theme;
+    let truecolor = state.truecolor;
+    let visible = visible_nodes(state);
+    let is_normalized = visible.len() > 1 && state.cpu_mode == CpuViewMode::NormalizedPerNode;
+    let inner_h = area.height.saturating_sub(2);
+    let inner_w = area.width.saturating_sub(2);
+    let norm_layout = (is_normalized && inner_h >= 3 && inner_w >= 12).then(|| {
+        NormalizedCpuLayout::compute(visible.len(), usize::from(inner_h - 1), state.cpu_scroll)
+    });
+    // A single node's matching agent goes on the border, where it displaces nothing; a
+    // differing one is in the header.
+    let title = cpu_panel_title(&visible, state, norm_layout);
     let block = ui::panel(&Skin::new(theme, truecolor), &title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -728,6 +754,14 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
+
+    if state.active_tab == 0 {
+        if let Some(layout) = norm_layout.filter(|l| l.overflowing && l.max_scroll > 0) {
+            let mut hm = state.hit_map.borrow_mut();
+            hm.cpu_area = Some(inner);
+            hm.cpu_max_scroll = layout.max_scroll;
+        }
+    }
 
     frame.render_widget(Paragraph::new(summary_line), chunks[0]);
     render_cpu_chart(frame, chunks[1], state, &visible);
@@ -989,8 +1023,16 @@ fn render_cpu_chart(
     };
 
     if state.active_tab == 0 && mode == CpuViewMode::NormalizedPerNode {
-        let count = visible.len().min(usize::from(area.height));
-        record_fixed_node_stripes(&mut state.hit_map.borrow_mut(), area, visible, 0, count, 1);
+        let layout =
+            NormalizedCpuLayout::compute(visible.len(), usize::from(area.height), state.cpu_scroll);
+        record_fixed_node_stripes(
+            &mut state.hit_map.borrow_mut(),
+            area,
+            visible,
+            layout.scroll,
+            layout.visible,
+            1,
+        );
     }
 
     let skin = Skin::new(theme, truecolor);
@@ -999,9 +1041,15 @@ fn render_cpu_chart(
         mode,
         total_cores: total_cores.max(1),
         axis_style: skin.muted(),
+        marker_style: skin.muted(),
         bg_style: Style::default().bg(tc(theme.bg, truecolor)),
         bucket_ms,
         gradient: Some((theme, truecolor)),
+        scroll: if mode == CpuViewMode::NormalizedPerNode {
+            state.cpu_scroll
+        } else {
+            0
+        },
     };
     frame.render_widget(widget, area);
 }
